@@ -34,6 +34,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tests = Path(tmp) / "tests"
         shutil.copytree(ROOT / "tests", tests, ignore=shutil.ignore_patterns("__pycache__"))
+        public = Path(tmp) / "sniffdog-landing" / "public"  # some tests read the installers they check against
+        public.mkdir(parents=True)
+        for name in ("install.sh", "install.ps1"):
+            shutil.copy2(ROOT / "sniffdog-landing" / "public" / name, public / name)
         cmd = [sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider",
                *[f"--ignore=tests/{name}" for name in NOT_IN_BUILD]]
         return subprocess.run(cmd, cwd=tmp).returncode
