@@ -280,7 +280,16 @@ def up(ns: str, name: str, seconds: int, allow: list[tuple[str, int | None]], wi
         raise
 
 
+def _dns_ready(icore) -> bool:
+    """Whether the virtual cluster's DNS has a ready address (it starts a little after the cluster's API)."""
+    eps = _d(icore.read_namespaced_endpoints("kube-dns", "kube-system"))
+    return any(sub.get("addresses") for sub in eps.get("subsets") or [])
+
+
 def check_walls(host: Host, icore, dep: dict, services: list[dict]) -> tuple[bool | None, list[str]]:
+    # the probe's positive control is this DNS: probing before it runs would fail the walls for no reason
+    if not _wait(lambda: _dns_ready(icore), 120, 3):
+        return None, ["the virtual cluster's DNS did not start within 2 minutes, so the walls could not be checked"]
     targets = [("internet", "1.1.1.1:443")]
     try:
         k = _d(host.core.read_namespaced_service("kubernetes", "default"))
