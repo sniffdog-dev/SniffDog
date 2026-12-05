@@ -133,6 +133,8 @@ def check_wheel(whl: Path, expect: tuple[str, ...] = ("sniffdog", "backend"), *,
 
 def compile_packages(build_dir: Path, packages: dict[str, list[str]] = PACKAGES, cwd: Path = ROOT) -> list[Path]:
     """Compile each package with Nuitka into one native module; return the module files."""
+    # absolute: Nuitka runs in ``cwd`` (the add-on's own checkout), and would put a relative path somewhere else
+    build_dir = build_dir.resolve()
     build_dir.mkdir(parents=True, exist_ok=True)
     out = []
     for pkg, includes in packages.items():

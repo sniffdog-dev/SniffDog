@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -79,3 +80,25 @@ def test_a_mac_build_is_labelled_for_the_processor_it_was_compiled_for(raw, mach
     """Python on a Mac may itself be universal, but the compiled modules run on one processor only: a build
     labelled universal2 is never found by an installer looking for arm64 or x86_64."""
     assert platform_tag(raw, machine) == tag
+
+
+def test_compile_finds_the_module_when_the_build_folder_is_relative_and_cwd_differs(tmp_path, monkeypatch):
+    """The add-on compiles with cwd = its own checkout and --build given relative to the repo (as in release.yml):
+    Nuitka must write where the script then looks."""
+    import subprocess
+
+    from release import build_wheel as bw
+
+    def fake_nuitka(cmd, cwd, check):
+        out = next(a.split("=", 1)[1] for a in cmd if a.startswith("--output-dir="))
+        target = Path(cwd) / out  # Nuitka resolves a relative --output-dir against its own working directory
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "pkg.cpython-311-x86_64-linux-gnu.so").write_bytes(b"\0")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    repo, addon = tmp_path / "repo", tmp_path / "repo" / "team-src" / "client"
+    addon.mkdir(parents=True)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(bw.subprocess, "run", fake_nuitka)
+    built = bw.compile_packages(Path("build") / "nuitka-team" / "pkg", {"pkg": ["pkg"]}, addon)
+    assert [p.name for p in built] == ["pkg.cpython-311-x86_64-linux-gnu.so"]
