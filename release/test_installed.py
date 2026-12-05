@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 NOT_IN_BUILD = [
-    "test_release_wheel.py",  # the release tooling, not shipped
+    "test_release_wheel.py", "test_installer_signing.py",  # the release tooling and installers, not shipped
     "test_autonomous_sre.py", "test_sandbox_honesty.py", "test_mcp_server.py",  # legacy backend modules
     "test_bloodhound_data.py", "test_bloodhound_flywheel.py", "test_decider.py",  # model training tooling
     "test_postgres_parity.py", "test_live_autoheal.py", "test_live_kubernetes_events.py",  # need services

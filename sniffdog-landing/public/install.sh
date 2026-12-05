@@ -9,7 +9,7 @@
 # a release. The signature check needs openssl; without it nothing is installed.
 set -eu
 
-REPO="sniffdog-dev/sniffdog_plugin"
+REPO="sniffdog-dev/SniffDog"
 VERSION="${SNIFFDOG_VERSION:-latest}"
 
 # The public key every release's SHA256SUMS is signed with (RSA-3072, SHA-256). It is the only thing

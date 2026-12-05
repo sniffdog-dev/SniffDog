@@ -9,7 +9,7 @@
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-$Repo = "sniffdog-dev/sniffdog_plugin"
+$Repo = "sniffdog-dev/SniffDog"
 $Version = if ($env:SNIFFDOG_VERSION) { $env:SNIFFDOG_VERSION } else { "latest" }
 
 # The public key every release's SHA256SUMS is signed with (RSA-3072, SHA-256), as the modulus and

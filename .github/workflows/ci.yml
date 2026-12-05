@@ -82,8 +82,8 @@ jobs:
           kubectl wait --for=condition=Ready nodes --all --timeout=5m
       - name: install the vcluster CLI
         run: |
-          curl -fsSL -o vcluster https://github.com/loft-sh/vcluster/releases/latest/download/vcluster-linux-amd64
-          sudo install -m 0755 vcluster /usr/local/bin/vcluster && vcluster --version
+          curl -fsSL -o "$RUNNER_TEMP/vcluster" https://github.com/loft-sh/vcluster/releases/latest/download/vcluster-linux-amd64
+          sudo install -m 0755 "$RUNNER_TEMP/vcluster" /usr/local/bin/vcluster && vcluster --version
       - run: pip install -e ".[dev]"
       - name: a workload to copy
         run: |
@@ -99,6 +99,7 @@ jobs:
         env: {SNIFFDOG_TELEMETRY: "off"}
         run: |
           set -euo pipefail
+          mkdir -p vcluster  # a folder named like vcluster's chart: the sandbox must still start from here
           sniffdog sandbox demo/web --for 30m --json | tee up.json
           ID=$(python -c "import json;print(json.load(open('up.json'))['id'])")
           KC=$(python -c "import json;print(json.load(open('up.json'))['kubeconfig'])")

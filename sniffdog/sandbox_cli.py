@@ -18,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Callable, Optional
 
@@ -212,7 +213,9 @@ def up(ns: str, name: str, seconds: int, allow: list[tuple[str, int | None]], wi
         args = [vcluster, "create", n["vcluster"], "-n", n["namespace"], "--connect=false"]
         if host.context:
             args += ["--context", host.context]
-        run = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+        with tempfile.TemporaryDirectory() as empty:  # vcluster refuses a working folder holding anything named
+            run = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",  # "vcluster"
+                                 errors="replace", timeout=900, cwd=empty)
         if run.returncode != 0:
             tail = " ".join((run.stderr or run.stdout or "").strip().splitlines()[-3:])[:300]
             raise SandboxError(f"vcluster could not create the virtual cluster: {tail}")
@@ -385,7 +388,8 @@ def teardown(rec: dict, host=None) -> list[str]:
         if rec.get("host_context"):
             args += ["--context", rec["host_context"]]
         try:
-            subprocess.run(args, capture_output=True, text=True, timeout=300)
+            with tempfile.TemporaryDirectory() as empty:  # as for create: never the person's working folder
+                subprocess.run(args, capture_output=True, text=True, timeout=300, cwd=empty)
         except Exception:  # noqa: BLE001 - deleting the namespace below removes it anyway
             pass
     try:
