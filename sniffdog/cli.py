@@ -57,9 +57,11 @@ class _Commands(TyperGroup):
     def resolve_command(self, ctx, args):
         if args and args[0] in self.ALIASES and args[0] not in self.commands:
             args = [*self.ALIASES[args[0]], *args[1:]]
+        from .clicompat import USAGE_ERRORS
+
         try:
             return super().resolve_command(ctx, args)
-        except click.UsageError:
+        except USAGE_ERRORS as error:
             import difflib
 
             name = args[0] if args else ""
@@ -67,8 +69,8 @@ class _Commands(TyperGroup):
             close = difflib.get_close_matches(name, names, n=2, cutoff=0.75)
             if not close:
                 raise
-            raise click.UsageError(f"No such command '{name}'. Did you mean "
-                                   + " or ".join(f"'{c}'" for c in close) + "?", ctx) from None
+            raise type(error)(f"No such command '{name}'. Did you mean "
+                              + " or ".join(f"'{c}'" for c in close) + "?", ctx) from None
 
 
 app = typer.Typer(cls=_Commands, rich_markup_mode="rich",

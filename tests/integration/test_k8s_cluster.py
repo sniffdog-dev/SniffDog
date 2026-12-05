@@ -436,8 +436,9 @@ def test_an_unpullable_image_is_diagnosed_on_the_treatment_arm(cluster):
     c = _patch_contract(ns, image="registry.invalid/none:0")
     arms = asyncio.run(ex.create_arms(c, {"0": asyncio.run(ex.snapshot(c.actions[0]))}, "two_arm", replicas=1))
     try:
-        end, problem = time.time() + 90, None
-        while time.time() < end and not problem:
+        # pods pass through ContainerCreating first (longer on a slow runner): keep looking until the pull fails
+        end, problem = time.time() + 180, None
+        while time.time() < end and not (problem and ("ErrImagePull" in problem or "ImagePullBackOff" in problem)):
             problem = asyncio.run(ex.arm_problem(arms))
             time.sleep(3)
         assert problem and ("ErrImagePull" in problem or "ImagePullBackOff" in problem), problem

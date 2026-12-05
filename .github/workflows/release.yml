@@ -42,7 +42,9 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: python -m pip install "nuitka>=4.3,<5" pytest
       - name: release tooling tests
-        run: python -m pytest tests/test_release_wheel.py -q -p no:cacheprovider
+        # --noconftest: the suite's shared setup imports the CLI (and its dependencies), which this bare
+        # Python does not have; the release tooling tests need none of it
+        run: python -m pytest tests/test_release_wheel.py -q -p no:cacheprovider --noconftest
       - name: compile and build the wheel (fails if any source would ship)
         run: python -m release.build_wheel --out dist
       - name: install it like a user

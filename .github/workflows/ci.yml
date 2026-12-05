@@ -77,7 +77,8 @@ jobs:
       - name: install Cilium (enforces NetworkPolicy)
         run: |
           helm repo add cilium https://helm.cilium.io/
-          helm install cilium cilium/cilium -n kube-system --set ipam.mode=kubernetes --wait --timeout 10m
+          # operator.replicas=1: its two default replicas must sit on different nodes, and this cluster has one
+          helm install cilium cilium/cilium -n kube-system --set ipam.mode=kubernetes --set operator.replicas=1             --wait --timeout 10m
           kubectl wait --for=condition=Ready nodes --all --timeout=5m
       - name: install the vcluster CLI
         run: |

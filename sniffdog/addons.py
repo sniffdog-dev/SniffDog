@@ -149,9 +149,11 @@ class _TeamGroup(TyperGroup):
     """`sniffdog team <anything>` without the add-on: say how to get Team instead of 'no such command'."""
 
     def resolve_command(self, ctx: click.Context, args: list[str]):
+        from .clicompat import USAGE_ERRORS
+
         try:
             return super().resolve_command(ctx, args)
-        except click.UsageError:
+        except USAGE_ERRORS:
             if team() is None:
                 click.echo(NO_TEAM, err=True)
                 ctx.exit(1)
