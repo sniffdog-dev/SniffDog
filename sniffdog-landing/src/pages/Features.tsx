@@ -1,6 +1,55 @@
 import type { ReactNode } from 'react';
+import { TwoReadings } from '../components/TwoReadings';
+import { DiffBlock } from '../components/Visuals';
 import { Code } from '../components/ui';
-import { FEATURES, type Feature } from '../content';
+import { FAQ, FEATURES, SOURCE_REPO, type Feature } from '../content';
+
+// The detail that used to sit on the home page lives here: why a control, the full sequence, agents, GitOps,
+// security and the questions people ask. The home page keeps one line of each and links here.
+
+const STEPS = [
+  {
+    t: 'Investigate',
+    d: 'Sniffdog starts from an alert you paste or a question in your terminal, and reads pods, events, logs and Prometheus metrics with read-only tools.',
+  },
+  {
+    t: 'Propose a testable fix',
+    d: 'Each fix states the change, the metric it should move, by how much and within what time, and the conditions that stop the test.',
+  },
+  {
+    t: 'Test against a control',
+    d: 'The fix runs on a copy of the workload alongside an identical, unchanged copy. Both carry the workload’s pod labels, so each serves a share of live traffic until the test completes or a guardrail stops it. The original Deployment is untouched, and the copies add pods only for the duration of the test. Workloads that cannot be safely copied are blocked or receive a clearly labelled before/after test.',
+  },
+  {
+    t: 'Ship what is proven',
+    d: 'An approved fix is applied, or opened as a pull request with a tamper-evident receipt. A fix that fails is discarded with its test copies.',
+  },
+];
+
+const SECURITY = [
+  { t: 'Human approval', d: 'Starting a test and changing production each require a person to approve. The MCP tools have no approve operation, the approval commands need a person at a terminal, and the Claude Code plugin blocks Claude from running them.' },
+  { t: 'Read-only investigation', d: 'Investigation tools only list and read pods, Deployments, events, logs and metrics, never Secrets or environment values. Access itself is governed by the kubeconfig you provide; running a test also requires permission to create and delete Deployments.' },
+  { t: 'Scoped changes', d: 'Protected namespaces, limits on change size, and no scale-downs. A fix can only modify the workload linked to the incident.' },
+  { t: 'Prompt-injection mitigation', d: 'Log lines are treated as data. A best-effort filter removes instruction-like lines and secrets are redacted by pattern before a model reads them. This reduces the risk of prompt injection; it does not eliminate it.' },
+  { t: 'Automatic rollback', d: 'Abort conditions stop a test as soon as a guardrail metric degrades. If Sniffdog is interrupted mid-test, the next sniffdog command on that machine removes leftover test copies, rolls back an in-flight change and says so. Until then, the copies stay.' },
+  { t: 'Runs in your environment', d: 'Fix history, receipts and notes stay in your environment, on your machine or in your team’s own database. Nothing about your cluster is sent to Sniffdog. Only the model provider you configure receives your questions and the context the agent reads to answer them: pod logs (with secrets redacted and output truncated), events, metric results and saved notes.' },
+  { t: 'Cost controls', d: 'Every answer reports its token usage and cost, and a per-session budget caps spending on model calls.' },
+  { t: 'Open source', d: 'The code is open source under Apache-2.0, so you can audit and change it before you give Sniffdog access to a cluster.', href: SOURCE_REPO, link: 'Read the source on GitHub' },
+];
+
+const SCORECARD = [
+  { agent: 'agent:claude', proven: 7, notProven: 1, worse: 0, score: '0.53', effect: '+31%' },
+  { agent: 'agent:bits', proven: 11, notProven: 2, worse: 1, score: '0.52', effect: '+23%' },
+  { agent: 'agent:seer', proven: 4, notProven: 4, worse: 1, score: '0.19', effect: '+8%' },
+];
+
+const ON_PAGE: Array<[string, string]> = [
+  ['why', 'Why a control'],
+  ['how', 'How a fix is tested'],
+  ...FEATURES.map((f): [string, string] => [f.id, f.title]),
+  ['security', 'Security and control'],
+  ['faq', 'Questions'],
+];
 
 function Section({ f, children }: { f: Feature; children?: ReactNode }) {
   return (
@@ -19,6 +68,32 @@ function Section({ f, children }: { f: Feature; children?: ReactNode }) {
   );
 }
 
+function Scorecard() {
+  return (
+    <figure className="ledger">
+      <table>
+        <caption>Fixes by agent, tested against a control</caption>
+        <thead>
+          <tr><th scope="col">Agent</th><th scope="col">Proven</th><th scope="col">Not proven</th><th scope="col">Worse</th><th scope="col">Score</th><th scope="col">Effect</th></tr>
+        </thead>
+        <tbody>
+          {SCORECARD.map((r) => (
+            <tr key={r.agent}>
+              <th scope="row">{r.agent}</th><td>{r.proven}</td><td>{r.notProven}</td>
+              <td className={r.worse ? 'harm' : ''}>{r.worse}</td><td>{r.score}</td><td>{r.effect}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <figcaption>
+        Example data. Score is the lower bound of a 95% Wilson interval on the proven rate. In a 2026 benchmark of
+        language models on microservice incident recovery, 39.5% to 62% of correctly diagnosed incidents still received
+        an invalid recovery action.<sup><a href="#source-1" aria-label="Source">1</a></sup>
+      </figcaption>
+    </figure>
+  );
+}
+
 export function Features() {
   return (
     <>
@@ -29,10 +104,65 @@ export function Features() {
           free and open source.
         </p>
         <nav className="toc" aria-label="On this page">
-          {FEATURES.map((f) => <a key={f.id} href={`#${f.id}`}>{f.title}</a>)}
+          {ON_PAGE.map(([id, t]) => <a key={id} href={`#${id}`}>{t}</a>)}
         </nav>
       </section>
-      {FEATURES.map((f) => <Section key={f.id} f={f} />)}
+
+      <section className="frame block" id="why" aria-labelledby="why-title">
+        <div className="text">
+          <h2 id="why-title">Why before-and-after checks mislead</h2>
+          <p>
+            Incidents often resolve for reasons unrelated to the fix: traffic drops, caches warm up, an upstream
+            dependency recovers. A before-and-after comparison credits the fix with all of it. Sniffdog compares the
+            fixed copy with an unchanged copy under the same traffic, so it measures the effect of the fix alone.
+          </p>
+          <p>
+            <a className="link" href="/docs/verification">How verification works</a>
+          </p>
+        </div>
+        <TwoReadings />
+      </section>
+
+      <section className="frame block" id="how" aria-labelledby="how-title">
+        <h2 id="how-title">How a fix is tested</h2>
+        <ol className="steps">
+          {STEPS.map((s) => (
+            <li key={s.t}><h3>{s.t}</h3><p>{s.d}</p></li>
+          ))}
+        </ol>
+      </section>
+
+      {FEATURES.map((f) => (
+        <Section key={f.id} f={f}>
+          {f.id === 'agents' && <Scorecard />}
+          {f.id === 'gitops' && <DiffBlock />}
+        </Section>
+      ))}
+
+      <section className="frame block" id="security" aria-labelledby="security-title">
+        <h2 id="security-title">Security and control</h2>
+        <dl className="safety">
+          {SECURITY.map((s) => (
+            <div key={s.t}>
+              <dt>{s.t}</dt>
+              <dd>{s.d}{s.href && <> <a className="link" href={s.href}>{s.link}</a></>}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+
+      <section className="frame block" id="faq" aria-labelledby="faq-title">
+        <h2 id="faq-title">Frequently asked questions</h2>
+        <div className="faq">
+          {FAQ.map((f) => (
+            <details key={f.q}>
+              <summary>{f.q}</summary>
+              <p>{f.a}</p>
+            </details>
+          ))}
+        </div>
+      </section>
+
       <section className="frame block cta" aria-labelledby="features-cta">
         <h2 id="features-cta">Try it on your cluster</h2>
         <p>Install Sniffdog in one line and run your first verified fix.</p>
@@ -41,6 +171,13 @@ export function Features() {
           <a className="link" href="/pricing">See pricing</a>
         </div>
       </section>
+
+      <aside className="frame sources" aria-label="Sources">
+        <p id="source-1">
+          1. R2Act (Qi et al., 2026), as cited in Incident-Arena, arXiv 2610.00648. Scorecard figures on this page are
+          example data.
+        </p>
+      </aside>
     </>
   );
 }

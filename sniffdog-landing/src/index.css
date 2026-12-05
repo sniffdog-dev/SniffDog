@@ -86,13 +86,47 @@ p { margin: 0; }
 .lvl-name { fill: var(--ink-2); font: 500 12px var(--font); }
 .gap { stroke: var(--ink); stroke-width: 1.2; }
 
-.trace .pen { stroke-dasharray: 1; stroke-dashoffset: 0; animation: feed 3.4s cubic-bezier(.3, 0, .2, 1) both; }
-.trace .readout, .stamp { animation: settle .5s ease-out 3.3s both; }
+.trace .pen { stroke-dasharray: 1; stroke-dashoffset: 0; animation: feed 3.4s cubic-bezier(.3, 0, .2, 1) both;
+  animation-delay: var(--feed-delay, 0s); }  /* on the home page the chart waits for the terminal session */
+.trace .readout, .stamp { animation: settle .5s ease-out both; animation-delay: calc(var(--feed-delay, 0s) + 3.3s); }
 @keyframes feed { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
 @keyframes settle { from { opacity: 0; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
   .trace .pen, .trace .readout, .stamp { animation: none; }
 }
+
+/* the home hero: the install command beside the claim, then one sequence. A terminal session prints the
+   incident and the fix, and the strip chart under it records the test, so the two read as one machine. */
+.hero-top { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, .8fr); gap: 48px; align-items: end; }
+.hero-top .actions { margin-top: 24px; }
+.install-box .switch { margin-bottom: 10px; }
+.hero-top .install-box pre { font-size: .8rem; }  /* the whole command fits beside the headline */
+.run { margin-top: 48px; }
+.run .run-term { border-radius: 8px 8px 0 0; }
+.run .trace { margin-top: 0; border-top: 0; border-radius: 0 0 8px 8px; }
+.run-term pre { padding: 16px 20px 18px; font: 500 .9rem/1.85 var(--mono); }
+.tl { display: block; white-space: pre-wrap; opacity: 0;
+  animation: line-in .3s ease-out both; animation-delay: calc(var(--i) * .55s); }
+.tl-cmd { animation: type .45s steps(10, end) both; animation-delay: calc(var(--i) * .55s); }
+.tl-prompt, .tl-label { color: #8d998f; }
+.tl-ask { color: #ffffff; font-weight: 600; }
+.tl-run { color: #a9bcf6; }
+@keyframes line-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+@keyframes type { from { opacity: 1; clip-path: inset(0 100% 0 0); } to { opacity: 1; clip-path: inset(0 0 0 0); } }
+@media (prefers-reduced-motion: reduce) { .tl, .tl-cmd { animation: none; opacity: 1; } }
+
+/* short sections below the hero */
+.sub { margin-top: 14px; max-width: 62ch; color: var(--ink-2); font-size: 1.0625rem; }
+.more { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 10px 24px; }
+.tools { list-style: none; margin: 26px 0 0; padding: 18px 0 0; border-top: 2px solid var(--ink);
+  display: flex; flex-wrap: wrap; gap: 10px 30px; }
+.tools a { text-decoration: none; font-weight: 650; font-stretch: 112%; font-size: 1.2rem; }
+.tools a:hover { color: var(--pen); text-decoration: underline; text-underline-offset: 4px; }
+.cta code { font: 500 .88em var(--mono); background: var(--sheet); border: 1px solid var(--grid); border-radius: 4px;
+  padding: 1px 5px; }
+.cta .install-box { margin-top: 24px; max-width: 720px; }
+.plain + .cta { margin-top: 56px; }
+@media (max-width: 640px) { .run-term pre { font-size: .76rem; padding: 14px 14px 16px; } }
 
 .stamp { margin: 0 -10px; padding: 16px 20px; border-top: 1px solid var(--grid-major); font-size: 1.0625rem;
   line-height: 1.5; }
@@ -324,7 +358,7 @@ sup a { text-decoration: none; color: var(--pen); font-weight: 600; padding-left
 
 /* narrow screens */
 @media (max-width: 900px) {
-  .split, #why { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+  .split, #why, .hero-top { grid-template-columns: minmax(0, 1fr); gap: 32px; }
   .cards { grid-template-columns: minmax(0, 1fr); }
   .plans { grid-template-columns: minmax(0, 1fr); }
   .feature { grid-template-columns: minmax(0, 1fr); gap: 20px; }

@@ -39,9 +39,9 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
             <a href="/#how">How it works</a>
             <a href="/features">Features</a>
             <a href="/docs/verification">Verification</a>
-            <a href="/#security">Security</a>
+            <a href="/features#security">Security</a>
             <a href="/pricing">Pricing</a>
-            <a href="/#faq">FAQ</a>
+            <a href="/features#faq">FAQ</a>
           </nav>
           <nav aria-label="Documentation" className="foot-col">
             <h2>Documentation</h2>

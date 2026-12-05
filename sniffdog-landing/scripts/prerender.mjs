@@ -37,9 +37,10 @@ const APP = {
 
 function structuredData(route) {
   const url = `${SITE}${route.path === '/' ? '/' : route.path}`;
-  if (route.kind === 'home') {
-    return [ld({ '@graph': [ORG, WEBSITE, APP] }), ld({
-      '@type': 'FAQPage',
+  if (route.kind === 'home') return [ld({ '@graph': [ORG, WEBSITE, APP] })];
+  if (route.path === '/features') {  // the questions are shown on /features, so their markup lives there
+    return [ld({
+      '@type': 'FAQPage', url,
       mainEntity: faq.map((f) => ({ '@type': 'Question', name: f.q, acceptedAnswer: { '@type': 'Answer', text: f.a } })),
     })];
   }
