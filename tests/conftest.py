@@ -18,6 +18,9 @@ def _no_reporting(monkeypatch):
     # the test runner has no terminal: approvals are allowed here on purpose (tests of the rule remove this)
     monkeypatch.setenv("SNIFFDOG_UNATTENDED_APPROVE", "1")
     monkeypatch.delenv("SNIFFDOG_CLONE", raising=False)
+    # night mode reads the wall clock: off here, so a run after midnight sees what a daytime run sees
+    monkeypatch.setenv("SNIFFDOG_NIGHT_MODE", "off")
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_NIGHT_MODE", raising=False)
     from sniffdog import telemetry
 
     monkeypatch.setattr(telemetry, "registered", lambda: True)
@@ -42,3 +45,15 @@ def _private_records(monkeypatch, tmp_path):
     monkeypatch.setattr(toolcheck, "_path", lambda: tmp_path / "toolcheck.json")
     monkeypatch.setattr(attention, "HOME", tmp_path)
     attention._SAID.clear()
+
+
+@pytest.fixture(autouse=True)
+def _private_home(monkeypatch, tmp_path):
+    """Nothing a test does reaches this machine's own ~/.sniffdog: its journal, races, calls and notes."""
+    from sniffdog import agent, backends
+
+    (tmp_path / "sniffdog-home").mkdir(exist_ok=True)
+    monkeypatch.setattr(agent, "HOME", tmp_path / "sniffdog-home")
+    monkeypatch.setenv("SNIFFDOG_HOME", str(tmp_path / "sniffdog-home"))
+    monkeypatch.setattr(backends, "HOME", tmp_path / "sniffdog-home")
+    monkeypatch.setattr(backends, "CREDENTIALS", tmp_path / "sniffdog-home" / "credentials.json")

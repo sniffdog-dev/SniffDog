@@ -110,6 +110,33 @@ def backend(creds: dict) -> Any:
     return LocalBackend()
 
 
+def person(server: str) -> Any:
+    """The backend of the person logged in to ``server``'s team on this machine, for what they decide in a dialog while
+    this process runs with their agent's key. None: nobody is logged in here (or on another team, or no add-on)."""
+    from .backends import saved_credentials
+
+    t, creds = team(), saved_credentials()
+    make = getattr(t, "person_backend", None)
+    if make is None or not creds or creds.get("server", "").rstrip("/") != server.rstrip("/"):
+        return None
+    return make(creds)
+
+
+def live_link(stop) -> None:
+    """While an agent session is open: the team's news, notes and verdicts come to this machine, and teammates see
+    which workloads are being looked at. Blocks until ``stop`` is set; returns at once when solo."""
+    t = team()
+    run = getattr(t, "live_link", None)
+    if run is not None and (_logged_in() or _saved()):
+        run(stop)
+
+
+def _saved() -> bool:
+    from .backends import saved_credentials
+
+    return saved_credentials() is not None
+
+
 def flush() -> None:
     """Send records that waited for the team server (a no-op when solo)."""
     s = sync()

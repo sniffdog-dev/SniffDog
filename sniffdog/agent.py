@@ -204,23 +204,9 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
         if hasattr(s.cluster, "what_died"):  # a replayed incident answers from its recording
             return await asyncio.to_thread(s.cluster.what_died, hours, namespace)
 
-        def run():
-            from . import kit
-            from .brief_cli import collect
+        from . import look
 
-            b, _ = collect(kit.kube(quiet=True), max(0.25, min(hours, 14 * 24)) * 3600, [namespace] if namespace else None)
-            keep = ("ref", "headline", "still_dying", "dying_now", "deaths", "lower_bound", "first", "last", "change",
-                    "memory", "recurrence", "next_step", "next_note", "message")
-            from backend.harness.casualties import telling_line
-
-            return {"headline": b["window"]["words"], "casualties": [
-                {**{k: c.get(k) for k in keep}, "last_words": telling_line(c.get("last_words") or [])}
-                for c in b["casualties"]], "also_noticed": b["also_noticed"], "totals": b["totals"],
-                "heading_for_trouble": [{k: h.get(k) for k in ("ref", "kind", "limit", "unit", "now", "at", "earliest",
-                                                               "latest", "slope_per_hour", "since", "next_step")}
-                                        for h in b.get("heading") or []],
-                "missing": b["missing"]}
-        return _dump(await asyncio.to_thread(run))
+        return _dump(await asyncio.to_thread(look.what_died, hours, namespace))
 
     async def what_changed(hours: float = 12, namespace: str = "") -> str:
         """What happened in order (read-only): deaths the black box recorded, and every change made with
@@ -228,11 +214,45 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
         if hasattr(s.cluster, "what_changed"):
             return await asyncio.to_thread(s.cluster.what_changed, hours, namespace)
 
-        def run():
-            from .timeline_cli import events
+        from . import look
 
-            return events(time.time() - max(0.25, min(hours, 14 * 24)) * 3600, [namespace] if namespace else None)
-        return _dump(await asyncio.to_thread(run))
+        return _dump(await asyncio.to_thread(look.what_changed, hours, namespace))
+
+    async def was_it_me(namespace: str, deployment: str, symptom: str = "", hours: float = 6) -> str:
+        """Did this Deployment's rollout cause what is wrong (read-only)? An alibi if the trouble began before the rollout; a
+        case against it if the new pods did worse than the old ones on the same traffic. symptom: the suffering workload as
+        "namespace/name" when it is another one. Give its sentence word for word, then the limits it names."""
+        from . import alibi
+
+        return _dump(await asyncio.to_thread(alibi.was_it_me, namespace, deployment, symptom, "", hours))
+
+    async def backtest(namespace: str, deployment: str, memory_limit: str, container: str = "", days: float = 7) -> str:
+        """Replay the last days against another memory limit like "512Mi" (read-only): would the kills have been prevented, or
+        only come later (a leak)? Use it before proposing any change to a memory limit."""
+        from . import backtest as T
+
+        return _dump(await asyncio.to_thread(T.memory_limit, namespace, deployment, memory_limit, container, days))
+
+    async def sleep_thieves(days: int = 14, namespace: str = "") -> str:
+        """Which problems ruin the most nights and what to fix first (read-only): the nights each workload went down in, and how
+        many would have been quiet if it were fixed. For "what should we fix first?". Give its sentence first."""
+        from . import sleep
+
+        return _dump(await asyncio.to_thread(sleep.report, days, namespace))
+
+    async def listen(namespace: str, deployment: str, hours: float = 24) -> str:
+        """Play a workload's last hours as 20 seconds of sound: the beat is traffic, the note latency, sourness errors, a thud a
+        death. Tell the person the key and what to listen for."""
+        from . import listen as L
+
+        return _dump(await asyncio.to_thread(L.workload, namespace, deployment, hours))
+
+    async def replay(namespace: str, deployment: str, hours: float = 6) -> str:
+        """Make an outage into a half-minute recording: one HTML file that plays the metrics with every death and change stamped
+        where it happened. For a postmortem or a hand-over."""
+        from . import film
+
+        return _dump(await asyncio.to_thread(film.make, namespace, deployment, hours))
 
     async def load_skill(name: str) -> str:
         """Load one of the triage skills listed under "Learned from this team's incidents" by its name."""
@@ -244,7 +264,7 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
             ", ".join(sorted(have)) or "none yet")
 
     read_only = [_soft(t) for t in (k8s_get, k8s_describe, k8s_logs, k8s_events, promql_query, what_died,
-                                    what_changed, load_skill)]
+                                    what_changed, was_it_me, backtest, sleep_thieves, listen, replay, load_skill)]
     everything = read_only + [_soft(t) for t in (list_incidents, report_incident, plan_fixes, list_fixes, show_fix, dry_run_fix,
                                                  run_canary, comment_on_fix, referee_scorecard)]
     if s.notes is not None:

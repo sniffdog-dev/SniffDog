@@ -107,6 +107,11 @@ def _default_path(env: str, repo_relative: str, home_name: str) -> str:
 def load_credentials() -> dict | None:
     if os.getenv("SNIFFDOG_SERVER_URL") and os.getenv("SNIFFDOG_TOKEN"):
         return {"server": os.environ["SNIFFDOG_SERVER_URL"], "token": os.environ["SNIFFDOG_TOKEN"]}
+    return saved_credentials()
+
+
+def saved_credentials() -> dict | None:
+    """The person logged in on this machine (`sniffdog login`), whatever identity this process itself runs with."""
     try:
         return json.loads(CREDENTIALS.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -307,8 +312,17 @@ class LocalBackend:
     def referee_view(self, sid: str) -> dict:
         return self._referee_read(lambda r: r.view(sid))
 
+    def referee_contract(self, sid: str) -> dict:
+        """The exact contract a submission holds on this machine, values included: what its approver must see. (A
+        team's own copy has them sealed.)"""
+        row = self._referee_read(lambda r: r._row(sid))
+        return self.memory.get_attempt(row["contract_id"]).contract.model_dump(mode="json")
+
     def referee_approve(self, sid: str) -> dict:
-        result = self._referee(lambda r: r.approve(sid, self.me.handle))
+        from . import race
+
+        with race.following(self, sid):  # for whoever is watching: the verdict never reads it
+            result = self._referee(lambda r: r.approve(sid, self.me.handle))
         _report_verdict(result, via="referee")
         return result
 
@@ -364,11 +378,14 @@ class LocalBackend:
         ids = self.memory.running_attempts()
         if not ids or someone_is_testing(self.memory_path):
             return []
+        from backend.harness.referee import RefereeStore, settle_interrupted
+
         h = self.harness()
         if h.executor is None:  # no cluster here: nothing can be removed or rolled back from this machine
             self._harness = None
             return [{"contract_id": cid, "recovered": False, "detail": "no cluster is connected"} for cid in ids]
         self._run(lambda harness: harness.recover_inflight())
+        settle_interrupted(RefereeStore(self.memory), self.memory)  # or the workload stays locked for later fixes
         out = []
         for cid in ids:
             att = self.memory.get_attempt(cid)

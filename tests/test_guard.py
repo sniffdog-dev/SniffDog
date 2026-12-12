@@ -129,11 +129,14 @@ def test_main_reads_stdin_and_never_fails_the_tool_call(monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
-def test_auto_mode_redirects_what_the_referee_can_test_and_asks_about_the_rest():
+def test_auto_mode_redirects_what_the_referee_can_test_and_the_rest_to_the_undo_timer():
     redirect = guard.decide(_event("kubectl -n shop set image deploy/checkout app=img:2"), mode="auto")
     assert redirect["hookSpecificOutput"]["permissionDecision"] == "deny"
     other = guard.decide(_event("helm upgrade checkout ./chart"), mode="auto")
-    assert other["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert other["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "sniffdog try --detach" in other["hookSpecificOutput"]["permissionDecisionReason"]
+    node = guard.decide(_event("kubectl drain node-1"), mode="auto")  # nothing can undo it: the person decides
+    assert node["hookSpecificOutput"]["permissionDecision"] == "ask"
 
 
 def test_unknown_mode_falls_back_to_auto(monkeypatch):

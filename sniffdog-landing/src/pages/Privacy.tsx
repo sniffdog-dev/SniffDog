@@ -1,4 +1,4 @@
-const UPDATED = '5 December 2026';
+const UPDATED = '12 December 2026';
 
 const COLLECTED: Array<[string, string]> = [
   ['Registration (optional)', 'Your email address and, if you choose to provide them, your name and company. Sniffdog offers registration once, on the first interactive run, and you can skip it. It is never offered when telemetry is turned off or in non-interactive environments such as CI. You can register later with sniffdog register. We send one email to confirm the address is yours and send nothing further until it is confirmed.'],
@@ -22,11 +22,10 @@ const USES = [
 ];
 
 const PROVIDERS: Array<[string, string]> = [
-  ['Hosting and infrastructure', 'Hosts our website and services and stores the information described on this page.'],
-  ['Resend', 'Delivers our email: the message that confirms your registered address, Team plan invitations, and staff access requests to your team.'],
-  ['OVHcloud', 'Runs the Team plan service at team.sniffdog.dev, in the EU.'],
-  ['Cloudflare R2', 'Stores encrypted-at-rest backups of Team plan data, kept for 30 days.'],
-  ['Paddle', 'Sells the Team plan as merchant of record: handles payment, invoices and sales tax under its own terms.'],
+  ['Hosting and infrastructure', 'Hosts our website and services, including the Team plan service at team.sniffdog.dev in the United States, and stores the information described on this page.'],
+  ['Email delivery', 'Delivers our email: the message that confirms your registered address, Team plan invitations, and staff access requests to your team.'],
+  ['Backup storage', 'Stores encrypted-at-rest backups of Team plan data, kept for 30 days.'],
+  ['Payments', 'Sells the Team plan as merchant of record: handles payment, invoices and sales tax under its own terms.'],
 ];
 
 const TEAM_DATA = [
@@ -36,6 +35,15 @@ const TEAM_DATA = [
   'The team journal: what each person tried, tuned or undid, including namespace and workload names',
   '`sniffdog try` change records, so a teammate can keep or undo a change',
   'Receipts and their hash chain',
+  'Notes a person chose to share with the team, with the namespace and workload they are about',
+  'Sign-offs: who asked for one, who signed or declined, a digest of the exact change made on the signer’s machine, and any comment',
+  'Calls made before a test’s verdict (“it will work” or “it won’t”, and how sure), settled later by the fix’s own record',
+  'Practice drill results: an opaque drill id, whether the answer was right, how many clues were opened and how long it took',
+];
+
+const TEAM_LIVE = [
+  'Presence: which workloads each open session is looking at. Kept for ten minutes.',
+  'The readings of a test as it runs: the measured metric on the copy with the fix and on the unchanged copy, so teammates can watch it. Kept for minutes after the test ends. What the fix changes is not in them.',
 ];
 
 export function Privacy() {
@@ -93,6 +101,11 @@ export function Privacy() {
           <h2>6. The Team plan</h2>
           <p>When your team uses the Team plan, its members’ Sniffdog installations send these to team.sniffdog.dev:</p>
           <ul>{TEAM_DATA.map((t) => <li key={t}>{t}</li>)}</ul>
+          <p>
+            Two more are sent while a session is open, and only held in the service’s memory: they are never written to
+            disk, backed up or exported. Teammates who may see the fix or workload can see them while they last:
+          </p>
+          <ul>{TEAM_LIVE.map((t) => <li key={t}>{t}</li>)}</ul>
           <p>
             The values a fix or a change sets, such as environment values and configuration snapshots, are encrypted on
             your machines with a key only your team holds, before they are sent. We store them but cannot read them.

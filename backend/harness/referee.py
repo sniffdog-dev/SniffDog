@@ -143,6 +143,13 @@ class RefereeStore:
             ).fetchone()
         return row["id"] if row else None
 
+    def unsettled(self) -> list[dict]:
+        """Submissions whose test or promotion is marked as running."""
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM referee_submissions WHERE status='running' OR "
+                                    "promotion='running'").fetchall()
+        return [dict(r) for r in rows]
+
     def all(self) -> list[dict]:
         with self._lock:
             rows = self._db.execute("SELECT * FROM referee_submissions ORDER BY created_at DESC").fetchall()
@@ -173,6 +180,7 @@ METRIC_WORDS = {"error_rate": "error rate", "p99_latency": "p99 latency", "memor
 WORDS = {"confirmed": "proven", "refuted": "not proven", "aborted": "made things worse",
          "inconclusive": "couldn't tell", "blocked": "blocked", "rejected": "rejected",
          "failed_to_apply": "couldn't tell", "awaiting_approval": "waiting for approval", "running": "testing"}
+PROMOTED = {"confirmed": "applied", "refuted": "rolled_back", "aborted": "rolled_back"}  # a promotion's outcome
 TERMINAL = ("confirmed", "refuted", "aborted", "inconclusive", "blocked", "rejected", "failed_to_apply")
 
 
@@ -258,6 +266,27 @@ def _fallback_namespaces() -> set[str]:
     return {n.strip() for n in os.getenv("SNIFFDOG_REFEREE_FALLBACK_NAMESPACES", "").split(",") if n.strip()}
 
 
+def settle_interrupted(store: RefereeStore, memory) -> list[str]:
+    """Submissions still marked running although their attempt has ended: the process that ran the test died, and
+    crash recovery (``FixHarness.recover_inflight``) settled only the attempt. Without this the workload would stay
+    locked for every later fix. Returns the submissions that were settled."""
+    settled = []
+    for row in store.unsettled():
+        update = {}
+        if row["status"] == "running":
+            att = memory.get_attempt(row["contract_id"])
+            if att is not None and att.status == "finished" and att.outcome is not None:
+                update["status"] = att.outcome.value
+        if row["promotion"] == "running" and row.get("promotion_contract_id"):
+            att = memory.get_attempt(row["promotion_contract_id"])
+            if att is not None and att.status == "finished" and att.outcome is not None:
+                update["promotion"] = PROMOTED.get(att.outcome.value, "failed")
+        if update:
+            store.update(row["id"], **update)
+            settled.append(row["id"])
+    return settled
+
+
 class Referee:
     def __init__(self, harness, store: RefereeStore | None = None, workspace=None, *, http=None,
                  sleep=None) -> None:
@@ -272,6 +301,8 @@ class Referee:
         ns, dep = sub.workload.namespace, sub.workload.deployment
         h = self.harness
         active = self.store.active_for(ns, dep)
+        if active and active in settle_interrupted(self.store, h.memory):
+            active = self.store.active_for(ns, dep)
         if active:
             raise Locked(active)
         await self._check_containers(ns, dep, sub.change)
@@ -447,7 +478,7 @@ class Referee:
         self.store.update(sid, promotion="running", promotion_contract_id=promo.id)
         report = await self.harness.execute(promo.id, approved_by=approved_by, force_before_after=True)
         outcome = report.outcome.value if report.outcome else report.status
-        promotion = {"confirmed": "applied", "refuted": "rolled_back", "aborted": "rolled_back"}.get(outcome, "failed")
+        promotion = PROMOTED.get(outcome, "failed")
         self.store.update(sid, promotion=promotion)
         self._notify(sid)
         return {"submission_id": sid, "promotion": promotion, "outcome": outcome, "detail": report.detail,

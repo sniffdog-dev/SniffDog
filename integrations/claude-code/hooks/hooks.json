@@ -1,8 +1,44 @@
 {
+  "modules": [
+    "./live.tsx"
+  ],
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 15,
+            "command": "sniffdog-guard || echo \"Sniffdog's program is not installed on this machine, so its cluster guard and its tools are off. If this session is about Kubernetes, tell the person once and offer /sniffdog:setup.\""
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
-        "matcher": "Bash|PowerShell",
+        "matcher": "^(Bash|PowerShell|Edit|Write|MultiEdit|mcp__.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sniffdog-guard || exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sniffdog-guard || exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
         "hooks": [
           {
             "type": "command",

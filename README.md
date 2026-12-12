@@ -523,15 +523,20 @@ the model is only offered metrics that currently return data.
 
 Alertmanager incidents arrive through the team server (paid plan).
 
-**Claude Code plugin.** `integrations/claude-code/` is a plugin and its own marketplace. It brings
-the referee tools (`sniffdog mcp`), the skills `/sniffdog:prove-fix`, `/sniffdog:verdict`,
-`/sniffdog:scorecard` and `/sniffdog:setup`, and a guard (`sniffdog-guard`, a PreToolUse hook) that
-catches kubectl, oc and helm write commands run from Claude's shell (including inside `timeout`, `xargs`,
-`watch`, a subshell or `sh -c`). It is a safety net, not a security boundary: it cannot see changes made
-through scripts, other tools or API calls, and read commands such as `kubectl get secret` pass. Give the
-agent a read-only kubeconfig for the real limit. Fixes the referee can test are sent
-to `submit_fix` with the arguments filled in; anything else asks the person first. Try it locally
-with `claude --plugin-dir integrations/claude-code`; check it with `claude plugin validate
+**Claude Code plugin.** `integrations/claude-code/` is a plugin and its own marketplace. It brings the MCP tools
+(`sniffdog mcp`), the skills `/sniffdog:triage`, `/sniffdog:prove-fix`, `/sniffdog:verdict`, `/sniffdog:scorecard` and
+`/sniffdog:setup`, a read-only `investigator` agent, and a guard (`sniffdog-guard`, a hook) that
+
+- catches changes to the cluster on both roads: kubectl, oc and helm commands run from Claude's shell (including inside
+  `timeout`, `xargs`, `watch`, a subshell or `sh -c`), and calls to Kubernetes MCP servers (`sniffdog/guard_mcp.py` has the
+  list; unknown ones are judged by their tool names). Fixes the referee can test are sent to `submit_fix` with the
+  arguments filled in, other changes are pointed to `sniffdog try` and put to the person;
+- tells Claude, the first time a session reads a workload, which fixes were already tried there and how they went, and at
+  the start of a session what is open (`sniffdog/guard_context.py`: files on this machine only).
+
+It is a safety net, not a security boundary: it cannot see changes made through scripts, MCP servers it doesn't recognise
+or API calls, and read commands such as `kubectl get secret` pass. Give the agent a read-only kubeconfig for the real
+limit. Try it locally with `claude --plugin-dir integrations/claude-code`; check it with `claude plugin validate
 integrations/claude-code --strict`.
 
 **MCP: Sniffdog inside Cursor, VS Code, Windsurf and other agents.** Add `sniffdog mcp` as an MCP server:
@@ -540,7 +545,28 @@ integrations/claude-code --strict`.
 claude mcp add sniffdog -- sniffdog mcp
 ```
 
-Agents can submit fixes and read verdicts. The tools have no approve or promote operation.
+| Tool | |
+|---|---|
+| `what_died`, `what_changed`, `check_workload` | what broke, what was done before it, and one workload's settings, metrics and past fixes, with whether a fix can be tested |
+| `was_it_me` | did a rollout cause the trouble: an alibi from the order of events, or a case from old and new pods side by side (`sniffdog/alibi.py`) |
+| `backtest` | the last days replayed against another memory limit: prevented, only later (a leak), or not knowable (`sniffdog/backtest.py`) |
+| `sleep_thieves` | which problems ruin the most nights, and what to fix first (`sniffdog/sleep.py`) |
+| `listen`, `replay` | production as sound; an outage or a test as a recording that plays in a browser (`sniffdog/listen.py`, `sniffdog/film.py`) |
+| `dead_pod`, `fire_drill` | a crash as a life story told only from records; a drill on your own outages with the cause hidden (`sniffdog/afterlife.py`) |
+| `submit_fix`, `history` | propose a fix with a prediction; what was tried before |
+| `ask_person` | shows the person the exact change in a dialog (MCP elicitation); their yes starts the test, in a process of its own |
+| `get_verdict`, `proof`, `scorecard` | wait for the verdict; the result as Markdown for a pull request; how each agent's fixes have done |
+| `remember` | keep a fact the person stated for later sessions |
+| `sandbox_*` | a walled virtual cluster to experiment in |
+
+The tools have no approve or promote operation. `ask_person` covers the test on copies only; sending a proven fix to
+production needs a person at a terminal. Dialogs are used with Claude Code; `SNIFFDOG_CHAT_APPROVE=on` allows them in another
+client (some answer dialogs without asking anyone), `off` turns them off.
+
+On a team (with Sniffdog Team installed) there are also the incident-room tools, and `share_with_team`, `answer_team`,
+`hand_over`, `request_signoff`, `sign_off` and `team_report`. Those that speak or sign for a person show them the exact text or
+change first and use that person's own login, never the agent's key. While the server runs it keeps this machine's copy of the
+team's news, notes and verdicts fresh, which is what the Claude Code hooks read.
 
 ### Operational notes
 

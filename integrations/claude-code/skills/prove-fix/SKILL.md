@@ -14,9 +14,15 @@ $ARGUMENTS
 
 ## 1. Find the cause (read-only)
 
-Investigate with read-only commands: `kubectl get`, `describe`, `logs`, `top`, events, metrics. Do not
-change anything yet. Name the deployment, its namespace, the container, and the one change you believe
+Call `what_died` and `what_changed`, then `check_workload` for the deployment: its settings and metrics, what was already
+tried on it, and whether a fix can be tested here. Use `kubectl get`, `describe`, `logs` and `top` for what is still
+missing. Do not change anything yet. Name the deployment, its namespace, the container, and the one change you believe
 fixes it.
+
+- `already_tried` shows this change was not proven, or made things worse: don't submit it again. Look elsewhere.
+- `on_it_now` shows a teammate on this workload: tell the person before going further, and read the room if there is one.
+- `team_notes` are facts teammates shared. Follow the ones that limit what may be done here; ask if one looks out of date.
+- `fix_can_be_tested_on_a_copy` is false: tell the person why (`why_not`) before going further.
 
 ## 2. Write the fix as a container change
 
@@ -26,14 +32,22 @@ Sniffdog tests changes to one deployment's containers:
 - `env`: set variables, or `null` to unset one
 - `resources`: `limits` and `requests` (memory, cpu)
 
-If the fix is something else (a ConfigMap, a Service, a NetworkPolicy, scaling, a Helm values change that
-isn't one of the above), say so: Sniffdog can't test it on a copy, so the person should decide how to
-roll it out. Don't force a fix into the wrong shape.
+If the fix is something else (a ConfigMap, a Service, scaling, a Helm values change that isn't one of the above), say
+so: Sniffdog can't test it on a copy. Offer the undo timer instead: `sniffdog try --detach -- <command>` makes the change
+after the person allows it, and what it changes in Deployments, StatefulSets, DaemonSets, ConfigMaps, Services and
+autoscalers reverts by itself unless they keep it. That is a way back, not a proof: don't call it one. Don't force a fix
+into the wrong shape.
+
+If it changes a **memory limit**, call `backtest` first. `buys_time` means a leak: say so, and don't offer the higher limit as
+the fix. If the result of `submit_fix` has `scars` or a `backtest` warning, tell the person before asking them anything.
+
+Pass `sure_pct` to `submit_fix`: how sure you are that the test will prove it. If `your_record` comes back, tell the person how often
+you were right when you were this sure, in one sentence.
 
 ## 3. Predict what it changes
 
-Pick the one metric the fix should move, which way, and by at least how much. This is fixed at submission
-and the verdict is judged against it, so be honest rather than generous:
+Pick the one metric the fix should move, which way, and by at least how much. It must be one `check_workload` lists under
+`can_claim`. This is fixed at submission and the verdict is judged against it, so be honest rather than generous:
 
 | Problem | metric | direction |
 |---|---|---|
@@ -65,23 +79,31 @@ If the result is `blocked`, read the reason to the person. It means Sniffdog can
 on a copy (for example, there is no metric data for the claim). Don't work around it by applying the
 change directly.
 
-## 5. Hand it to the person
+## 5. Put it to the person
 
-Tell them, in this order:
-1. What you found and the change you submitted, in one or two sentences.
-2. The submission id, and the command to start the test: `sniffdog referee approve <id>`
-   (it runs on a copy that takes live traffic; the deployment itself isn't changed).
-   If Sniffdog says the workload can't be copied safely, pass that on as it is: don't work around it.
+Say what you found and the change you submitted, in one or two sentences. Then call `ask_person` with the submission id.
+They see the exact change in a dialog and decide whether to test it. The copies take live traffic; the deployment itself
+isn't changed.
 
-Never run `approve` or `promote` yourself. Those are the person's decisions, made at their own terminal:
-the commands refuse to run from an agent's shell.
+- They choose **Run the test**: go on to step 6.
+- **Not now** or a closed dialog: stop there. Don't ask again.
+- **Reject**: take the reason seriously; ask what they would rather do.
+- The result says a **teammate must sign off first** (a team rule): call `request_signoff` with the submission id and one
+  sentence on why this fix, with `wait_seconds: 900` if the person wants to wait. Once it is signed, call `ask_person` again.
+- The result says they could not be asked here (or the tool doesn't exist): give them the command for their own terminal,
+  `sniffdog referee approve <id>`.
+
+Never run `approve` or `promote` yourself. Those are the person's decisions: the commands refuse to run from an agent's
+shell.
 
 ## 6. Report the verdict
 
-When they say the test ran, call `get_verdict` with the id and quote its `sentence` first. Then the
-effect and its 95% interval, and any guardrail it couldn't check.
+Call `get_verdict` with the id and `wait_seconds: 900`; a test needs at least three one-minute readings once its copies
+are up. Quote its `sentence` first. Then the effect and its 95% interval, and any guardrail it couldn't check.
 
-- **proven**: the fix worked. Promoting it is the person's call: `sniffdog referee promote <id>`.
+- **proven**: the fix worked. Promoting it is the person's call, in a terminal: `sniffdog referee promote <id>`. If the
+  workload's manifests live in this repository, offer to make the same change there and put the output of `proof` in the
+  pull request.
 - **not proven**: the fix didn't move the metric enough. Go back to step 1; the cause may be elsewhere.
 - **made things worse**: it was rolled back on the copy. Say so plainly.
 - **couldn't tell**: not enough data. Say what's missing.

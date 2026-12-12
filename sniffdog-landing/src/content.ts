@@ -1,7 +1,7 @@
 /** Copy shared by the pages and the pre-render step (which turns the FAQ into structured data). */
 
 export const SITE = 'https://sniffdog.dev';
-export const VERSION = '0.2.3';
+export const VERSION = '0.2.4';
 export const PLUGIN_REPO = 'https://github.com/sniffdog-dev/sniffdog_plugin';
 export const SOURCE_REPO = 'https://github.com/sniffdog-dev/SniffDog';
 
