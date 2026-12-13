@@ -23,12 +23,25 @@ What it does:
   a fix from another agent is blocked, and Sniffdog's own fix falls back to a before/after test that changes
   the Deployment directly after approval, labelled as before/after, not proven against a control. Only
   Deployments are supported.
+- **Fixes what it finds.** Besides restarts, replicas and memory limits, the agent proposes config, image and
+  resource changes itself (an environment variable, an image tag, a limit). Each is tested on a copy like any
+  agent's fix and shipped only after a person approves the proven result.
 - **Needs a person for every change.** Starting a test and promoting a fix each need an approval from a person
   at a terminal.
 - **Remembers.** Every fix and its verdict, plus notes per cluster, in local SQLite files.
 - **Keeps your cluster data off our servers.** Nothing about your cluster is sent to Sniffdog. The model
   provider you configure receives your questions and what the agent reads to answer them: pod logs (secrets
   redacted by pattern, truncated), events, metric query results and saved notes.
+
+## Proof you can check
+
+The [`first-run` workflow](.github/workflows/first-run.yml) does what a new user does, on a fresh kind cluster with
+kube-prometheus-stack: install Sniffdog, run the doctor, plant an incident (a service whose cache is sized too large
+for its pod), let Sniffdog's agent investigate it, and test the fix it proposes on a copy taking live traffic. Then
+it submits the same kind of fix the way Claude Code does. In the run of 2026-12-13 the agent found the cause in the
+logs and proposed `CACHE_MB=64` itself: **proven, memory fell 67.7% against an unchanged copy (95% interval 64.6% to
+70.8%)**, with the deployment unchanged. Claude's fix: proven, 82.4% (81.8% to 83%). Run it yourself from the
+Actions tab with your own model key; it also records the terminal session.
 
 ---
 
@@ -43,6 +56,7 @@ irm https://sniffdog.dev/install.ps1 | iex       # Windows (PowerShell)
 pip install .                        # from a checkout, for development
 
 sniffdog                             # the home screen: what died and why, changes on a timer, fixes, inbox, team
+                                     # nothing broken? in the chat, say "let's practice"
                                      # (its first run finds what to connect: see `sniffdog connect` below)
 sniffdog connect                     # find the clusters, metrics, models and team this machine can reach; connect them
 sniffdog chat                        # the on-call agent. Its first run asks for a model API key (any of Anthropic,
