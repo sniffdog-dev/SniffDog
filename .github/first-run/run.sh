@@ -7,7 +7,8 @@ set -uo pipefail
 OUT="${OUT:-first-run-out}"
 mkdir -p "$OUT"
 say() { printf '\n\033[1m$ %s\033[0m\n' "$*"; }
-fail() { printf '\nFIRST RUN FAILED: %s\n' "$*" | tee "$OUT/failed.txt"; exit 1; }
+fail() { printf '\nFIRST RUN FAILED: %s\n' "$*" | tee -a "$OUT/failed.txt"; exit 1; }
+miss() { printf '\nSTEP FAILED: %s\n' "$*" | tee -a "$OUT/failed.txt"; }  # record it, go on to the next path
 idle() { printf '\n# %s\n' "$*"; }
 
 if [ "${FROM:-release}" = "release" ]; then
@@ -21,8 +22,8 @@ sniffdog --version
 say "sniffdog doctor"
 sniffdog doctor || fail "the doctor found a problem"
 
-if [ "${PATHS:-both}" != "referee" ]; then
-  q="checkout in namespace shop sits near its memory limit and its pods get OOMKilled; find out why and propose a fix"
+agent_path() {
+  q="checkout in namespace shop sits at about 90% of its memory limit; find out why and propose a fix"
   say "sniffdog ask \"$q\""
   sniffdog ask "$q" --json > "$OUT/transcript.json"; code=$?
   python3 - "$OUT/transcript.json" <<'PY'
@@ -31,18 +32,19 @@ for t in json.load(open(sys.argv[1], encoding="utf-8")):
     if t.get("assistant"):
         print(t["assistant"])
 PY
-  [ $code -eq 0 ] || fail "sniffdog ask exited $code"
+  [ $code -eq 0 ] || { miss "sniffdog ask exited $code"; return; }
   id=$(grep -oE 'fc_[0-9a-f]{12}' "$OUT/transcript.json" | tail -1)
   [ -n "$id" ] || id=$(sniffdog fixes --json | grep -oE 'fc_[0-9a-f]{12}' | head -1)
-  [ -n "$id" ] || fail "the agent proposed no fix (its answer is in transcript.json)"
+  [ -n "$id" ] || { miss "the agent proposed no fix (its answer is in transcript.json)"; return; }
   echo "$id" > "$OUT/fix-id.txt"
 
   idle "the next step runs a live-traffic test on copies of checkout (several minutes, sped up in the recording)"
   say "sniffdog review $id --approve --yes"
-  SNIFFDOG_UNATTENDED_APPROVE=1 sniffdog review "$id" --approve --yes || fail "the review of $id failed"
-  sniffdog fix "$id" --json > "$OUT/fix.json" || fail "sniffdog fix $id failed"
+  SNIFFDOG_UNATTENDED_APPROVE=1 sniffdog review "$id" --approve --yes || { miss "the review of $id failed"; return; }
+  sniffdog fix "$id" --json > "$OUT/fix.json" || { miss "sniffdog fix $id failed"; return; }
   sniffdog report "$id" -o "$OUT/report.html" || true
-fi
+}
+[ "${PATHS:-both}" != "referee" ] && agent_path
 
 if [ "${PATHS:-both}" != "agent" ]; then
   cat > "$OUT/claude-fix.json" <<'JSON'
@@ -76,4 +78,5 @@ if [ -f "$OUT/referee.txt" ]; then
   grep -q "^.*Proven" "$OUT/referee-verdict.txt" && proven=1
 fi
 [ $proven -eq 1 ] || fail "no fix was proven on live traffic (verdicts above)"
+[ ! -s "$OUT/failed.txt" ] || fail "a fix was proven, but a step failed (above)"
 echo "FIRST RUN PASSED"

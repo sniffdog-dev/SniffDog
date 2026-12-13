@@ -1,7 +1,6 @@
 # The first-run incident: a checkout service whose response cache is sized too large for its pods.
-# The cache is allocated when the process starts, so the pods sit near their memory limit and are killed under
-# bursts. The real fix is a smaller cache (CACHE_MB); raising the memory limit only moves the metric by itself,
-# and a restart changes nothing. Used by .github/workflows/first-run.yml.
+# The cache is allocated when the process starts, so the pods sit at about 90% of their memory limit. The real
+# fix is a smaller cache (CACHE_MB); raising the limit only moves the metric by itself, and a restart changes nothing. Used by .github/workflows/first-run.yml.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -19,13 +18,13 @@ data:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     cache_mb = int(os.environ.get("CACHE_MB", "64"))
-    cache = bytearray(os.urandom(cache_mb * 1024 * 1024))  # random bytes: the pages are really resident
-    print(f"checkout: response cache {cache_mb} MB allocated (CACHE_MB); hit rate over the last hour 3%",
-          flush=True)
+    print(f"checkout: allocating a {cache_mb} MB response cache (CACHE_MB)", flush=True)
+    cache = os.urandom(cache_mb * 1024 * 1024)  # random bytes, kept: the pages are really resident (no copy)
+    print(f"checkout: ready; cache hit rate over the last hour 3%", flush=True)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            scratch = os.urandom(6 * 1024 * 1024)  # each request builds a 6 MB response
+            scratch = os.urandom(16 * 1024 * 1024)  # each request builds a 16 MB response, then frees it
             self.send_response(200)
             self.send_header("Content-Length", "2")
             self.end_headers()
@@ -54,7 +53,7 @@ spec:
           image: python:3.12-alpine
           command: ["python", "-u", "/code/server.py"]
           env:
-            - {name: CACHE_MB, value: "440"}
+            - {name: CACHE_MB, value: "420"}
           ports:
             - {name: http, containerPort: 8080}
           resources:
