@@ -147,6 +147,8 @@ class LLMConfig:
     budget_usd: float | None = None
     prices: dict[str, list[float]] = field(default_factory=dict)  # model -> [input, output] USD per 1M tokens
     local_url: str = ""  # an OpenAI-compatible server on this machine, chosen with `sniffdog connect`
+    thinking: str = "off"  # off, between or adaptive: one choice for every model in the chain (sniffdog/thinking.py)
+    effort: str = "default"  # default (send nothing), low, medium, high, xhigh or max
 
     @staticmethod
     def path() -> Path:
@@ -160,14 +162,17 @@ class LLMConfig:
             return cls()
         return cls(chain=list(data.get("chain") or []), budget_usd=data.get("budget_usd"),
                    prices={k: list(v) for k, v in (data.get("prices") or {}).items()},
-                   local_url=str(data.get("local_url") or ""))
+                   local_url=str(data.get("local_url") or ""), thinking=str(data.get("thinking") or "off"),
+                   effort=str(data.get("effort") or "default"))
 
     def save(self, path: Path | None = None) -> Path:
         p = Path(path or self.path())
         p.parent.mkdir(parents=True, exist_ok=True)
         data = {"chain": self.chain, **({"budget_usd": self.budget_usd} if self.budget_usd is not None else {}),
                 **({"prices": self.prices} if self.prices else {}),
-                **({"local_url": self.local_url} if self.local_url else {})}
+                **({"local_url": self.local_url} if self.local_url else {}),
+                **({"thinking": self.thinking} if self.thinking != "off" else {}),
+                **({"effort": self.effort} if self.effort != "default" else {})}
         p.write_text(json.dumps(data, indent=1), encoding="utf-8")
         return p
 
@@ -468,10 +473,12 @@ def build_model(spec: str, *, keys: KeyStore | None = None):
 
         # Thinking blocks are signed against the exact message prefix; the approval middleware rewrites that
         # prefix, so a replayed block is rejected (400) right after the human approves. Off unless asked for.
-        # Sonnet 5.5 refuses "disabled": its lowest setting is "between_tools" (no up-front thinking).
-        think = os.getenv("SNIFFDOG_AGENT_THINKING", "off").strip().lower()
-        off = {"type": "between_tools"} if name.startswith("claude-sonnet-5-5") else {"type": "disabled"}
-        extra = {"thinking": {"type": "adaptive"}} if think in ("adaptive", "on") else {"thinking": off}
+        # The person's thinking and effort choice, as this model accepts it (sniffdog/thinking.py). Off by default:
+        # the approval step rewrites the history a thinking block is bound to; models that always think get
+        # block_binding drop_block where they support it, so that rewrite doesn't fail the next request.
+        from . import thinking
+
+        extra = thinking.plan(spec, *thinking.choice(os.environ, LLMConfig.load())).kwargs
         base = {"base_url": "https://opencode.ai/inference/anthropic"} if provider == "opencode" else {}
         return ChatAnthropic(model=name, api_key=key, max_tokens=4096, max_retries=3, timeout=90, **base, **extra)
     from langchain_openai import ChatOpenAI
