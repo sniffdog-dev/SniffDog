@@ -10,7 +10,7 @@
     {
       "name": "sniffdog",
       "source": "./",
-      "description": "Fixes that prove they work: Claude's Kubernetes fixes are tested against an unchanged copy before production.",
+      "description": "Know whether a fix worked: Claude's Kubernetes fixes are tested against an unchanged copy before the Deployment changes.",
       "category": "devops",
       "tags": [
         "kubernetes",

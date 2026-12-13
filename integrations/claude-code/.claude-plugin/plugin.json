@@ -3,7 +3,7 @@
   "name": "sniffdog",
   "displayName": "Sniffdog",
   "version": "0.2.4",
-  "description": "Fixes that prove they work. Claude's Kubernetes fixes are tested on a copy of the workload against an unchanged copy before they reach production. Untested changes, from the shell or from a Kubernetes MCP server, are tested, put on an undo timer or put to you.",
+  "description": "Know whether a fix worked. Claude's Kubernetes fixes are tested on a copy of the workload against an unchanged copy, on the same live traffic, before the original Deployment is changed. Untested changes, from the shell or from a Kubernetes MCP server, are tested, put on an undo timer or put to you.",
   "author": {
     "name": "Sniffdog",
     "email": "hello@sniffdog.dev",

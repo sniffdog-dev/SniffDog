@@ -1,6 +1,6 @@
 # Sniffdog for Claude Code
 
-Fixes that prove they work. When Claude fixes something in your Kubernetes cluster, Sniffdog tests the
+Know whether a fix worked. When Claude fixes something in your Kubernetes cluster, Sniffdog tests the
 fix on a copy of the workload, next to an unchanged copy taking the same traffic, and tells you what it
 actually did. The original Deployment changes only when you approve a proven fix. The test copies carry the
 workload's pod labels, so the Service sends them a share of live traffic: the copy with the fix serves real
