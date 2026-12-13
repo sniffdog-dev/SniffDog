@@ -50,7 +50,7 @@ export function Home() {
       <section className="hero frame">
         <div className="hero-top">
           <div>
-            <h1>The AI SRE agent whose fixes prove they work</h1>
+            <h1>Know whether a Kubernetes fix worked, before you ship it</h1>
             <p className="lead">
               Sniffdog finds the cause of a Kubernetes incident, then tests its fix on a copy of your workload next to
               an unchanged copy. You see what the fix really did before your Deployment is changed.

@@ -32,7 +32,7 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
         <div className="frame foot-in">
           <div className="foot-brand">
             <a href="/" className="brand"><Logo /> Sniffdog</a>
-            <p>The AI SRE agent whose fixes prove they work. Free and open source.</p>
+            <p>Know whether a Kubernetes fix worked, before you ship it. Free and open source.</p>
           </div>
           <nav aria-label="Product" className="foot-col">
             <h2>Product</h2>
