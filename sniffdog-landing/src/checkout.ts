@@ -1,0 +1,23 @@
+/** What the pricing page passes to Paddle's checkout, read from the link the person followed.
+ *
+ * `?team=t_...` is the trial team the subscription pays for (it keeps the team and everything it recorded), and
+ * `?code=...` is a discount code sent with an offer. Anything malformed is left out rather than sent. */
+export type CheckoutOptions = {
+  items: Array<{ priceId: string; quantity: number }>;
+  customData?: Record<string, string>;
+  discountCode?: string;
+};
+
+const TEAM = /^t_[a-z2-7]{10}$/;
+const CODE = /^[A-Za-z0-9-]{1,32}$/;
+
+export function checkoutOptions(search: string, priceId: string): CheckoutOptions {
+  const q = new URLSearchParams(search);
+  const team = q.get('team') ?? '';
+  const code = q.get('code') ?? '';
+  return {
+    items: [{ priceId, quantity: 1 }],
+    ...(TEAM.test(team) ? { customData: { team_id: team } } : {}),
+    ...(CODE.test(code) ? { discountCode: code } : {}),
+  };
+}

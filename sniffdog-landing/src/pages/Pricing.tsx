@@ -1,4 +1,5 @@
 import { useState, useSyncExternalStore } from 'react';
+import { checkoutOptions, type CheckoutOptions } from '../checkout';
 import { CHECKOUT_FROM, PADDLE, PRICING_FAQ, TEAM_PRICE } from '../content';
 
 const INCLUDED = [
@@ -44,14 +45,7 @@ function useCheckoutOpen(): boolean {
 }
 
 type PaddleJs = { Environment: { set(env: string): void }; Initialize(o: { token: string }): void;
-  Checkout: { open(o: { items: Array<{ priceId: string; quantity: number }>; customData?: Record<string, string> }): void } };
-
-/** The trial team this checkout pays for: the link sent with a trial ends in `?team=t_...`, so subscribing keeps the
- * team, its members and everything it recorded, instead of starting a new one. */
-function trialTeam(): string | null {
-  const team = new URLSearchParams(window.location.search).get('team') ?? '';
-  return /^t_[a-z2-7]{10}$/.test(team) ? team : null;
-}
+  Checkout: { open(o: CheckoutOptions): void } };
 
 let paddleLoading: Promise<PaddleJs> | null = null;
 function loadPaddle(): Promise<PaddleJs> {
@@ -78,11 +72,8 @@ function TeamCard() {
   const subscribe = () => {
     setProblem('');
     loadPaddle()
-      .then((p) => {
-        const team = trialTeam();
-        p.Checkout.open({ items: [{ priceId: yearly ? PADDLE.yearlyPriceId : PADDLE.monthlyPriceId, quantity: 1 }],
-          ...(team ? { customData: { team_id: team } } : {}) });
-      })
+      .then((p) => p.Checkout.open(checkoutOptions(window.location.search,
+        yearly ? PADDLE.yearlyPriceId : PADDLE.monthlyPriceId)))
       .catch(() => setProblem('The checkout could not load. Try again, or email hello@sniffdog.dev.'));
   };
   return (
