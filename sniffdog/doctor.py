@@ -65,6 +65,8 @@ def check_tool_calls(deep: bool = True) -> Check:
         return Check("tool calls", None, "no model to check yet")
     spec = chain[0]
     report = toolcheck.last_probe(spec)
+    if report is not None and report.get("of") and report.get("ok") == 0 and deep:
+        report = None  # a probe where nothing worked is checked again: the setting may have changed since
     if report is None and deep:
         try:
             from .agent import make_model

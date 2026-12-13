@@ -135,3 +135,18 @@ def test_a_model_whose_every_tool_call_fails_is_not_ready_and_the_doctor_says_wh
     check = doctor.check_tool_calls(deep=False)
     assert check.ok is False and "tool calls 0/4" in check.detail
     assert "/thinking" in check.fix and "sniffdog setup" in check.fix  # the setting the model refused, and where to change it
+
+
+def test_a_failed_probe_is_checked_again_instead_of_shown_for_a_week(monkeypatch):
+    """Seen in review: after changing /thinking as advised, the doctor still showed the old 0/4 for days."""
+    from sniffdog import agent, doctor, llm
+
+    class Refuses(Scripted):
+        def invoke(self, messages, **kw):
+            raise ValueError("thinking disabled is not supported")
+
+    monkeypatch.setattr(llm, "effective_chain", lambda env, cfg: ["scripted:fixed"])
+    toolcheck.probe(Refuses(decide=good_model), "scripted:fixed")  # saved: 0/4
+    monkeypatch.setattr(agent, "make_model", lambda spec: Scripted(decide=good_model))  # the setting was changed
+    check = doctor.check_tool_calls(deep=True)
+    assert check.ok is True and "tool calls 4/4" in check.detail
