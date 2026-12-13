@@ -13,8 +13,9 @@ test('a plain visit opens a plain checkout', () => {
   assert.deepEqual(checkoutOptions('', 'pri_year'), { items: [{ priceId: 'pri_year', quantity: 1 }] });
 });
 
-test('a code that is not letters, digits or dashes, or is too long, is ignored', () => {
+test('a code that is not letters and digits (as Paddle requires), or is too long, is ignored', () => {
   assert.equal(checkoutOptions('?code=FOUND%3Cscript%3E', 'p').discountCode, undefined);
+  assert.equal(checkoutOptions('?code=FOUNDING-10', 'p').discountCode, undefined);
   assert.equal(checkoutOptions(`?code=${'A'.repeat(33)}`, 'p').discountCode, undefined);
   assert.equal(checkoutOptions('?code=', 'p').discountCode, undefined);
 });

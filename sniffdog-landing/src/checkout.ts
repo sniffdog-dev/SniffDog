@@ -9,7 +9,7 @@ export type CheckoutOptions = {
 };
 
 const TEAM = /^t_[a-z2-7]{10}$/;
-const CODE = /^[A-Za-z0-9-]{1,32}$/;
+const CODE = /^[A-Za-z0-9]{1,32}$/; // what Paddle accepts as a code
 
 export function checkoutOptions(search: string, priceId: string): CheckoutOptions {
   const q = new URLSearchParams(search);
