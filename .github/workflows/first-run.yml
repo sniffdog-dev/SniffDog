@@ -55,7 +55,7 @@ jobs:
       - name: the GIF
         if: always()
         run: |
-          test -f "$OUT/first-run.cast" && agg --speed 6 --idle-time-limit 2 --font-size 16 \
+          test -f "$OUT/first-run.cast" && agg --speed 1 --idle-time-limit 1.5 --font-size 16 \
             "$OUT/first-run.cast" "$OUT/first-run.gif" || true
       - name: summary
         if: always()

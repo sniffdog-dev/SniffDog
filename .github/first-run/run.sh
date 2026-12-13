@@ -10,6 +10,8 @@ say() { printf '\n\033[1m$ %s\033[0m\n' "$*"; }
 fail() { printf '\nFIRST RUN FAILED: %s\n' "$*" | tee -a "$OUT/failed.txt"; exit 1; }
 miss() { printf '\nSTEP FAILED: %s\n' "$*" | tee -a "$OUT/failed.txt"; }  # record it, go on to the next path
 idle() { printf '\n# %s\n' "$*"; }
+# a few seconds on screen in the recording: the GIF cuts idle time, so keep emitting an invisible reset meanwhile
+hold() { local n=$(( ${1:-4} * 2 )); while [ $n -gt 0 ]; do printf '\033[0m'; sleep 0.5; n=$((n - 1)); done; }
 
 if [ "${FROM:-release}" = "release" ]; then
   say "curl -fsSL https://sniffdog.dev/install.sh | sh"
@@ -21,6 +23,7 @@ sniffdog --version
 
 say "sniffdog doctor"
 sniffdog doctor || fail "the doctor found a problem"
+hold 4
 
 agent_path() {
   q="checkout in namespace shop sits at about 90% of its memory limit; find out why and propose a fix"
@@ -32,6 +35,7 @@ for t in json.load(open(sys.argv[1], encoding="utf-8")):
     if t.get("assistant"):
         print(t["assistant"])
 PY
+  hold 8
   [ $code -eq 0 ] || { miss "sniffdog ask exited $code"; return; }
   sid=$(grep -oE 'sub_[0-9a-f]{12}' "$OUT/transcript.json" | tail -1)
   if [ -n "$sid" ]; then  # the agent proposed a config fix itself: the person tests it on a copy
@@ -40,6 +44,7 @@ PY
     say "sniffdog referee approve $sid"
     SNIFFDOG_UNATTENDED_APPROVE=1 sniffdog referee approve "$sid" | tee "$OUT/agent-referee.txt" \
       || { miss "the test of the agent's change $sid failed"; return; }
+    hold 7
     return
   fi
   id=$(grep -oE 'fc_[0-9a-f]{12}' "$OUT/transcript.json" | tail -1)
@@ -72,6 +77,7 @@ JSON
   echo "$sid" > "$OUT/submission-id.txt"
   say "sniffdog referee approve $sid"
   SNIFFDOG_UNATTENDED_APPROVE=1 sniffdog referee approve "$sid" | tee "$OUT/referee.txt" || fail "the test of $sid failed"
+  hold 7
 fi
 
 # The verdicts, for the job summary. The check passes only if a real fix was proven on live traffic.
