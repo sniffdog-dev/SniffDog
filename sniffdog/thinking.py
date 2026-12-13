@@ -32,20 +32,42 @@ class Plan:
 
 def choice(env: Mapping[str, str], cfg) -> tuple[str, str]:
     """(thinking, effort): the environment overrides the saved choice; a value that means nothing is ignored."""
-    thinking = _mode(env.get("SNIFFDOG_AGENT_THINKING", "")) or _mode(getattr(cfg, "thinking", "")) or "off"
-    effort = _effort(env.get("SNIFFDOG_AGENT_EFFORT", "")) or _effort(getattr(cfg, "effort", "")) or "default"
+    thinking = mode(env.get("SNIFFDOG_AGENT_THINKING", "")) or mode(getattr(cfg, "thinking", "")) or "off"
+    effort = effort_level(env.get("SNIFFDOG_AGENT_EFFORT", "")) or effort_level(getattr(cfg, "effort", "")) or "default"
     return thinking, effort
 
 
-def _mode(v: str) -> str | None:
+def mode(v: str) -> str | None:
+    """A thinking mode from what a person typed ("on" means adaptive), or None when it names none."""
     v = (v or "").strip().lower()
     v = _ALIASES.get(v, v)
     return v if v in MODES else None
 
 
-def _effort(v: str) -> str | None:
+def effort_level(v: str) -> str | None:
     v = (v or "").strip().lower()
     return v if v in EFFORTS else None
+
+
+CHOICES = f"thinking: {', '.join(MODES)}; effort: {', '.join(EFFORTS)}"
+
+
+def from_words(words: str) -> tuple[str | None, str | None, str | None]:
+    """(mode, effort, problem) from "adaptive high", "between" or "max": either part may be left out."""
+    m = e = None
+    for w in words.split():
+        if mode(w):
+            m = mode(w)
+        elif effort_level(w):
+            e = effort_level(w)
+        else:
+            return None, None, f"'{w}' is not a choice ({CHOICES})"
+    return m, e, None
+
+
+def describe(chain: list[str], thinking: str, effort: str) -> list[str]:
+    """One line per model in the chain: what it will actually do with the choice."""
+    return [plan(spec, thinking, effort).says for spec in chain]
 
 
 def plan(spec: str, thinking: str, effort: str) -> Plan:

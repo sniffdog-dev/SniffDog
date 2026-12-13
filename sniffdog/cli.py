@@ -284,6 +284,25 @@ def _show_notes(notes, scope: str | None) -> None:
     console.print(t)
 
 
+def _thinking_command(arg: str) -> str | None:
+    """/thinking [mode] [effort]: set how hard every model in the chain thinks. "rebuild" when it changed."""
+    from . import llm, thinking
+    from .setup_cli import choose_thinking, show_thinking
+
+    cfg = llm.LLMConfig.load()
+    if not arg.strip():
+        show_thinking(cfg)
+        return "rebuild" if choose_thinking(cfg) else None
+    mode, effort, problem = thinking.from_words(arg)
+    if problem:
+        console.print(f"[dim]{escape(problem)}[/]")
+        return None
+    cfg.thinking, cfg.effort = mode or cfg.thinking or "off", effort or cfg.effort
+    cfg.save()
+    show_thinking(cfg)
+    return "rebuild"
+
+
 def _slash(ui, cmd: str, arg: str, notes=None, scope: str = "") -> str | None:
     """In-chat commands; returns "exit" to leave the chat."""
     if cmd in ("/exit", "/quit"):
@@ -301,6 +320,8 @@ def _slash(ui, cmd: str, arg: str, notes=None, scope: str = "") -> str | None:
         else:
             console.print("forgotten" if notes.forget(arg) else f"[dim]no note {escape(arg.strip())}; /memory lists them[/]")
         return None
+    if cmd == "/thinking":
+        return _thinking_command(arg)
     if cmd == "/help":
         ui.help()
     elif cmd == "/clear":
@@ -509,6 +530,10 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
                     if handled == "exit":
                         console.print(f"[dim]bye. resume with: sniffdog chat --resume {thread}[/]")
                         return
+                    if handled == "rebuild":  # thinking changed: the next message builds the models again,
+                        engine.clear()  # same conversation (the saved session is kept)
+                        loading = _in_background(load)
+                        console.print("[muted]applies from your next message[/]")
                     continue
                 ui.turn_started()
                 try:

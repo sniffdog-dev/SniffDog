@@ -153,3 +153,23 @@ def test_a_budget_and_a_price_can_be_set(home):
 def test_a_malformed_price_says_the_format(home):
     r = run(["--price", "gpt-oss=cheap"])
     assert r.exit_code == 2 and "MODEL=INPUT,OUTPUT" in r.output
+
+
+def test_thinking_and_effort_are_chosen_once_and_shown_for_each_model(home, monkeypatch):
+    monkeypatch.delenv("SNIFFDOG_AGENT_THINKING", raising=False)
+    monkeypatch.delenv("SNIFFDOG_AGENT_EFFORT", raising=False)
+    LLMConfig(chain=["anthropic:claude-opus-5-5", "anthropic:claude-haiku-5-5"]).save()
+    r = run(["--thinking", "off", "--effort", "xhigh"])
+    assert r.exit_code == 0, r.output
+    assert (LLMConfig.load().thinking, LLMConfig.load().effort) == ("off", "xhigh")
+    out = " ".join(run(["--show"]).output.split())  # Rich wraps at the terminal's width
+    assert "thinking: Off" in out and "effort: Extra high" in out
+    assert "claude-opus-5-5: always thinks" in out  # what each model really does with the choice
+    assert "claude-haiku-5-5: thinking off, high effort (the most it allows with thinking off)" in out
+
+
+def test_a_thinking_choice_that_means_nothing_lists_the_choices(home):
+    r = run(["--thinking", "loud"])
+    assert r.exit_code == 2 and "off, between, adaptive" in " ".join(r.output.split())
+    r = run(["--effort", "huge"])
+    assert r.exit_code == 2 and "default, low, medium, high, xhigh, max" in " ".join(r.output.split())

@@ -43,6 +43,7 @@ SLASH_COMMANDS = {
     "/fixes": "the fix tracker (what is proposed, running, confirmed)",
     "/fix": "/fix <id>: one fix, its proof and conversation",
     "/scorecard": "how each connected AI agent's fixes did against an unchanged copy",
+    "/thinking": "how hard the model thinks (off, between steps, adaptive) and the effort; /thinking adaptive high",
     "/verdict": "/verdict <submission id>: one agent fix's verdict card",
     "/clear": "clear the screen",
     "/exit": "leave (same as ctrl-d); the session is saved",

@@ -66,3 +66,16 @@ def test_every_current_claude_model_builds_with_the_saved_choice(monkeypatch, tm
     m = llm.build_model("anthropic:claude-opus-5-5")
     payload = m._get_request_payload("hi")
     assert payload["thinking"]["type"] == "adaptive" and payload["output_config"]["effort"] == "medium"
+
+
+def test_thinking_in_chat_sets_the_choice_and_asks_for_a_rebuild(tmp_path, monkeypatch, capsys):
+    from sniffdog import cli, llm
+
+    monkeypatch.setattr(llm, "HOME", tmp_path)
+    monkeypatch.delenv("SNIFFDOG_AGENT_THINKING", raising=False)
+    assert cli._slash(None, "/thinking", "adaptive high") == "rebuild"
+    assert (llm.LLMConfig.load().thinking, llm.LLMConfig.load().effort) == ("adaptive", "high")
+    assert cli._slash(None, "/thinking", "between") == "rebuild"  # effort stays as it was
+    assert (llm.LLMConfig.load().thinking, llm.LLMConfig.load().effort) == ("between", "high")
+    assert cli._slash(None, "/thinking", "sideways") is None  # nothing changes; the choices are listed
+    assert "off, between, adaptive" in " ".join(capsys.readouterr().out.split())
