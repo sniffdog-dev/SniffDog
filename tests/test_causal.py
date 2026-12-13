@@ -2,6 +2,8 @@
 
 import random
 
+import pytest
+
 from backend.harness.causal import (
     CONFIRMED,
     CONTINUE,
@@ -23,16 +25,19 @@ CFG = CausalConfig()
 
 
 def _run(treat_mean, ctrl_mean=100.0, *, comparator=Comparator.DROP_PCT, value=15.0, noise=5.0, batches=40,
-         batch_size=4, ar=0.0, seed=0, cfg=CFG):
-    """Judge after every batch (peeking at each look) and return the first decision."""
+         batch_size=4, ar=0.0, seed=0, cfg=CFG, ctrl_slope=0.0, treat_slope=0.0):
+    """Judge after every batch (peeking at each look) and return the first decision.
+
+    A slope grows an arm's mean by that much per observation: a leak the fix stops, or one both arms share."""
     rng = random.Random(seed)
     series = new_series()
     et = ec = 0.0
-    for _ in range(batches * batch_size):
+    for i in range(batches * batch_size):
         et = ar * et + rng.gauss(0, noise)  # AR(1) when ar > 0
         ec = ar * ec + rng.gauss(0, noise)
         shared = rng.gauss(0, 10)  # load swings hit both arms: the reason for a control arm
-        add_pair(series, treat_mean + shared + et, ctrl_mean + shared + ec, batch_size)
+        add_pair(series, treat_mean + treat_slope * i + shared + et, ctrl_mean + ctrl_slope * i + shared + ec,
+                 batch_size)
         if series["pending"] == 0:
             j = judge(series, comparator, value, cfg)
             if j.decision != CONTINUE:
@@ -60,6 +65,25 @@ def test_a_real_effect_is_confirmed():
     hits = [_run(78.0, seed=s) for s in range(50)]  # 22% better than control, 15% predicted
     assert sum(j.decision == CONFIRMED for j in hits) >= 45
     assert all(0.10 < j.effect < 0.35 for j in hits if j.decision == CONFIRMED)
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "open (2026-12-13): the gap between a leaking control and a fixed treatment grows steadily. The steady growth "
+    "inflates the AR(1) noise estimate, and the test is on the mean gap over the window, which is below the "
+    "prediction early on, so a sharper noise estimate alone refutes it in the first batches (tried: detrended "
+    "residuals also broke the error budget, 19/300 at phi 0.8). It needs an estimand for effects that build up "
+    "over time. The verdict errs to 'not proven', never to a false 'proven'."))
+def test_a_leak_the_fix_stops_is_confirmed():
+    hits = [_run(100.0, ctrl_slope=0.8, ar=0.6, seed=s) for s in range(50)]  # control leaks, treatment flat
+    assert sum(j.decision == CONFIRMED for j in hits) >= 45
+    assert all(j.effect >= 0.15 for j in hits if j.decision == CONFIRMED)
+
+
+def test_a_leak_on_both_arms_is_not_an_effect():
+    trials = 300
+    false = sum(_run(100.0, ctrl_slope=0.8, treat_slope=0.8, ar=0.8, seed=s, value=0.0).decision == CONFIRMED
+                for s in range(trials))
+    assert false / trials <= CFG.alpha, false
 
 
 def test_a_smaller_effect_than_predicted_is_refuted_not_confirmed():
