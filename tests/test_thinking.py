@@ -187,3 +187,10 @@ def test_the_picker_works_inside_the_running_chat(monkeypatch):
         return connect_cli.pick("Thinking", [("off", "Off"), ("adaptive", "Adaptive")], "off")
 
     assert asyncio.run(chat()) == "adaptive"
+
+
+def test_model_table_details_from_review():
+    assert plan("anthropic:claude-opus-4-5-20251101", "adaptive", "high").kwargs["effort"] == "high"  # it has effort
+    p = plan("google:gemini-2.5-pro", "off", "default")  # 2.5 Pro can't turn thinking off
+    assert p.kwargs == {"reasoning_effort": "low"} and "can't turn thinking off" in p.says
+    assert plan("google:gemini-2.5-flash", "off", "default").kwargs == {"reasoning_effort": "none"}

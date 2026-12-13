@@ -114,7 +114,7 @@ _CLAUDE: list[tuple[str, _ClaudeModel]] = [
     ("claude-opus-4-7", _ClaudeModel(off="disabled")),
     ("claude-opus-4-6", _ClaudeModel(off="disabled", efforts=("low", "medium", "high", "max"))),
     ("claude-sonnet-4-6", _ClaudeModel(off="disabled", efforts=("low", "medium", "high", "max"))),
-    ("claude-opus-4-5", _ClaudeModel(off="disabled", adaptive=False, efforts=())),
+    ("claude-opus-4-5", _ClaudeModel(off="disabled", adaptive=False, efforts=("low", "medium", "high"))),
     ("claude-sonnet-4-5", _ClaudeModel(off="disabled", adaptive=False, efforts=())),
     ("claude-haiku-4-5", _ClaudeModel(off="disabled", adaptive=False, efforts=())),
 ]
@@ -194,6 +194,7 @@ _REASONING: list[tuple[str, str, tuple[str, ...]]] = [  # (provider, model prefi
     ("google", "gemini-4-hydrogen", ("low", "medium", "high", "xhigh")),
     ("google", "gemini-4", ("low", "medium", "high")),
     ("google", "gemini-3", ("low", "medium", "high")),
+    ("google", "gemini-2.5-pro", ("low", "medium", "high")),  # Pro can't turn thinking off
     ("google", "gemini-2.5", ("none", "low", "medium", "high")),
     ("groq", "openai/gpt-oss", ("low", "medium", "high")),
     ("groq", "qwen/qwen3.8", ("none", "low", "medium", "high")),
