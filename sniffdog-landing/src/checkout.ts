@@ -11,13 +11,14 @@ export type CheckoutOptions = {
 const TEAM = /^t_[a-z2-7]{10}$/;
 const CODE = /^[A-Za-z0-9]{1,32}$/; // what Paddle accepts as a code
 
-export function checkoutOptions(search: string, priceId: string): CheckoutOptions {
+// The discount codes we hand out are for the monthly plan (Paddle refuses them on another price).
+export function checkoutOptions(search: string, priceId: string, plan: { monthly: boolean } = { monthly: true }): CheckoutOptions {
   const q = new URLSearchParams(search);
   const team = q.get('team') ?? '';
   const code = q.get('code') ?? '';
   return {
     items: [{ priceId, quantity: 1 }],
     ...(TEAM.test(team) ? { customData: { team_id: team } } : {}),
-    ...(CODE.test(code) ? { discountCode: code } : {}),
+    ...(CODE.test(code) && plan.monthly ? { discountCode: code } : {}),
   };
 }

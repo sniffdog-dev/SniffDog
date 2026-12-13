@@ -8,6 +8,8 @@ export const SOURCE_REPO = 'https://github.com/sniffdog-dev/SniffDog';
 /** The Team plan. The terms promise the price is on the pricing page at least 30 days before any charge. */
 export const TEAM_PRICE = { monthly: 199, yearly: 1990, people: 10, extraPerson: 15, trialDays: 14 };
 // The day subscriptions open: the site's deploy date plus 30 days. Set it before deploying a price change.
+// The founding offer: the FOUNDING code in Paddle (flat $100 off the monthly Team price for 12 months, 10 teams).
+export const FOUNDING = { code: 'FOUNDING', monthly: 99, months: 12, teams: 10 };
 export const CHECKOUT_FROM = '2027-01-04';
 // Paddle (the seller of record), live account. The client token is public by design. The pricing page shows the
 // checkout only from CHECKOUT_FROM (checked in the visitor's browser); before that it offers a free trial.

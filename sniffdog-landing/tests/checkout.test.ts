@@ -25,3 +25,8 @@ test('a malformed team is ignored but the code still applies', () => {
   assert.equal(o.customData, undefined);
   assert.equal(o.discountCode, 'FOUNDING');
 });
+
+test('the founding code only rides along with the monthly plan it was made for', () => {
+  assert.equal(checkoutOptions('?code=FOUNDING', 'pri_year', { monthly: false }).discountCode, undefined);
+  assert.equal(checkoutOptions('?code=FOUNDING', 'pri_month', { monthly: true }).discountCode, 'FOUNDING');
+});

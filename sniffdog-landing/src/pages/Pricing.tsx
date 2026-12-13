@@ -1,6 +1,6 @@
 import { useState, useSyncExternalStore } from 'react';
 import { checkoutOptions, type CheckoutOptions } from '../checkout';
-import { CHECKOUT_FROM, PADDLE, PRICING_FAQ, TEAM_PRICE } from '../content';
+import { CHECKOUT_FROM, FOUNDING, PADDLE, PRICING_FAQ, TEAM_PRICE } from '../content';
 
 const INCLUDED = [
   'The on-call agent: read-only investigation and fix proposals',
@@ -84,14 +84,19 @@ function TeamCard() {
     setProblem('');
     loadPaddle()
       .then((p) => p.Checkout.open(checkoutOptions(window.location.search,
-        yearly ? PADDLE.yearlyPriceId : PADDLE.monthlyPriceId)))
+        yearly ? PADDLE.yearlyPriceId : PADDLE.monthlyPriceId, { monthly: !yearly })))
       .catch(() => setProblem('The checkout could not load. Try again, or email hello@sniffdog.dev.'));
   };
   return (
-    <div className="plan">
+    <div className="plan" id="team">
       <p className="plan-name">Team</p>
       <p className="plan-price">
         <span>${yearly ? TEAM_PRICE.yearly.toLocaleString('en-US') : TEAM_PRICE.monthly}</span> {yearly ? 'a year' : 'a month'}
+      </p>
+      <p className="plan-note founding">
+        Founding offer: the first {FOUNDING.teams} teams pay ${FOUNDING.monthly} a month for their
+        first {FOUNDING.months} months (monthly plan, code <code>{FOUNDING.code}</code>).{' '}
+        <a href={`?code=${FOUNDING.code}#team`}>Use it</a>
       </p>
       <div className="switch" role="group" aria-label="Billing period">
         <button type="button" aria-pressed={!yearly} onClick={() => setYearly(false)}>Monthly</button>
