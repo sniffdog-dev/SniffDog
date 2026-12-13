@@ -272,6 +272,11 @@ sup a { text-decoration: none; color: var(--pen); font-weight: 600; padding-left
 .plan:not(.plan-current) .plan-price span { font-size: 1.6rem; }
 .plan-for { margin-top: 10px; color: var(--ink-2); }
 .plan .button { margin-top: 20px; }
+.trial-form { display: grid; gap: 10px; margin-top: 20px; }
+.trial-form label { display: grid; gap: 4px; font-size: .9rem; color: var(--ink-2); }
+.trial-form input { font: inherit; color: var(--ink); padding: 9px 11px; border: 1px solid var(--ink-3, #9aa49c); border-radius: 8px; background: transparent; }
+.trial-form input:focus { outline: 2px solid var(--accent, #2343c8); outline-offset: 1px; }
+.trial-form .button { margin-top: 4px; justify-self: start; }
 .plan ul { list-style: none; margin: 22px 0 0; padding: 18px 0 0; border-top: 1px solid var(--grid-major); display: grid; gap: 10px; }
 .plan li { padding-left: 24px; position: relative; }
 .plan li::before { content: ''; position: absolute; left: 2px; top: .55em; width: 10px; height: 6px;

@@ -32,7 +32,18 @@ const COMMITMENTS = [
 ];
 
 const opens = new Date(`${CHECKOUT_FROM}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
-const TRIAL = 'mailto:hello@sniffdog.dev?subject=Sniffdog%20Team%20trial&body=Team%20name%3A%20%0AYour%20email%3A%20';
+// The trial starts itself: a confirmation link goes to the work email, and opening it creates the team (no card).
+const TRIAL_ACTION = 'https://api.sniffdog.dev/v1/trial';
+
+function TrialForm({ days }: { days: number }) {
+  return (
+    <form className="trial-form" method="post" action={TRIAL_ACTION}>
+      <label>Team name<input name="team" required maxLength={60} autoComplete="organization" placeholder="Acme SRE" /></label>
+      <label>Work email<input name="email" type="email" required maxLength={254} autoComplete="email" placeholder="you@company.com" /></label>
+      <button className="button" type="submit">Start a free {days}-day trial</button>
+    </form>
+  );
+}
 const paddleReady = Boolean(PADDLE.clientToken && PADDLE.monthlyPriceId && PADDLE.yearlyPriceId);
 const opensAt = Date.parse(`${CHECKOUT_FROM}T00:00:00Z`);
 
@@ -90,16 +101,13 @@ function TeamCard() {
         {TEAM_PRICE.people} people included, then ${TEAM_PRICE.extraPerson} a month per person. For teams that want one
         shared record of incidents and fixes.
       </p>
-      {checkoutReady ? (
-        <button className="button" type="button" onClick={subscribe}>Subscribe</button>
-      ) : (
-        <a className="button" href={TRIAL}>Start a free {TEAM_PRICE.trialDays}-day trial</a>
-      )}
+      {checkoutReady && <button className="button" type="button" onClick={subscribe}>Subscribe</button>}
+      <TrialForm days={TEAM_PRICE.trialDays} />
       {problem && <p className="plan-note" role="alert">{problem}</p>}
       <p className="plan-note">
         {checkoutReady
-          ? `Every plan starts with a free ${TEAM_PRICE.trialDays}-day trial on request, without a card.`
-          : `No card needed. Subscriptions open on ${opens}; a trial can start today.`}
+          ? `Or start with a free ${TEAM_PRICE.trialDays}-day trial: we email you a link, and the team is ready when you open it. No card.`
+          : `No card needed: we email you a link, and the team is ready when you open it. Subscriptions open on ${opens}.`}
       </p>
       <ul>
         {TEAM.map((i) => <li key={i}>{i}</li>)}

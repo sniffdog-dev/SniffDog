@@ -21,14 +21,14 @@ export type Route = {
 
 export const ROUTES: Route[] = [
   {
-    updated: '2026-12-05',
+    updated: '2026-12-13',
     path: '/', kind: 'home',
     title: 'Sniffdog: AI SRE agent that tests Kubernetes fixes against a control',
     description: 'Sniffdog is an AI SRE agent for Kubernetes. It investigates incidents and tests fixes on a copy of the workload against an unchanged control copy. Open source.',
     render: () => <Home />,
   },
   {
-    updated: '2026-11-26',
+    updated: '2026-12-13',
     path: '/docs', kind: 'doc', crumb: 'Docs',
     title: 'Sniffdog docs: install, integrations and CLI reference',
     description: 'Install Sniffdog, connect Claude Code, Cursor and other AI agents, and learn how Sniffdog tests a Kubernetes fix on a control copy.',
@@ -77,7 +77,7 @@ export const ROUTES: Route[] = [
     render: (p) => <CliDoc path={p} />,
   },
   {
-    updated: '2026-12-05',
+    updated: '2026-12-13',
     path: '/features', kind: 'page',
     title: 'Sniffdog features: investigation, verification and receipts',
     description: 'Everything in Sniffdog: Kubernetes incident investigation, fix verification against a control, fix tracking with tamper-evident receipts, memory, GitOps, and verification for AI agents.',
@@ -112,14 +112,14 @@ export const ROUTES: Route[] = [
     render: (p) => <ClaudeCodeK8s path={p} />,
   },
   {
-    updated: '2026-12-05',
+    updated: '2026-12-13',
     path: '/pricing', kind: 'page',
     title: 'Sniffdog pricing: free and open source, Team plan $199 a month',
     description: 'Sniffdog is free and open source under Apache-2.0. The Team plan is $199 a month for 10 people, with a free 14-day trial and no card needed.',
     render: () => <Pricing />,
   },
   {
-    updated: '2026-12-05',
+    updated: '2026-12-13',
     path: '/privacy', kind: 'page',
     title: 'Privacy Policy | Sniffdog',
     description: 'What Sniffdog collects, what it never collects, and how to turn off usage statistics or delete your data. No cluster data, logs, prompts or code are ever sent to us.',

@@ -4,6 +4,7 @@ const COLLECTED: Array<[string, string]> = [
   ['Registration (optional)', 'Your email address and, if you choose to provide them, your name and company. Sniffdog offers registration once, on the first interactive run, and you can skip it. It is never offered when telemetry is turned off or in non-interactive environments such as CI. You can register later with sniffdog register. We send one email to confirm the address is yours and send nothing further until it is confirmed.'],
   ['Usage statistics', 'A random install ID generated on your machine, the Sniffdog version, your operating system and processor architecture, and product events such as a session starting, a fix being submitted or a test completing. Events carry only short values, such as the model provider in use or a test’s outcome.'],
   ['Installation', 'A single event recording the version, operating system and processor architecture. It contains no install ID.'],
+  ['Team trial request', 'The work email and team name you enter on the pricing page, to send the link that starts the trial and to create the team. One trial per address: we keep the address with the trial so it cannot start a second one. Ask hello@sniffdog.dev to delete it.'],
   ['Request metadata', 'The country of each request, derived from your IP address by our hosting provider. We do not store IP addresses. They are used briefly to limit registration requests and prevent abuse.'],
 ];
 
@@ -23,7 +24,7 @@ const USES = [
 
 const PROVIDERS: Array<[string, string]> = [
   ['Hosting and infrastructure', 'Hosts our website and services, including the Team plan service at team.sniffdog.dev in the United States, and stores the information described on this page.'],
-  ['Email delivery', 'Delivers our email: the message that confirms your registered address, Team plan invitations, and staff access requests to your team.'],
+  ['Email delivery', 'Delivers our email: the message that confirms your registered address, the link that starts a Team trial, Team plan invitations, and staff access requests to your team.'],
   ['Backup storage', 'Stores encrypted-at-rest backups of Team plan data, kept for 30 days.'],
   ['Payments', 'Sells the Team plan as merchant of record: handles payment, invoices and sales tax under its own terms.'],
 ];
