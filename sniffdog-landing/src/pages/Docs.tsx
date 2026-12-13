@@ -470,6 +470,7 @@ export function CliDoc({ path }: Page) {
           [<code>sniffdog chat [--resume ID]</code>, 'The interactive agent. Investigation is read-only; changes require approval. Sessions can be resumed.'],
           [<code>sniffdog ask "QUESTION" [--json]</code>, 'Answers one question without a prompt. Any change is rejected and reported for later review.'],
           [<code>sniffdog setup</code>, 'Adds a model API key. Run it again to add a fallback. --check tests every key, --budget sets a session limit in USD.'],
+          [<code>sniffdog setup --thinking adaptive --effort high</code>, 'How hard every model in the chain thinks: off, between (between tool calls) or adaptive, and the effort from low to max. --show lists what each model does with the choice; the closest setting a model accepts is used.'],
           [<code>sniffdog doctor [--plugin]</code>, 'Checks the model, cluster, permissions and metrics, and states what to fix.'],
           [<code>sniffdog memory</code>, 'Lists, adds (add) and removes (forget) the notes the agent keeps.'],
           [<code>sniffdog register</code>, 'Registers this install with your email, or changes it. Registration is optional; the first interactive run offers it.'],
@@ -479,11 +480,13 @@ export function CliDoc({ path }: Page) {
       <Section id="chat" title="Commands in the chat">
         <Table head={['Command', 'Description']} rows={[
           [<code>/help</code>, 'Lists the chat commands.'],
+          [<code>let’s practice</code>, 'Nothing broken? Asks for a practice incident in its own namespace (sniffdog-practice), to investigate, fix and test with the agent. Ask to stop the practice to remove it.'],
           [<code>/doctor</code>, 'Rechecks the connections.'],
           [<code>/fixes</code>, 'Shows the fix tracker.'],
           [<code>/fix &lt;id&gt;</code>, 'Shows one fix.'],
           [<code>/memory</code>, 'Shows the notes for this cluster. /remember and /forget edit them.'],
           [<code>/scorecard</code>, 'Shows each agent’s record.'],
+          [<code>/thinking</code>, 'Changes how hard the model thinks, and the effort. Applies from your next message. /thinking adaptive high sets both at once.'],
           [<code>/exit</code>, 'Leaves the chat. The session is saved.'],
         ]} />
       </Section>
