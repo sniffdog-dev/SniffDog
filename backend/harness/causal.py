@@ -339,7 +339,7 @@ class Judgement:
         return asdict(self)
 
 
-def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig) -> Judgement:
+def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig, final: bool = False) -> Judgement:
     """Decide whether the treatment arm causally beats control by the predicted amount.
 
     Two tests share ``cfg.alpha``. The mean test (the gap averaged over the window) has alpha * (1 - trend_share),
@@ -349,6 +349,11 @@ def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig)
     mean test cannot refute it while the growth test still allows the predicted benefit. A series saved before
     the growth test existed has no line to fit: it is judged by the mean test alone, at the full alpha.
     The ``lower`` / ``upper`` reported are 1 - alpha intervals; the verdict uses the stricter split ones.
+
+    ``final`` is the look at the fix's own deadline. Before it, the growth test keeps the mean test from refuting
+    (a fix that builds up starts with a small gap). At the deadline the prediction had its time: if the mean test
+    rules the benefit out and the gap at the latest observation is below it too, the fix is not proven. This only
+    adds refutations, so the 5% budget for a false "proven" is unchanged.
     """
     n_obs, n = series["n_obs"], series["batches"]
     if n_obs == 0:
@@ -416,6 +421,8 @@ def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig)
     # a gap that already looks worse than the harm margin is left to the harm test (which labels it as such)
     # rather than closed as "not proven" a look or two before it can say so
     looks_harmful = effect < -cfg.harm_margin or (grown is not None and grown[0] < -cfg.harm_margin)
+    if final and not ruled_out and upper_dec < needed and (grown is None or grown[0] < needed):
+        ruled_out = True  # the deadline passed: neither the average nor the latest gap reached the prediction
     if ruled_out and not looks_harmful:
         j.decision, j.reason = REFUTED, f"the predicted benefit of {needed:.0%} is ruled out"
     else:

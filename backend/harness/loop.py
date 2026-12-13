@@ -783,6 +783,10 @@ class FixHarness:
             update.update(canary_verdict=CONFIRMED, detail=f"causally confirmed: {summary}")
         elif REFUTED in decisions:
             update.update(canary_verdict=REFUTED, detail=f"refuted by the controlled comparison: {summary}")
+        elif sampling >= deadline and REFUTED in (finals := [
+                judge(series[str(i)], e.comparator, e.value, cfg, final=True).decision
+                for i, e in enumerate(contract.expectations)]):
+            update.update(canary_verdict=REFUTED, detail=f"not proven by the {deadline}s deadline: {summary}")
         elif sampling >= deadline:
             no_data = all(series[str(i)]["n_obs"] == 0 for i in range(len(contract.expectations)))
             update.update(canary_verdict="inconclusive", detail=(

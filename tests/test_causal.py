@@ -242,3 +242,30 @@ def test_arm_names_never_match_the_original_pod_pattern():
         assert not original_pods.match(f"{arm}-7d9f8b6c5d-x2k4q")
     long = arm_names(_contract(ActionKind.RESTART_DEPLOYMENT, target="a" * 70))
     assert all(len(n) <= 63 for n in long.values())
+
+
+def _until_deadline(treat_mean, *, batches=5, batch_size=12, noise=4.0, value=15.0, seed=0, ctrl_slope=0.0):
+    """Production pacing (5 s polls, 60 s batches, a 300 s window): judged at every look, then once at the deadline."""
+    rng = random.Random(seed)
+    series = new_series()
+    for i in range(batches * batch_size):
+        shared = rng.gauss(0, 10)
+        add_pair(series, treat_mean + shared + rng.gauss(0, noise), 100.0 + ctrl_slope * i + shared + rng.gauss(0, noise),
+                 batch_size)
+        if series["pending"] == 0:
+            j = judge(series, Comparator.DROP_PCT, value, CFG)
+            if j.decision != CONTINUE:
+                return j
+    return judge(series, Comparator.DROP_PCT, value, CFG, final=True)
+
+
+def test_a_fix_that_does_nothing_is_not_proven_by_its_deadline():
+    """Seen in review: with the growth test, a no-effect fix ended "couldn't tell" at the deadline, so a wrong fix
+    stopped counting against the agent that proposed it."""
+    out = [_until_deadline(100.0, seed=s).decision for s in range(100)]
+    assert out.count(REFUTED) >= 95 and CONFIRMED not in out
+
+
+def test_a_fix_that_works_is_still_proven_and_never_refuted_at_the_deadline():
+    out = [_until_deadline(80.0, seed=s).decision for s in range(100)]  # 20% better, 15% predicted
+    assert out.count(CONFIRMED) >= 95 and REFUTED not in out
