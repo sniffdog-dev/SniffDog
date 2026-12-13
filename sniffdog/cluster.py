@@ -182,9 +182,26 @@ class ClusterReader:
                               "Check that it is running, then try again.") from exc
         if body.get("status") != "success":
             return f"query failed: {str(body.get('error') or body)[:300]}"
-        rows = [f"{json.dumps(s.get('metric', {}), sort_keys=True)} = {s['value'][1]}"
-                for s in body["data"].get("result", [])[:50]]
+        data = body["data"]
+        if data.get("resultType") == "matrix":  # a range (`...[10m]`): summed up the way a person reads a graph
+            rows = [f"{json.dumps(s.get('metric', {}), sort_keys=True)}: {_range_summary(s.get('values') or [])}"
+                    for s in data.get("result", [])[:50]]
+        else:
+            rows = [f"{json.dumps(s.get('metric', {}), sort_keys=True)} = {s['value'][1]}"
+                    for s in data.get("result", [])[:50]]
         return _cap("\n".join(rows) or "no data")
+
+
+def _range_summary(points: list) -> str:
+    """first, last, min, max, how many points over how long, and the change per minute (first to last)."""
+    vals = [(float(t), float(v)) for t, v in points if v not in ("NaN", "+Inf", "-Inf")]
+    if not vals:
+        return "no data"
+    (t0, first), (t1, last) = vals[0], vals[-1]
+    span = t1 - t0
+    rate = f", {(last - first) / (span / 60):+.3g}/min" if span > 0 else ""
+    return (f"first {first:.3g}, last {last:.3g}, min {min(v for _, v in vals):.3g}, max {max(v for _, v in vals):.3g}"
+            f" ({len(vals)} points over {span / 60:.0f}m{rate})")
 
 
 def findings(kind: str, info: dict) -> list[str]:

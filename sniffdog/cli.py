@@ -284,6 +284,17 @@ def _show_notes(notes, scope: str | None) -> None:
     console.print(t)
 
 
+def _headless_hint(tool: str, args: dict) -> str:
+    """What a headless run tells the agent when it asks for approval: the exact command a person runs instead."""
+    sid, cid = args.get("submission_id", "<id>"), args.get("contract_id", "<id>")
+    command = {"run_canary": f"sniffdog review {cid} --approve",
+               "test_change": f"sniffdog referee approve {sid}",
+               "ship_change": f"sniffdog referee promote {sid}"}.get(tool)
+    if command:
+        return f"headless run: no human present to approve this. Tell the person to run `{command}`."
+    return "headless run: no human present to approve this; say what you would do and why."
+
+
 def _thinking_command(arg: str) -> str | None:
     """/thinking [mode] [effort]: set how hard every model in the chain thinks. "rebuild" when it changed."""
     from . import llm, thinking
@@ -578,8 +589,7 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
 
     async def reject(req: dict) -> dict:
         transcript.append({"approval_rejected": req["name"], "args": req.get("args")})
-        return {"type": "reject", "message": "headless run: no human present to approve changes. Report the "
-                                             "contract id so a human can run `sniffdog review <id> --approve`."}
+        return {"type": "reject", "message": _headless_hint(req["name"], req.get("args") or {})}
 
     async def go():
         async with checkpointer_cm() as saver:

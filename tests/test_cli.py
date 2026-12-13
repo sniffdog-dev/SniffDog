@@ -177,3 +177,14 @@ def test_a_fix_nobody_classified_is_named_by_what_it_changes():
     assert _fix_name("unknown:patch_container") == "patch container"
     assert _fix_name("oom:patch_memory_limit") == "oom:patch_memory_limit"
     assert _fix_name("") == "-"
+
+
+def test_a_headless_run_names_the_command_that_approves_each_kind_of_change():
+    """Seen on a real cluster: the agent proposed its own config fix and then told the person a command for a
+    different kind of fix."""
+    from sniffdog.cli import _headless_hint
+
+    assert "sniffdog review fc_1 --approve" in _headless_hint("run_canary", {"contract_id": "fc_1"})
+    assert "sniffdog referee approve sub_1" in _headless_hint("test_change", {"submission_id": "sub_1"})
+    assert "sniffdog referee promote sub_1" in _headless_hint("ship_change", {"submission_id": "sub_1"})
+    assert "no human" in _headless_hint("practice", {"action": "start"})
