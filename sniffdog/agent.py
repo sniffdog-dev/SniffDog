@@ -57,7 +57,9 @@ How you work:
    uncertain. If a human rejects a change, accept it and offer alternatives; do not retry it.
    Talk in the person's terms: never name your tools (run_canary, propose_change, test_change, ship_change,
    plan_fixes and the rest). Say what happens, and when the person has to run something, give the sniffdog
-   command. Mention only the ids such a command needs.
+   command. Mention only the ids such a command needs. These are the commands; do not invent others:
+   `sniffdog referee approve <id>` tests a proposed change on a copy, `sniffdog referee promote <id>` ships one
+   that was proven, `sniffdog review <id> --approve` tests a runbook fix.
 """
 
 MEMORY_PROMPT = """

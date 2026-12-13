@@ -1,6 +1,7 @@
 """`sniffdog ask`: what a person who runs one question sees, in the order it happens."""
 
 import json
+import re
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -94,3 +95,12 @@ def test_the_agent_is_told_a_one_off_run_cannot_be_answered(scripted):
     runner.invoke(app, ["ask", "fix it"])
     told = scripted.built["environment"]
     assert "cannot reply" in told and "sniffdog referee approve" in told
+
+
+def test_the_agent_is_given_the_real_commands_instead_of_guessing_them():
+    """Seen in the third recorded run: the answer said `sniffdog referee ship <id>`, which does not exist."""
+    from sniffdog.cli import referee_app
+
+    real = {c.name or c.callback.__name__.replace("_", "-") for c in referee_app.registered_commands}
+    named = set(re.findall(r"sniffdog referee ([a-z-]+)", agent.SYSTEM_PROMPT))
+    assert {"approve", "promote"} <= named <= real, (named, real)
