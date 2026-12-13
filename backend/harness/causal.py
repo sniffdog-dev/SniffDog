@@ -23,6 +23,15 @@ valid at every look simultaneously, so the harness may judge after each poll and
 without inflating false confirmations, the "peeking" problem of fixed-sample canary checks. The
 noise scale is a plug-in estimate with a floor, as in production sequential A/B testing.
 
+A fix whose effect builds up (it stops a leak: the control keeps growing, the treatment stays flat) makes
+the gap a trend, not a level, and a test of the mean gap over the window is both too noisy (the trend reads
+as autocorrelation) and too pessimistic (the early gap is smaller than the gap now). So the verdict also
+runs a growth test: a straight line is fitted to the gap and the benefit is read at the latest observation,
+with a time-uniform interval (a Gaussian-mixture confidence ellipsoid for the line's two coefficients,
+Abbasi-Yadkori et al. 2011). The two tests share the 5% error budget (``CausalConfig.trend_share``): a
+confirmation, a refutation or a harm verdict needs one of them to be at its own stricter level. Under no
+effect both arms have the same dynamics, so the gap has no level and no trend and neither test fires.
+
 Everything here is pure and works on JSON-able dicts, so a verdict in progress lives in the
 fix graph's checkpointed state and survives a restart.
 """
@@ -54,6 +63,11 @@ class CausalConfig:
     min_effect: float = 0.02  # smallest relative benefit worth confirming when none is predicted
     noise_floor: float = 0.005  # relative noise floor: constant series must not look infinitely precise
     target_batches: int = 10  # the mixture boundary is tightest around this many batches
+    trend_share: float = 0.4  # share of alpha spent on the growth test; the mean test keeps the rest
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.trend_share < 1.0:
+            raise ValueError("trend_share must be between 0 and 1: both tests spend part of alpha")
 
     def batch_size(self, poll_interval: float) -> int:
         return max(1, math.ceil(self.batch_seconds / max(poll_interval, 1e-9)))
@@ -194,13 +208,23 @@ def confidence_radius(n: int, sigma: float, alpha: float, rho: float) -> float:
 
 
 def new_series() -> dict:
-    # streaming sums of the paired differences d_t, enough for the mean, variance and lag-1 autocorrelation
+    # streaming sums of the paired differences d_t, enough for the mean, variance and lag-1 autocorrelation;
+    # cov_t / cov_c are the co-moments of each arm with the observation index, enough for a fitted line
     return {"n_obs": 0, "s": 0.0, "ss": 0.0, "lag": 0.0, "first": None, "last": None,
-            "t_sum": 0.0, "c_sum": 0.0, "pending": 0, "batches": 0}
+            "t_sum": 0.0, "c_sum": 0.0, "pending": 0, "batches": 0, "cov_t": 0.0, "cov_c": 0.0}
 
 
 def add_pair(series: dict, treatment: float, control: float, batch_size: int) -> None:
     d = treatment - control
+    n0 = series["n_obs"]
+    if n0 == 0:
+        series.setdefault("cov_t", 0.0)
+        series.setdefault("cov_c", 0.0)
+    if "cov_t" in series:  # a series saved before the growth test existed has no line to extend: it stays level-only
+        # Welford's update of sum((i - mean_i) * (y - mean_y)), with i the 0-based index of this observation
+        lead = n0 - ((n0 - 1) / 2.0 if n0 else 0.0)
+        series["cov_t"] += lead * (treatment - (series["t_sum"] + treatment) / (n0 + 1))
+        series["cov_c"] += lead * (control - (series["c_sum"] + control) / (n0 + 1))
     if series["last"] is not None:
         series["lag"] += d * series["last"]
     else:
@@ -236,6 +260,69 @@ def long_run_sd(series: dict) -> tuple[float, float]:
     return math.sqrt(gamma0 * (1 + phi) / (1 - phi)), phi
 
 
+# ── the growth test: a line through the gap, read at the latest observation ──────────
+
+TREND_PHI_MARGIN = 2.0  # phi gets + TREND_PHI_MARGIN / sqrt(n) + TREND_PHI_SMALL_N / n: residuals of a fitted line
+TREND_PHI_SMALL_N = 6.0  # understate both the noise and its autocorrelation, most when the sample is short
+TREND_PRIOR = 1.0  # prior precision of the mixture, in units of the target number of observations
+
+
+def trend_radius(n: int, horizon: float, sigma: float, alpha: float, u0: float, u1: float) -> float:
+    """Half-width of a time-uniform interval for u0*a + u1*b/horizon, the line d_i = a + b*i.
+
+    Gaussian-mixture confidence ellipsoid for the two coefficients of a regression with sigma-sub-Gaussian noise
+    (Abbasi-Yadkori, Pal & Szepesvari 2011, thm 1), projected on the direction u, so it holds at every n at once:
+    P(exists n: |u'(theta_hat_n - theta)| > radius_n) <= alpha. The index is scaled by ``horizon`` (the number of
+    observations the mixture is tuned for) so both coefficients have the same scale; the prior precision is
+    TREND_PRIOR * horizon on each. The ridge bias is accounted for, so this is the OLS estimate's radius.
+    """
+    lam = TREND_PRIOR * horizon
+    g00, g01 = float(n), n * (n - 1) / (2.0 * horizon)
+    g11 = (n - 1) * n * (2 * n - 1) / (6.0 * horizon * horizon)
+    det = g00 * g11 - g01 * g01
+    if det <= 0:
+        return math.inf
+    w0, w1 = (g11 * u0 - g01 * u1) / det, (g00 * u1 - g01 * u0) / det  # G^-1 u
+    spread = u0 * w0 + u1 * w1 + lam * (w0 * w0 + w1 * w1)  # u'G^-1 u + u'G^-1 (lam I) G^-1 u
+    det_v = (g00 + lam) * (g11 + lam) - g01 * g01
+    bound = math.sqrt(2.0 * math.log(math.sqrt(det_v) / lam / alpha))
+    return sigma * bound * math.sqrt(spread)
+
+
+def _line(series: dict, cfg: CausalConfig) -> dict | None:
+    """Fit d_i = a + b*i by least squares from the streamed sums; None when the series cannot support a line.
+
+    Returns the gap at the latest observation, the arms' fitted levels there, the slope, and the noise scale of
+    the residuals: their sd, inflated for autocorrelation as in ``long_run_sd`` but with a larger margin.
+    """
+    n, batches = series["n_obs"], series["batches"]
+    if "cov_t" not in series or n < 4 or batches < 2:
+        return None
+    s, m = series["s"], series["s"] / n
+    mid = (n - 1) / 2.0
+    sxx = n * (n * n - 1) / 12.0
+    cov_d = series["cov_t"] - series["cov_c"]
+    slope = cov_d / sxx
+    gamma0 = max(series["ss"] / n - m * m, 0.0)
+    rss = max(n * gamma0 - cov_d * cov_d / sxx, 0.0)
+    # lag-1 products of the residuals r_i = (d_i - m) - slope * (i - mid), expanded over the streamed sums
+    first, last = series["first"] - m, series["last"] - m
+    dd = series["lag"] - m * ((s - series["first"]) + (s - series["last"])) + (n - 1) * m * m
+    d_x_back = cov_d - first * (-mid) + first  # sum of delta_i * xc_{i-1}
+    d_x_fwd = cov_d - last * mid - last  # sum of delta_{i-1} * xc_i
+    xx = sxx - mid * mid - mid
+    cross = dd - slope * (d_x_back + d_x_fwd) + slope * slope * xx
+    phi_hat = cross / rss if rss > 0 else 0.0
+    phi = min(0.97, max(0.0, phi_hat + TREND_PHI_MARGIN / math.sqrt(n) + TREND_PHI_SMALL_N / n))
+    resid_var = rss / (n - 2)
+    sd = math.sqrt(resid_var * (1 + phi) / (1 - phi))
+    t_end = series["t_sum"] / n + series["cov_t"] / sxx * mid
+    c_end = series["c_sum"] / n + series["cov_c"] / sxx * mid
+    per_batch = max(1, round((n - series["pending"]) / batches))
+    return {"n": n, "gap": t_end - c_end, "t_end": t_end, "c_end": c_end, "slope": slope, "sd": sd, "phi": phi,
+            "horizon": float(cfg.target_batches * per_batch)}
+
+
 @dataclass
 class Judgement:
     decision: str
@@ -246,13 +333,23 @@ class Judgement:
     treatment_level: float | None = None
     control_level: float | None = None
     reason: str = ""
+    basis: str = "mean"  # "mean": the gap averaged over the window; "latest": the gap now, from the fitted line
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig) -> Judgement:
-    """Decide whether the treatment arm causally beats control by the predicted amount."""
+    """Decide whether the treatment arm causally beats control by the predicted amount.
+
+    Two tests share ``cfg.alpha``. The mean test (the gap averaged over the window) has alpha * (1 - trend_share),
+    the growth test (the gap now, read off a line fitted through the window) has alpha * trend_share, so a false
+    verdict from either is within the 5% budget (union bound). Under no effect the gap has neither a level nor a
+    trend, so both are valid nulls. A fix that builds up (it stops a leak) is confirmed by the growth test; the
+    mean test cannot refute it while the growth test still allows the predicted benefit. A series saved before
+    the growth test existed has no line to fit: it is judged by the mean test alone, at the full alpha.
+    The ``lower`` / ``upper`` reported are 1 - alpha intervals; the verdict uses the stricter split ones.
+    """
     n_obs, n = series["n_obs"], series["batches"]
     if n_obs == 0:
         return Judgement(CONTINUE, 0, reason="no paired samples yet")
@@ -261,31 +358,70 @@ def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig)
     if n < 2:
         return Judgement(CONTINUE, n, treatment_level=t_level, control_level=c_level,
                          reason="collecting batches")
+    capable = "cov_t" in series
+    a_mean = cfg.alpha * (1 - cfg.trend_share) if capable else cfg.alpha
+    a_line = cfg.alpha * cfg.trend_share
     scale = max(abs(c_level), 1e-9)
     mean_d = series["s"] / n_obs
     sd, _ = long_run_sd(series)
     sigma = max(sd, cfg.noise_floor * scale, 1e-12)
     per_batch = max(1, round(n_obs / n))  # the mixture is tuned to be tightest near target_batches looks
-    radius = confidence_radius(n_obs, sigma, cfg.alpha, sigma * sigma * cfg.target_batches * per_batch)
+    rho = sigma * sigma * cfg.target_batches * per_batch
     sign = benefit_sign(comparator)
     effect = sign * mean_d / scale
+    radius, radius_dec = (confidence_radius(n_obs, sigma, a, rho) for a in (cfg.alpha, a_mean))
     lower, upper = (sign * mean_d - radius) / scale, (sign * mean_d + radius) / scale
+    lower_dec, upper_dec = (sign * mean_d - radius_dec) / scale, (sign * mean_d + radius_dec) / scale
+
+    # the growth test, on the gap at the latest observation
+    line = _line(series, cfg) if n >= cfg.min_batches else None
+    grown = None  # (effect, lower, upper, lower_dec, upper_dec, growing)
+    if line is not None:
+        scale_l = max(abs(line["c_end"]), 0.1 * scale, 1e-9)
+        sigma_l = max(line["sd"], cfg.noise_floor * scale_l, 1e-12)
+        h, k = line["horizon"], line["n"]
+        u1 = (k - 1) / h
+        r, r_dec = (trend_radius(k, h, sigma_l, a, 1.0, u1) for a in (cfg.alpha, a_line))
+        rb = trend_radius(k, h, sigma_l, cfg.alpha, 0.0, 1.0 / h)  # the slope's own interval
+        g = sign * line["gap"]
+        grown = (g / scale_l, (g - r) / scale_l, (g + r) / scale_l, (g - r_dec) / scale_l, (g + r_dec) / scale_l,
+                 abs(line["slope"]) > rb)
+
     j = Judgement(CONTINUE, n, round(effect, 4), round(lower, 4), round(upper, 4), t_level, c_level)
 
-    if upper < -cfg.harm_margin:
+    def use_line() -> None:
+        j.effect, j.lower, j.upper, j.basis = (round(grown[0], 4), round(grown[1], 4), round(grown[2], 4), "latest")
+
+    if upper_dec < -cfg.harm_margin:
         j.decision, j.reason = HARM, f"treatment is worse than control by more than {cfg.harm_margin:.0%}"
+        return j
+    if grown is not None and grown[4] < -cfg.harm_margin:
+        j.decision, j.reason = HARM, f"treatment is worse than control by more than {cfg.harm_margin:.0%}"
+        use_line()
         return j
     if n < cfg.min_batches:
         j.reason = f"{n}/{cfg.min_batches} batches"
         return j
     needed = max(predicted_effect(comparator, value), cfg.min_effect)
     level_ok = comparator.is_relative or holds(comparator, value, t_level, None)
-    if lower > 0 and effect >= needed and level_ok:
+    by_mean = lower_dec > 0 and effect >= needed and level_ok
+    by_line = (grown is not None and grown[3] > 0 and grown[0] >= needed
+               and (comparator.is_relative or holds(comparator, value, line["t_end"], None)))
+    if by_mean or by_line:
         j.decision, j.reason = CONFIRMED, "treatment beats control by the predicted amount"
-    elif upper < needed:
+        if by_line and (grown[5] or not by_mean):
+            use_line()
+        return j
+    ruled_out = upper_dec < needed and (grown is None and not capable or grown is not None and grown[4] < needed)
+    # a gap that already looks worse than the harm margin is left to the harm test (which labels it as such)
+    # rather than closed as "not proven" a look or two before it can say so
+    looks_harmful = effect < -cfg.harm_margin or (grown is not None and grown[0] < -cfg.harm_margin)
+    if ruled_out and not looks_harmful:
         j.decision, j.reason = REFUTED, f"the predicted benefit of {needed:.0%} is ruled out"
     else:
         j.reason = "not yet decisive"
+    if grown is not None and grown[5]:
+        use_line()
     return j
 
 
@@ -319,5 +455,6 @@ def describe(metric: str, j: Judgement, cfg: CausalConfig) -> str:
         return f"{metric}: {j.reason}"
     level = (f", treatment {j.treatment_level:.3g} vs control {j.control_level:.3g}"
              if j.treatment_level is not None else "")
-    return (f"{metric}: benefit {j.effect:+.1%} vs control ({1 - cfg.alpha:.0%} CS {j.lower:+.1%}..{j.upper:+.1%}, "
-            f"{j.batches} batches{level})")
+    when = " now" if j.basis == "latest" else ""  # a benefit that builds up is read at the latest look
+    return (f"{metric}: benefit {j.effect:+.1%} vs control{when} "
+            f"({1 - cfg.alpha:.0%} CS {j.lower:+.1%}..{j.upper:+.1%}, {j.batches} batches{level})")
