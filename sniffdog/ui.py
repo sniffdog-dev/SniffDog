@@ -50,7 +50,7 @@ SLASH_COMMANDS = {
 }
 
 # the one tool that changes the cluster; everything else reads, plans or takes notes
-CHANGES = {"run_canary"}
+CHANGES = {"run_canary", "test_change", "ship_change"}
 # shown the moment they start, because they run long or stop for a person
 SHOWN_AT_ONCE = CHANGES | {"task"}
 
@@ -82,6 +82,15 @@ def call_line(name: str, args: dict) -> str:
         line = f"dry-run {a.get('contract_id', '?')}"
     elif name == "run_canary":
         line = f"run canary {a.get('contract_id', '?')}"
+    elif name == "propose_change":
+        what = ", ".join([*(f"{k}={v}" for k, v in (a.get("env") or {}).items()),
+                          *([f"image {a['image']}"] if a.get("image") else []),
+                          *(f"{k} {a[k]}" for k in ("memory_limit", "cpu_limit") if a.get(k))])
+        line = f"propose {ns}/{a.get('deployment', '?')}: {what}"
+    elif name == "test_change":
+        line = f"test {a.get('submission_id', '?')} on a copy"
+    elif name == "ship_change":
+        line = f"ship {a.get('submission_id', '?')}"
     elif name == "report_incident":
         line = f"record incident {ns}/{a.get('deployment', '?')} ({a.get('failure_type', '?')})"
     elif name == "comment_on_fix":

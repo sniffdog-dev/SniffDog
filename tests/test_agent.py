@@ -295,3 +295,82 @@ def test_a_broken_preview_never_breaks_the_turn(backend):
                         Session(backend=backend, cluster=fake_cluster()), InMemorySaver())
     asyncio.run(turn(agent, "t1", "hi", approve=None, on_message=said.append, on_token=explode))
     assert said == ["all good"]
+
+
+# ── the agent's own config, image and resource fixes, tested like any agent's ──
+
+SUBMITTED = {"submission_id": "sub_0000000000a1", "contract_id": "fc_cfg0001", "status": "awaiting_approval"}
+CONTRACT = {"hypothesis": "cache oversized", "actions": [{"kind": "patch_container", "namespace": "shop",
+            "target": "checkout", "container_patch": {"container": "app", "env": {"CACHE_MB": "64"},
+                                                      "image": None, "resources": {}}}],
+            "expectations": [{"metric": "memory_usage", "comparator": "drop_pct", "value": 30.0,
+                              "within_seconds": 480}], "abort_if": []}
+
+
+def _referee_stubs(backend, monkeypatch, approved):
+    seen = {"submitted": [], "approved": []}
+    monkeypatch.setattr(backend, "ensure_agent", lambda name: seen.setdefault("agent", name))
+    monkeypatch.setattr(backend, "referee_submit",
+                        lambda payload, agent=None: seen["submitted"].append((payload, agent)) or SUBMITTED)
+    monkeypatch.setattr(backend, "referee_contract", lambda sid: CONTRACT)
+    monkeypatch.setattr(backend, "referee_approve",
+                        lambda sid: seen["approved"].append(sid) or approved)
+    return seen
+
+
+def _proposes_then_tests(messages):
+    res = tool_results(messages)
+    if "propose_change" not in res:
+        return call("propose_change", namespace="shop", deployment="checkout", container="app",
+                    env={"CACHE_MB": "64"}, metric="memory_usage", direction="down", min_effect_pct=30,
+                    why="the cache is sized larger than the pod can hold")
+    if "test_change" not in res:
+        return call("test_change", submission_id="sub_0000000000a1")
+    return AIMessage(content="test: " + res["test_change"][:300])
+
+
+def test_the_agent_proposes_a_config_fix_and_testing_it_waits_for_a_person(backend, monkeypatch):
+    seen = _referee_stubs(backend, monkeypatch, approved={})
+    asked = []
+
+    async def reject(req):
+        asked.append(req)
+        return {"type": "reject", "message": "not during the sale"}
+
+    said, tools = run_agent(backend, _proposes_then_tests, reject)
+    payload, agent = seen["submitted"][0]
+    assert agent == "sniffdog" and seen["agent"] == "sniffdog"  # its own fixes are scored like any agent's
+    assert payload == {"workload": {"namespace": "shop", "deployment": "checkout"},
+                       "change": [{"container": "app", "env": {"CACHE_MB": "64"}}],
+                       "claim": {"metric": "memory_usage", "direction": "down", "min_effect_pct": 30.0},
+                       "incident": {"summary": "the cache is sized larger than the pod can hold"}}
+    assert [r["name"] for r in asked] == ["test_change"]
+    assert "CACHE_MB=64" in asked[0]["description"] and "memory_usage" in asked[0]["description"]
+    assert seen["approved"] == []  # rejected: no copy was made
+    assert "not during the sale" in said[-1]
+
+
+def test_an_approved_change_is_tested_on_live_traffic_and_the_verdict_comes_back(backend, monkeypatch):
+    seen = _referee_stubs(backend, monkeypatch, approved={"words": "Proven", "sentence": "Proven: memory use fell"})
+
+    async def approve(req):
+        return {"type": "approve"}
+
+    said, tools = run_agent(backend, _proposes_then_tests, approve)
+    assert tools == ["propose_change", "test_change"]
+    assert seen["approved"] == ["sub_0000000000a1"]
+    assert "Proven: memory use fell" in said[-1]
+
+
+def test_a_change_with_nothing_to_change_is_refused_before_anything_is_submitted(backend, monkeypatch):
+    seen = _referee_stubs(backend, monkeypatch, approved={})
+
+    def decide(messages):
+        res = tool_results(messages)
+        if "propose_change" not in res:
+            return call("propose_change", namespace="shop", deployment="checkout", container="app",
+                        metric="memory_usage", direction="down", min_effect_pct=30, why="?")
+        return AIMessage(content=res["propose_change"])
+
+    said, _ = run_agent(backend, decide, None)
+    assert seen["submitted"] == [] and "env, image or a limit" in said[-1]
