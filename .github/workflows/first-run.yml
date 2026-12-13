@@ -44,8 +44,8 @@ jobs:
       - name: recording tools
         run: |
           pip install "asciinema>=2.4,<3"
-          curl -fsSL -o /usr/local/bin/agg https://github.com/asciinema/agg/releases/latest/download/agg-x86_64-unknown-linux-gnu
-          chmod +x /usr/local/bin/agg
+          sudo curl -fsSL -o /usr/local/bin/agg https://github.com/asciinema/agg/releases/latest/download/agg-x86_64-unknown-linux-gnu
+          sudo chmod +x /usr/local/bin/agg
       - name: the first run, recorded
         run: |
           mkdir -p "$OUT"
