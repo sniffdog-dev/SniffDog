@@ -301,7 +301,7 @@ class ChatUI:
 
     def _call(self, name: str, line: str) -> None:
         style, mark = ("change", "▲") if name in CHANGES else ("read", "›")
-        self.console.print(f"  [{style}]{mark} {escape(line)}[/]")
+        self.console.print(f"  [{style}]{mark} {escape(line)}[/]", no_wrap=True, overflow="ellipsis")
 
     def tool(self, name: str, args: dict, call_id: str | None = None) -> None:
         """A read is held until its result arrives, so each call is printed with what it found even when several

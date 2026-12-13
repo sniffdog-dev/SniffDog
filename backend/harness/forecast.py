@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import os
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -32,6 +33,23 @@ class ModelMissing(RuntimeError):
     @property
     def sentence(self) -> str:
         return str(self)
+
+
+@contextmanager
+def _quiet_stderr():
+    """Hide what native code writes to standard error: it goes to the file descriptor, past ``sys.stderr``."""
+    try:
+        saved = os.dup(2)
+    except OSError:  # no standard error to hide
+        yield
+        return
+    try:
+        with open(os.devnull, "w") as null:
+            os.dup2(null.fileno(), 2)
+            yield
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
 
 
 def model_path() -> Path:
@@ -58,9 +76,10 @@ class Toto:
     @classmethod
     def session(cls):
         if cls._session is None:
-            import onnxruntime as ort
+            with _quiet_stderr():  # hardware discovery warns while the library loads, before a log level can be set
+                import onnxruntime as ort
 
-            ort.set_default_logger_severity(3)  # errors only: its hardware discovery warns on machines without a GPU
+            ort.set_default_logger_severity(3)  # errors only from here on
             so = ort.SessionOptions()
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             so.inter_op_num_threads = 1

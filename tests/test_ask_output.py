@@ -15,10 +15,10 @@ runner = CliRunner()
 @pytest.fixture()
 def scripted(monkeypatch):
     """The agent's turn replaced by a script of what it says and calls, in order (no model, no cluster)."""
-    steps, answers = [], []
+    steps, answers, built = [], [], {}
     monkeypatch.setattr(agent, "model_chain",
                         lambda spec=None: SimpleNamespace(primary=object(), fallbacks=[], primary_spec="scripted:x"))
-    monkeypatch.setattr(agent, "build_agent", lambda *a, **k: object())
+    monkeypatch.setattr(agent, "build_agent", lambda *a, **k: built.update(k) or object())
 
     @asynccontextmanager
     async def no_saver():
@@ -40,7 +40,7 @@ def scripted(monkeypatch):
                 answers.append(await approve({"name": payload[0], "args": payload[1]}))
 
     monkeypatch.setattr(agent, "turn", turn)
-    return SimpleNamespace(steps=steps, answers=answers)
+    return SimpleNamespace(steps=steps, answers=answers, built=built)
 
 
 INVESTIGATION = [
@@ -85,3 +85,12 @@ def test_a_change_that_needs_approval_is_not_reported_as_the_persons_refusal(scr
     told = scripted.answers[0]["message"]
     assert "sniffdog referee approve sub_82f3a24d1cda" in told
     assert "nobody" in told.lower() and "not refused" in told.lower()
+
+
+def test_the_agent_is_told_a_one_off_run_cannot_be_answered(scripted):
+    """Seen in the second recorded run: `sniffdog ask` ended with "Shall I go ahead with the test?"."""
+    from sniffdog.cli import app
+
+    runner.invoke(app, ["ask", "fix it"])
+    told = scripted.built["environment"]
+    assert "cannot reply" in told and "sniffdog referee approve" in told

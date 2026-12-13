@@ -262,7 +262,7 @@ def _require_person(action: str) -> None:
 def _tool_line(name: str, args: dict) -> None:
     from .ui import call_line
 
-    console.print(f"  [dim]› {escape(call_line(name, args))}[/]")
+    console.print(f"  [dim]› {escape(call_line(name, args))}[/]", no_wrap=True, overflow="ellipsis")
 
 
 def _progress(as_json: bool):
@@ -272,7 +272,8 @@ def _progress(as_json: bool):
     from .ui import call_line, make_console
 
     err = make_console(stderr=True)
-    return lambda name, args: err.print(f"  [dim]› {escape(call_line(name, args))}[/]")
+    return lambda name, args: err.print(f"  [dim]› {escape(call_line(name, args))}[/]", no_wrap=True,
+                                        overflow="ellipsis")
 
 
 def _narration(as_json: bool):
@@ -302,6 +303,10 @@ def _show_notes(notes, scope: str | None) -> None:
         where = n["scope"] or "everywhere"
         t.add_row(n["id"], escape(n["text"]), f"{escape(where)} · {age(n['created_at'])}")
     console.print(t)
+
+
+_ONE_OFF = ("This is a one-off `sniffdog ask` run: the person cannot reply. Never end with a question or an offer. End "
+            "with what they run next, for example `sniffdog referee approve <id>` to test a proposed change.")
 
 
 def _headless_hint(tool: str, args: dict) -> str:
@@ -631,6 +636,7 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
     async def go():
         async with checkpointer_cm() as saver:
             environment = doctor.environment_text(await asyncio.to_thread(doctor.preflight))
+            environment = f"{environment}\n{_ONE_OFF}".strip()
             from backend.harness import kube
 
             from .memory import Notes

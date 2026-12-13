@@ -122,5 +122,9 @@ fi
 
 say ""
 say "Sniffdog is installed: sniffdog $installed"
-say "Next: run  sniffdog   (the first run asks for a model API key and offers to register your email, which is optional; sniffdog doctor shows what is connected)"
-say "In Claude Code:  /plugin marketplace add sniffdog-dev/sniffdog_plugin  then  /plugin install sniffdog@sniffdog"
+say "Next: run  sniffdog"
+say "  The first run asks for a model API key. Registering your email is optional."
+say "  sniffdog doctor shows what is connected."
+say "In Claude Code:"
+say "  /plugin marketplace add sniffdog-dev/sniffdog_plugin"
+say "  /plugin install sniffdog@sniffdog"
