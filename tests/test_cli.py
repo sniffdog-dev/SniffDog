@@ -188,3 +188,14 @@ def test_a_headless_run_names_the_command_that_approves_each_kind_of_change():
     assert "sniffdog referee approve sub_1" in _headless_hint("test_change", {"submission_id": "sub_1"})
     assert "sniffdog referee promote sub_1" in _headless_hint("ship_change", {"submission_id": "sub_1"})
     assert "no human" in _headless_hint("practice", {"action": "start"})
+
+
+def test_ask_with_json_shows_its_progress_on_stderr_and_keeps_stdout_for_the_json(capsys):
+    """A script (or a recording) sees each step as it happens; the JSON on stdout stays parseable."""
+    from sniffdog.cli import _progress
+
+    _progress(True)("k8s_get", {"kind": "pods", "namespace": "shop"})
+    out = capsys.readouterr()
+    assert out.out == "" and "›" in out.err and "shop" in out.err
+    _progress(False)("k8s_get", {"kind": "pods", "namespace": "shop"})
+    assert "›" in capsys.readouterr().out

@@ -265,6 +265,16 @@ def _tool_line(name: str, args: dict) -> None:
     console.print(f"  [dim]› {escape(call_line(name, args))}[/]")
 
 
+def _progress(as_json: bool):
+    """Where `ask` shows each tool call as it happens: the terminal, or stderr with --json (stdout stays JSON)."""
+    if not as_json:
+        return _tool_line
+    from .ui import call_line, make_console
+
+    err = make_console(stderr=True)
+    return lambda name, args: err.print(f"  [dim]› {escape(call_line(name, args))}[/]")
+
+
 def _show_notes(notes, scope: str | None) -> None:
     from .memory import age
 
@@ -581,6 +591,7 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
     chain = _run(lambda: agent_mod.model_chain(model))
     meter = make_meter()
     transcript: list[dict] = []
+    progress = _progress(as_json)
 
     def switched(frm: str, to: str, reason: str) -> None:
         transcript.append({"switched": {"from": frm, "to": to, "reason": reason}})
@@ -603,8 +614,7 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
                                 meter=meter, environment=environment)
             await turn(agent, f"ask-{uuid.uuid4().hex[:8]}", question, approve=reject,
                        on_message=lambda m: transcript.append({"assistant": m}),
-                       on_tool=lambda n, a: (transcript.append({"tool": n, "args": a}),
-                                             None if as_json else _tool_line(n, a)))
+                       on_tool=lambda n, a: (transcript.append({"tool": n, "args": a}), progress(n, a)))
 
     try:
         asyncio.run(go())
