@@ -33,6 +33,15 @@ for t in json.load(open(sys.argv[1], encoding="utf-8")):
         print(t["assistant"])
 PY
   [ $code -eq 0 ] || { miss "sniffdog ask exited $code"; return; }
+  sid=$(grep -oE 'sub_[0-9a-f]{12}' "$OUT/transcript.json" | tail -1)
+  if [ -n "$sid" ]; then  # the agent proposed a config fix itself: the person tests it on a copy
+    echo "$sid" > "$OUT/agent-submission-id.txt"
+    idle "the agent proposed a config fix; the next step tests it on a copy taking live traffic (sped up)"
+    say "sniffdog referee approve $sid"
+    SNIFFDOG_UNATTENDED_APPROVE=1 sniffdog referee approve "$sid" | tee "$OUT/agent-referee.txt" \
+      || { miss "the test of the agent's change $sid failed"; return; }
+    return
+  fi
   id=$(grep -oE 'fc_[0-9a-f]{12}' "$OUT/transcript.json" | tail -1)
   [ -n "$id" ] || id=$(sniffdog fixes --json | grep -oE 'fc_[0-9a-f]{12}' | head -1)
   [ -n "$id" ] || { miss "the agent proposed no fix (its answer is in transcript.json)"; return; }
@@ -73,6 +82,10 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 v = d.get("verdict") or {}
 print(f"agent's fix {d.get('fix_class')}: {d.get('status')} — {v.get('sentence') or d.get('outcome') or ''}")
 PY
+  grep -q "Proven" "$OUT/agent-verdict.txt" && proven=1
+fi
+if [ -f "$OUT/agent-referee.txt" ]; then
+  grep -iE "proven|not proven|worse|inconclusive" "$OUT/agent-referee.txt" | head -3 | tee "$OUT/agent-verdict.txt"
   grep -q "Proven" "$OUT/agent-verdict.txt" && proven=1
 fi
 if [ -f "$OUT/referee.txt" ]; then
