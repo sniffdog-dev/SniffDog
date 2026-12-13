@@ -212,7 +212,7 @@ def test_the_chat_loop_handles_slash_commands_and_exits_cleanly(tmp_path, monkey
 
     r = CliRunner().invoke(app, ["chat"], input="/help\n/fixes\n/nope\n/exit\n")
     assert r.exit_code == 0, r.output
-    assert "fixes that prove they work" in r.output and "@alice" in r.output
+    assert "know whether a fix worked" in r.output and "@alice" in r.output
     assert "/fixes" in r.output and "fc_chat01" in r.output
     assert "unknown command /nope" in r.output and "resume with: sniffdog chat --resume" in r.output
 
@@ -304,7 +304,7 @@ def test_the_first_run_connects_a_model_and_then_opens_the_chat(tmp_path, monkey
     r = CliRunner().invoke(cli.app, [], input="sk-ant-first\n/exit\n")
     assert r.exit_code == 0, r.output
     assert "no model configured" not in r.output
-    assert "key works" in r.output and "fixes that prove they work" in r.output  # set up, then the chat banner
+    assert "key works" in r.output and "know whether a fix worked" in r.output  # set up, then the chat banner
     assert llm.LLMConfig.load().chain == ["anthropic:claude-haiku-5-5"]
 
 

@@ -198,7 +198,7 @@ class ChatUI:
     # ── framing ──────────────────────────────────────────────────────────
 
     def banner(self) -> None:
-        title = Text.assemble(("sniffdog", "accent"), ("  fixes that prove they work", "muted"))
+        title = Text.assemble(("sniffdog", "accent"), ("  know whether a fix worked", "muted"))
         meta = Text.assemble(
             (f"@{self.handle}", "bold"), (f" ({self.mode})", "muted"),
             ("  ·  ", "muted"), (self.model or "model: default", "muted"),

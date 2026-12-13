@@ -74,7 +74,7 @@ class _Commands(TyperGroup):
 
 
 app = typer.Typer(cls=_Commands, rich_markup_mode="rich",
-                  help="Sniffdog: fixes that prove they work.\n\nRun [bold]sniffdog[/] with no command for the home "
+                  help="Sniffdog: know whether a fix worked.\n\nRun [bold]sniffdog[/] with no command for the home "
                        "screen. On a new machine it first finds what it can connect to ([bold]sniffdog connect[/] "
                        "does that again any time); [bold]sniffdog doctor[/] checks everything in depth.")
 console = make_console()
@@ -184,7 +184,7 @@ def _register_first_run() -> None:
         return
     if not telemetry.stats_enabled():  # DO_NOT_TRACK or SNIFFDOG_TELEMETRY=off: don't ask for an email either
         return
-    console.print("[accent]sniffdog[/]  [muted]fixes that prove they work[/]\n")
+    console.print("[accent]sniffdog[/]  [muted]know whether a fix worked[/]\n")
     console.print("Welcome to Sniffdog: free and open source. Register your email to hear about releases "
                   "and the paid team plan, or press Enter to skip.")
     console.print(f"[muted]{escape(telemetry.NOTICE)}[/]\n")
@@ -407,7 +407,7 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
         # nothing is set up and a person is here: connect a model now instead of sending them to another command
         from . import setup_cli
 
-        console.print("[accent]sniffdog[/]  [muted]fixes that prove they work[/]\n")
+        console.print("[accent]sniffdog[/]  [muted]know whether a fix worked[/]\n")
         console.print("First, a model for the agent to think with (one minute).")
         if not setup_cli.guided(llm.KeyStore(), llm.LLMConfig.load()):
             raise typer.Exit(1)

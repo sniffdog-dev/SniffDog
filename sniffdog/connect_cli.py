@@ -262,7 +262,7 @@ def choose_team(con, f: C.Found, ask: bool) -> str:
 def run(*, ask: bool = True, cloud: bool = True, first_run: bool = False) -> list[str]:
     con = kit.console()
     if first_run:
-        con.print("\n  [accent]sniffdog[/]  [muted]fixes that prove they work[/]")
+        con.print("\n  [accent]sniffdog[/]  [muted]know whether a fix worked[/]")
         con.print("  [muted]First, a look at what this machine can reach (a few seconds).[/]")
     with con.status("[muted]looking for clusters, metrics, models and your team…[/]", spinner="dots"):
         f = C.discover(cloud=cloud)
