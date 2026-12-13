@@ -384,6 +384,16 @@ def _mark(c: Check) -> tuple[str, str]:
     return ("✓", "ok") if c.ok else ("✗", "bad")
 
 
+def _styled(text: str, style: str = ""):
+    """A check's words with each `command` set in bold instead of wrapped in backticks."""
+    from rich.text import Text
+
+    out = Text(style=style)
+    for i, part in enumerate(text.split("`")):
+        out.append(part, style="bold" if i % 2 else None)
+    return out
+
+
 def checks_table(checks: list[Check], full: bool = False):
     """The checks as rows: a mark and a name, then what was found; under it what to do, and with `full` the longer
     story."""
@@ -395,11 +405,11 @@ def checks_table(checks: list[Check], full: bool = False):
     table.add_column(overflow="fold")
     for c in checks:
         mark, style = _mark(c)
-        found = Text(c.detail, style="muted" if c.ok is None and c.optional else "")
+        found = _styled(c.detail, "muted" if c.ok is None and c.optional else "")
         if c.fix and c.ok is not True:
-            found.append("\n" + c.fix, style="muted")
+            found.append_text(_styled("\n" + c.fix, "muted"))
         if full and c.more:
-            found.append("\n" + c.more, style="muted")
+            found.append_text(_styled("\n" + c.more, "muted"))
         table.add_row(Text(f"{mark} {c.name}", style=style), found)
     return table
 
@@ -413,7 +423,7 @@ def render(console, checks: list[Check], full: bool = False) -> None:
     console.print(Padding(checks_table(shown, full=full), (0, 0, 0, 2)))
     if extras and not full:
         console.print(f"\n  [muted]not set up (optional):[/] {escape(' · '.join(c.name for c in extras))}")
-        console.print("  [muted]`sniffdog doctor --all` says what each one adds and how to set it up.[/]")
+        console.print("  [muted][bold]sniffdog doctor --all[/] says what each one adds and how to set it up.[/]")
 
 
 def doctor(as_json: bool = typer.Option(False, "--json", help="machine-readable"),
@@ -445,8 +455,8 @@ def doctor(as_json: bool = typer.Option(False, "--json", help="machine-readable"
     if broken:
         n = len(broken)
         console.print(f"[bad]{n} thing{'s' if n != 1 else ''} to fix[/] [muted](the ✗ lines above), then run "
-                      "`sniffdog doctor` again.[/]")
+                      "[bold]sniffdog doctor[/] again.[/]")
         raise typer.Exit(1)
     console.print("[ok]Ready.[/] " + ("Ask Claude to fix something in the cluster; its fixes are tested on a copy first."
-                                      if plugin else "Run `sniffdog` and describe a symptom, or paste an alert.")
-                  + ("" if plugin else "\n[muted]`sniffdog brief` shows what died overnight.[/]"))
+                                      if plugin else "Run [bold]sniffdog[/] and describe a symptom, or paste an alert.")
+                  + ("" if plugin else "\n[muted][bold]sniffdog brief[/] shows what died overnight.[/]"))

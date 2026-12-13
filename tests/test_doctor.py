@@ -164,7 +164,7 @@ def test_the_report_is_one_line_a_check_and_the_optional_extras_fold_into_one_li
     assert rows[first:last + 1] == marks, "\n".join(rows)
     extras = next(line for line in rows if "not set up (optional)" in line)
     assert all(name in extras for name in ("local model", "sandbox", "black box", "slack", "gitops", "team"))
-    assert "sniffdog doctor --all" in out
+    assert "sniffdog doctor --all" in out and "`" not in out  # commands are styled, not wrapped in backticks
     for detail in ("vcluster.com", "sniffdog setup --slack", "mistral.rs", "token counts", "http_requests_total",
                    "107 ms", "checked in default"):
         assert detail not in out
@@ -179,6 +179,7 @@ def test_all_shows_what_each_extra_adds_and_how_to_set_it_up(home, cluster, monk
     for detail in ("vcluster", "sniffdog setup --slack", "mistral.rs", "sniffdog brief --live", "sniffdog.dev/pricing"):
         assert detail in r.text
     assert "not set up (optional):" not in r.text
+    assert "`" not in r.text
 
 
 def test_a_check_that_works_only_in_part_is_marked_and_says_what_to_do(home, cluster, monkeypatch):  # noqa: F811

@@ -26,7 +26,7 @@ sniffdog doctor || fail "the doctor found a problem"
 hold 4
 
 agent_path() {
-  q="checkout in namespace shop sits at about 90% of its memory limit; find out why and propose a fix"
+  q="checkout in shop is at 90% of its memory limit; find out why and propose a fix"
   say "sniffdog ask \"$q\""
   # what a person sees (kept in answer.txt for the ids): colours and the terminal's width survive the pipe
   FORCE_COLOR=1 COLUMNS="${COLUMNS:-$(tput cols 2>/dev/null || echo 110)}" sniffdog ask "$q" | tee "$OUT/answer.txt"
