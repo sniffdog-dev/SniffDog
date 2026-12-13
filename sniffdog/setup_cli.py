@@ -65,15 +65,13 @@ def show_thinking(cfg: llm.LLMConfig) -> None:
 
     con = _console()
     mode, effort = thinking.choice(os.environ, cfg)
-    chosen = thinking.is_chosen(os.environ, cfg)
     over = [v for v in ("SNIFFDOG_AGENT_THINKING", "SNIFFDOG_AGENT_EFFORT") if os.environ.get(v, "").strip()]
     con.print(f"thinking: {thinking.MODES[mode]} · effort: {thinking.EFFORTS[effort]}"
-              + (f" [muted](set by {', '.join(over)})[/]" if over else "")
-              + ("" if chosen else " [muted](not chosen yet)[/]"))
-    for line in thinking.describe(_chain(cfg), mode, effort, chosen=chosen):
+              + (f" [muted](set by {', '.join(over)})[/]" if over else ""))
+    for line in thinking.describe(_chain(cfg), mode, effort):
         con.print(f"  [muted]{escape(line)}[/]")
-    con.print("[muted]change it: sniffdog setup --thinking off|between|adaptive --effort default|low|medium|high|"
-              "xhigh|max, or /thinking in the chat[/]")
+    con.print("[muted]change it: sniffdog setup --thinking default|off|between|adaptive --effort default|low|medium|"
+              "high|xhigh|max, or /thinking in the chat[/]")
 
 
 def choose_thinking(cfg: llm.LLMConfig) -> bool:
@@ -81,7 +79,8 @@ def choose_thinking(cfg: llm.LLMConfig) -> bool:
     from . import thinking
     from .connect_cli import pick
 
-    mode = pick("Thinking", [(k, f"{v} · {thinking.MODE_HELP[k]}") for k, v in thinking.MODES.items()], cfg.thinking)
+    mode = pick("Thinking", [(k, f"{v} · {thinking.MODE_HELP[k]}") for k, v in thinking.MODES.items()],
+                cfg.thinking or "default")
     if mode is None:
         return False
     effort = pick("Effort", [(k, v + (" · the provider decides" if k == "default" else ""))
@@ -209,8 +208,8 @@ def setup(
                                                               "MODEL=INPUT,OUTPUT (e.g. openai/gpt-oss-120b=0,0)"),
     slack: bool = typer.Option(False, "--slack", help="connect Slack: the brief and every change in a channel, with "
                                                       "Keep / Undo / Approve buttons"),
-    thinking_mode: Optional[str] = typer.Option(None, "--thinking", help="off, between (thinks between tool calls) or "
-                                                                         "adaptive: for every model in the chain"),
+    thinking_mode: Optional[str] = typer.Option(None, "--thinking", help="default (each model's own), off, between "
+                                                                         "(thinks between tool calls) or adaptive"),
     effort: Optional[str] = typer.Option(None, "--effort", help="default, low, medium, high, xhigh or max"),
 ):
     """Connect a model: paste an API key and see it answer. Run it again to add a fallback for when one is down."""

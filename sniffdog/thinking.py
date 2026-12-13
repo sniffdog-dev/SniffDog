@@ -14,11 +14,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Mapping
 
-MODES = {"off": "Off", "between": "Between steps", "adaptive": "Adaptive"}
+MODES = {"default": "Default", "off": "Off", "between": "Between steps", "adaptive": "Adaptive"}
 EFFORTS = {"default": "Default", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high",
            "max": "Max"}
-MODE_HELP = {"off": "fastest and cheapest", "between": "thinks only between tool calls",
-             "adaptive": "the model decides when to think"}
+MODE_HELP = {"default": "each model's own setting (Claude: its lowest)", "off": "fastest and cheapest",
+             "between": "thinks only between tool calls", "adaptive": "the model decides when to think"}
 _ALIASES = {"on": "adaptive", "disabled": "off", "none": "off", "between_tools": "between"}
 
 BINDING_BETA = "thinking-binding-controls-2026-08-01"
@@ -33,15 +33,9 @@ class Plan:
 
 def choice(env: Mapping[str, str], cfg) -> tuple[str, str]:
     """(thinking, effort): the environment overrides the saved choice; a value that means nothing is ignored."""
-    thinking = mode(env.get("SNIFFDOG_AGENT_THINKING", "")) or mode(getattr(cfg, "thinking", "")) or "off"
+    thinking = mode(env.get("SNIFFDOG_AGENT_THINKING", "")) or mode(getattr(cfg, "thinking", "")) or "default"
     effort = effort_level(env.get("SNIFFDOG_AGENT_EFFORT", "")) or effort_level(getattr(cfg, "effort", "")) or "default"
     return thinking, effort
-
-
-def is_chosen(env: Mapping[str, str], cfg) -> bool:
-    """Whether the person chose anything. Until they do, providers other than Claude keep their own defaults."""
-    return bool(mode(env.get("SNIFFDOG_AGENT_THINKING", "")) or effort_level(env.get("SNIFFDOG_AGENT_EFFORT", ""))
-                or mode(getattr(cfg, "thinking", "")) or effort_level(getattr(cfg, "effort", "")))
 
 
 def mode(v: str) -> str | None:
@@ -72,17 +66,18 @@ def from_words(words: str) -> tuple[str | None, str | None, str | None]:
     return m, e, None
 
 
-def describe(chain: list[str], thinking: str, effort: str, chosen: bool = True) -> list[str]:
+def describe(chain: list[str], thinking: str, effort: str) -> list[str]:
     """One line per model in the chain: what it will actually do with the choice."""
-    return [plan(spec, thinking, effort, chosen=chosen).says for spec in chain]
+    return [plan(spec, thinking, effort).says for spec in chain]
 
 
-def plan(spec: str, thinking: str, effort: str, *, chosen: bool = True) -> Plan:
+def plan(spec: str, thinking: str, effort: str) -> Plan:
+    """thinking "default" leaves the mode to the model: Claude gets its lowest (as before), the others their own."""
     provider, _, name = spec.partition(":")
     if provider == "anthropic" or (provider == "opencode" and name.startswith("claude-")):
-        return _claude(name, thinking, effort)  # Claude: the lowest thinking it accepts, chosen or not (as before)
-    if not chosen:
-        return Plan(says=f"{name or spec}: its provider's default (nothing chosen yet)")
+        return _claude(name, "off" if thinking == "default" else thinking, effort)
+    if thinking == "default" and effort == "default":
+        return Plan(says=f"{name or spec}: its provider's default")
     if provider == "openrouter":
         return _openrouter(name, thinking, effort)
     if provider in ("openai", "google", "groq"):
@@ -213,6 +208,8 @@ def _reasoning_effort(provider: str, name: str, thinking: str, effort: str) -> P
     if accepted is None:
         return Plan(says=f"{name}: no thinking settings known for this model; it runs with its defaults")
     levels = [a for a in accepted if a != "none"]
+    if thinking == "default":
+        thinking = "adaptive"  # only an effort was chosen: apply it, the mode stays the model's
     if thinking == "off" and "none" in accepted:
         return Plan({"reasoning_effort": "none"}, f"{name}: thinking off")
     if thinking in ("off", "between"):
@@ -229,7 +226,7 @@ def _reasoning_effort(provider: str, name: str, thinking: str, effort: str) -> P
 
 def _openrouter(name: str, thinking: str, effort: str) -> Plan:
     """OpenRouter takes one reasoning object for every model and fits it to the model (nearest level)."""
-    if thinking in ("off", "between"):  # "none" is refused by models that must reason; "minimal" never is
+    if thinking in ("off", "between"):  # "default" with an effort falls through to the effort below  # "none" is refused by models that must reason; "minimal" never is
         return Plan({"extra_body": {"reasoning": {"effort": "minimal"}}},
                     f"{name}: the least thinking the model allows (OpenRouter fits it to the model)")
     if effort == "default":

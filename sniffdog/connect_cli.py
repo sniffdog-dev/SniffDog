@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+
 import json
 import os
 import subprocess
@@ -28,10 +31,20 @@ def pick(message: str, options: list[tuple[Any, str]], default: Any = None) -> A
     from prompt_toolkit.styles import Style
 
     style = Style.from_dict({"selected-option": "bold #34d399", "number": "#8b9bb4", "frame.border": "#10b981"})
-    try:
+
+    def ask():
         return choice(message=HTML(f"<b>{_esc(message)}</b>"), options=[(v, HTML(_esc(label))) for v, label in options],
                       default=default if any(v == default for v, _ in options) else options[0][0], style=style,
                       symbol="❯")
+
+    try:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return ask()
+        # inside the chat, whose event loop is running: choice() starts its own, so it runs on another thread
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            return pool.submit(ask).result()
     except (KeyboardInterrupt, EOFError):
         return None
 

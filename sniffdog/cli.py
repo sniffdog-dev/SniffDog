@@ -318,7 +318,7 @@ def _thinking_command(arg: str) -> str | None:
     if problem:
         console.print(f"[dim]{escape(problem)}[/]")
         return None
-    cfg.thinking, cfg.effort = mode or cfg.thinking or "off", effort or cfg.effort
+    cfg.thinking, cfg.effort = mode or cfg.thinking, effort or cfg.effort  # a part left out stays as it was
     cfg.save()
     show_thinking(cfg)
     return "rebuild"

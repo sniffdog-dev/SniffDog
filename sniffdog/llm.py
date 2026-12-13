@@ -480,8 +480,7 @@ def build_model(spec: str, *, keys: KeyStore | None = None):
 
         cfg = LLMConfig.load()
         params = {"max_tokens": 4096, "timeout": 90,
-                  **thinking.plan(spec, *thinking.choice(os.environ, cfg), chosen=thinking.is_chosen(os.environ, cfg)
-                                  ).kwargs}
+                  **thinking.plan(spec, *thinking.choice(os.environ, cfg)).kwargs}
         base = {"base_url": "https://opencode.ai/inference/anthropic"} if provider == "opencode" else {}
         if "max_tokens" in params and params["max_tokens"] > 4096:
             params["timeout"] = 300  # a model that thinks can take minutes on a hard step
@@ -493,7 +492,7 @@ def build_model(spec: str, *, keys: KeyStore | None = None):
     from . import thinking
 
     cfg = LLMConfig.load()
-    extra = thinking.plan(spec, *thinking.choice(os.environ, cfg), chosen=thinking.is_chosen(os.environ, cfg)).kwargs
+    extra = thinking.plan(spec, *thinking.choice(os.environ, cfg)).kwargs
     return ChatOpenAI(model=name, api_key=key, base_url=base_url, max_retries=3, timeout=60, **extra)
 
 

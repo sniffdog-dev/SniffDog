@@ -1,7 +1,7 @@
 """One thinking and effort choice for the whole model chain, mapped to what each provider and model accepts."""
 
 from sniffdog.llm import LLMConfig
-from sniffdog.thinking import choice, is_chosen, plan
+from sniffdog.thinking import choice, plan
 
 BIND = {"prefix_mismatch_behavior": "drop_block"}
 BETA = ["thinking-binding-controls-2026-08-01"]
@@ -9,8 +9,7 @@ BETA = ["thinking-binding-controls-2026-08-01"]
 
 def test_the_choice_is_saved_with_the_chain_and_defaults_to_today(tmp_path):
     assert (LLMConfig().thinking, LLMConfig().effort) == ("", "")  # nothing chosen yet
-    assert choice({}, LLMConfig()) == ("off", "default") and not is_chosen({}, LLMConfig())
-    assert is_chosen({"SNIFFDOG_AGENT_EFFORT": "low"}, LLMConfig()) and is_chosen({}, LLMConfig(thinking="off"))
+    assert choice({}, LLMConfig()) == ("default", "default")
     LLMConfig(chain=["anthropic:claude-sonnet-5-5"], thinking="adaptive", effort="high").save(tmp_path / "llm.json")
     cfg = LLMConfig.load(tmp_path / "llm.json")
     assert (cfg.thinking, cfg.effort, cfg.chain) == ("adaptive", "high", ["anthropic:claude-sonnet-5-5"])
@@ -97,12 +96,40 @@ def test_claude_effort_is_the_nearest_level_each_model_accepts():
     assert plan("anthropic:claude-opus-5-5", "adaptive", "max").kwargs["effort"] == "max"
 
 
-def test_other_providers_keep_their_own_defaults_until_the_person_chooses():
+def test_the_default_mode_leaves_each_provider_its_own_setting():
     for spec in ("openai:gpt-5.5", "groq:openai/gpt-oss-120b", "google:gemini-2.5-flash", "openrouter:x/y"):
-        p = plan(spec, "off", "default", chosen=False)
+        p = plan(spec, "default", "default")
         assert p.kwargs == {} and "default" in p.says, spec
-    # Claude keeps today's behaviour either way: the lowest thinking it accepts
-    assert plan("anthropic:claude-haiku-5-5", "off", "default", chosen=False).kwargs == {"thinking": {"type": "disabled"}}
+    # Claude keeps today's behaviour: the lowest thinking it accepts
+    assert plan("anthropic:claude-haiku-5-5", "default", "default").kwargs == {"thinking": {"type": "disabled"}}
+
+
+def test_an_effort_alone_applies_and_leaves_the_mode_to_the_model():
+    """Seen in review: `--effort high` with no mode chosen sent GPT-5.6 reasoning_effort none."""
+    assert plan("openai:gpt-5.6", "default", "high").kwargs == {"reasoning_effort": "high"}
+    assert plan("openai:o3", "default", "xhigh").kwargs == {"reasoning_effort": "high"}
+    assert plan("openrouter:a/b", "default", "low").kwargs == {"extra_body": {"reasoning": {"effort": "low"}}}
+
+
+def test_pressing_enter_through_the_picker_changes_nothing(monkeypatch, tmp_path):
+    from sniffdog import connect_cli, llm, setup_cli
+
+    monkeypatch.setattr(llm, "HOME", tmp_path)
+    monkeypatch.delenv("SNIFFDOG_AGENT_THINKING", raising=False)
+    monkeypatch.delenv("SNIFFDOG_AGENT_EFFORT", raising=False)
+    monkeypatch.setattr(connect_cli, "pick", lambda message, options, default=None: default or options[0][0])
+    cfg = llm.LLMConfig(chain=["openai:gpt-5.5"])
+    setup_cli.choose_thinking(cfg)
+    assert plan("openai:gpt-5.5", *choice({}, llm.LLMConfig.load())).kwargs == {}
+
+
+def test_thinking_with_only_an_effort_keeps_the_mode(tmp_path, monkeypatch):
+    from sniffdog import cli, llm
+
+    monkeypatch.setattr(llm, "HOME", tmp_path)
+    monkeypatch.delenv("SNIFFDOG_AGENT_THINKING", raising=False)
+    assert cli._slash(None, "/thinking", "high") == "rebuild"
+    assert choice({}, llm.LLMConfig.load()) == ("default", "high")
 
 
 def test_off_on_other_providers_is_none_where_allowed_and_the_lowest_level_elsewhere():
@@ -139,3 +166,24 @@ def test_openai_style_models_are_built_with_the_choice(monkeypatch, tmp_path):
     llm.LLMConfig(thinking="adaptive", effort="high").save()
     assert llm.build_model("openai:gpt-5.5").reasoning_effort == "high"
     assert llm.build_model("openrouter:a/b").extra_body == {"reasoning": {"effort": "high"}}
+
+
+def test_the_picker_works_inside_the_running_chat(monkeypatch):
+    """Seen in review: prompt_toolkit's choice() runs its own event loop, and the chat already has one running."""
+    import asyncio
+
+    import prompt_toolkit.shortcuts as shortcuts
+
+    from sniffdog import cli, connect_cli
+
+    def choice(**kw):  # like the real one: it starts its own loop
+        asyncio.run(asyncio.sleep(0))
+        return "adaptive"
+
+    monkeypatch.setattr(shortcuts, "choice", choice)
+    monkeypatch.setattr(cli, "_can_prompt", lambda: True)
+
+    async def chat():
+        return connect_cli.pick("Thinking", [("off", "Off"), ("adaptive", "Adaptive")], "off")
+
+    assert asyncio.run(chat()) == "adaptive"
