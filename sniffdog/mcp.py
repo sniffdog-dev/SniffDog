@@ -317,6 +317,23 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return json.dumps(await asyncio.to_thread(presence.pulse))
 
     @mcp.tool(annotations=write)
+    async def practice(action: str = "start") -> dict:
+        """A real practice incident for someone who wants to see Sniffdog work when nothing is broken. "start" creates
+        namespace sniffdog-practice: a checkout service whose cache is sized too large for its pod, and a caller
+        sending it traffic (nothing else is touched). Then investigate it like any incident and submit_fix your fix:
+        it is tested on a copy on live traffic. "stop" removes the namespace (only if Sniffdog made it)."""
+        from . import practice as practice_mod
+
+        if action.strip().lower() == "stop":
+            return await asyncio.to_thread(practice_mod.stop)
+        result = await asyncio.to_thread(practice_mod.start)
+        if "error" not in result:
+            looking(practice_mod.NAMESPACE, "checkout")
+            result["next"] = ("Give it a minute to start and show memory readings, then investigate it like any "
+                              "incident (check_workload, kubectl logs) and submit_fix your fix; ask_person to test it.")
+        return result
+
+    @mcp.tool(annotations=write)
     async def fire_drill(action: str, drill_id: str = "", what: str = "", cause: str = "", player: str = "",
                          practice: bool = False, today: bool = False) -> dict:
         """An on-call drill on one of the person's own recent outages, with the cause hidden (from you too). action:

@@ -475,3 +475,24 @@ def test_the_person_calls_it_in_the_dialog(chat):  # noqa: F811
     sid, out = chat.talk(submit_and_ask, answer=ElicitResult(action="accept", content={"decision": A.RUN, "call": race.FAILS}))
     assert out["started"] and [(s["who"], s["works"]) for s in race.shots_on(sid)] == [("you", False)]
     assert asyncio.iscoroutinefunction(submit_and_ask)
+
+
+def test_claude_can_set_up_and_remove_a_practice_incident(chat, monkeypatch):  # noqa: F811
+    """In Claude Code, nothing broken: the practice incident is one tool away, and so is removing it."""
+    from sniffdog import practice
+
+    from .test_practice import FakeCluster
+
+    fake = FakeCluster(namespace_annotations={practice.MARK: "true"})
+    monkeypatch.setattr(practice.kube, "request", fake)
+    monkeypatch.setattr(practice.kube, "api_client", lambda *a, **k: object())
+
+    async def script(c):
+        started = data(await c.call_tool("practice", {"action": "start"}))
+        stopped = data(await c.call_tool("practice", {"action": "stop"}))
+        return started, stopped
+
+    started, stopped = chat.talk(script)
+    assert started["namespace"] == "sniffdog-practice" and "sniffdog-practice" in started["ask"]
+    assert "submit_fix" in started["next"]  # in Claude Code the fix goes to the referee like any other
+    assert stopped["removed"] == "sniffdog-practice"

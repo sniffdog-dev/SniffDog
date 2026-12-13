@@ -8,6 +8,9 @@ requests until the test ends or a guardrail stops it.
 
 ## What you get
 
+- **`/sniffdog:practice`**: nothing broken? A real practice incident in its own namespace (`sniffdog-practice`),
+  and the whole loop with Claude: investigate, propose a fix, test it on a copy on live traffic, read the verdict,
+  clean up. About ten minutes. Nothing else in the cluster is touched.
 - **`/sniffdog:triage`**: what is wrong in the cluster and why: what died, what changed before it, the workload's metrics
   and the evidence. Read-only. For long log reading, Claude can hand the work to the plugin's `investigator` agent.
 - **`/sniffdog:prove-fix`**: Claude finds the cause, writes the fix as a container change (image, env or resources),
