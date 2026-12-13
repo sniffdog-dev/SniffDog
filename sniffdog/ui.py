@@ -50,7 +50,7 @@ SLASH_COMMANDS = {
 }
 
 # the one tool that changes the cluster; everything else reads, plans or takes notes
-CHANGES = {"run_canary", "test_change", "ship_change"}
+CHANGES = {"run_canary", "test_change", "ship_change", "practice"}
 # shown the moment they start, because they run long or stop for a person
 SHOWN_AT_ONCE = CHANGES | {"task"}
 
@@ -91,6 +91,8 @@ def call_line(name: str, args: dict) -> str:
         line = f"test {a.get('submission_id', '?')} on a copy"
     elif name == "ship_change":
         line = f"ship {a.get('submission_id', '?')}"
+    elif name == "practice":
+        line = "remove the practice incident" if str(a.get("action", "")).lower() == "stop" else "set up a practice incident"
     elif name == "report_incident":
         line = f"record incident {ns}/{a.get('deployment', '?')} ({a.get('failure_type', '?')})"
     elif name == "comment_on_fix":
@@ -204,6 +206,8 @@ class ChatUI:
         hint = Text.assemble(
             ("Ask about a symptom or paste an alert, for example: ", "muted"),
             "why is checkout restarting in shop?",
+            ("\nNothing broken? Say ", "muted"), "let's practice", (" for a real incident to fix in its own namespace.",
+                                                                  "muted"),
             ("\nRead-only investigation runs freely; changes always ask first.  /help for commands · ctrl-d exits",
              "muted"))
         connected = []
