@@ -45,7 +45,8 @@ def test_start_creates_the_incident_in_its_own_namespace(monkeypatch):
 
 
 def test_starting_again_is_fine_and_a_refusal_is_said_plainly(monkeypatch):
-    monkeypatch.setattr(practice.kube, "request", FakeCluster(existing={"/api/v1/namespaces"}))
+    monkeypatch.setattr(practice.kube, "request", FakeCluster(existing={"/api/v1/namespaces"},
+                                                              namespace_annotations={practice.MARK: "true"}))
     assert practice.start(api=object())["namespace"] == practice.NAMESPACE  # already there from an earlier run
     monkeypatch.setattr(practice.kube, "request", FakeCluster(refuse="/api/v1/namespaces"))
     r = practice.start(api=object())
@@ -96,3 +97,24 @@ def test_the_agent_sets_up_practice_only_after_the_person_approves(monkeypatch, 
     assert [r["name"] for r in asked] == ["practice"]
     assert "sniffdog-practice" in asked[0]["description"] and "Nothing else" in asked[0]["description"]
     assert fake.calls == []  # rejected: nothing was created
+
+
+def test_start_never_fills_a_namespace_someone_else_made(monkeypatch):
+    """Seen in review: an existing sniffdog-practice without Sniffdog's mark was filled anyway."""
+    fake = FakeCluster(existing={"/api/v1/namespaces"}, namespace_annotations={})
+    monkeypatch.setattr(practice.kube, "request", fake)
+    r = practice.start(api=object())
+    assert "not one Sniffdog made" in r["error"]
+    assert [m for m, p, _ in fake.calls if m == "POST"] == ["POST"]  # only the namespace was tried
+
+
+def test_stop_says_plainly_when_it_cannot_read_the_namespace(monkeypatch):
+    class Refusing(FakeCluster):
+        def __call__(self, api, method, path, **kw):
+            self.calls.append((method, path, kw.get("body")))
+            return 403, b"forbidden, not json"
+
+    fake = Refusing()
+    monkeypatch.setattr(practice.kube, "request", fake)
+    r = practice.stop(api=object())
+    assert "403" in r["error"] and not any(m == "DELETE" for m, _, _ in fake.calls)

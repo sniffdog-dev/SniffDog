@@ -88,11 +88,32 @@ def _why(status: int, data: bytes) -> str:
         return str(status)
 
 
+def _ours(api) -> tuple[bool | None, str]:
+    """(whether the practice namespace carries Sniffdog's mark, why not): None when it can't be read."""
+    status, data = kube.request(api, "GET", f"/api/v1/namespaces/{NAMESPACE}")
+    if status == 404:
+        return None, "there is no practice incident"
+    if status != 200:
+        return None, f"couldn't read namespace {NAMESPACE} ({_why(status, data)})"
+    try:
+        annotations = (json.loads(data or b"{}").get("metadata") or {}).get("annotations") or {}
+    except ValueError:
+        return None, f"couldn't read namespace {NAMESPACE}"
+    if annotations.get(MARK) != "true":
+        return False, f"namespace {NAMESPACE} is not one Sniffdog made for practice, so it was left alone"
+    return True, ""
+
+
 def start(api=None) -> dict:
     """Create the practice incident (again is fine: what exists is left as it is)."""
     api = api or kube.api_client()
     for path, body in objects():
         status, data = kube.request(api, "POST", path, body=body)
+        if status == 409 and body["kind"] == "Namespace":  # there already: only fill it if Sniffdog made it
+            ours, why = _ours(api)
+            if not ours:
+                return {"error": why}
+            continue
         if status not in (200, 201, 202, 409):
             return {"error": f"couldn't create the {body['kind']} {body['metadata']['name']} ({_why(status, data)}). "
                              "The practice needs to create a namespace and deployments in this cluster."}
@@ -104,12 +125,11 @@ def start(api=None) -> dict:
 def stop(api=None) -> dict:
     """Remove the practice namespace, and only if Sniffdog marked it as its own."""
     api = api or kube.api_client()
-    status, data = kube.request(api, "GET", f"/api/v1/namespaces/{NAMESPACE}")
-    if status == 404:
+    ours, why = _ours(api)
+    if ours is None and why.startswith("there is no"):
         return {"removed": None, "note": "there is no practice incident to remove"}
-    annotations = (json.loads(data or b"{}").get("metadata") or {}).get("annotations") or {}
-    if annotations.get(MARK) != "true":
-        return {"error": f"namespace {NAMESPACE} is not one Sniffdog made for practice, so it was left alone"}
+    if not ours:
+        return {"error": why}
     status, data = kube.request(api, "DELETE", f"/api/v1/namespaces/{NAMESPACE}")
     if status not in (200, 202):
         return {"error": f"couldn't remove namespace {NAMESPACE} ({_why(status, data)})"}
