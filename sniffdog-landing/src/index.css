@@ -409,3 +409,6 @@ sup a { text-decoration: none; color: var(--pen); font-weight: 600; padding-left
   padding: 1px 5px; overflow-wrap: anywhere; }
 /* the license text on /terms */
 .license-text { white-space: pre-wrap; font: .82rem/1.6 var(--mono); background: var(--sheet); border: 1px solid var(--grid); border-radius: 8px; padding: 18px; overflow-wrap: anywhere; }
+
+.real-run { display: block; width: 100%; height: auto; max-width: 1079px; margin-top: 18px; border-radius: 8px;
+  box-shadow: 0 1px 0 rgba(0,0,0,.06), 0 12px 32px rgba(23,33,27,.12); }

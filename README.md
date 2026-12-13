@@ -35,6 +35,8 @@ What it does:
 
 ## Proof you can check
 
+![A real run recorded by CI: the agent finds an oversized cache, proposes a smaller one, and the test on a copy proves it](sniffdog-landing/public/demo/first-run.gif)
+
 The [`first-run` workflow](.github/workflows/first-run.yml) does what a new user does, on a fresh kind cluster with
 kube-prometheus-stack: install Sniffdog, run the doctor, plant an incident (a service whose cache is sized too large
 for its pod), let Sniffdog's agent investigate it, and test the fix it proposes on a copy taking live traffic. Then

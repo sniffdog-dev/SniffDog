@@ -65,6 +65,20 @@ export function Home() {
         <HeroRun />
       </section>
 
+      <section className="frame block" id="real-run" aria-labelledby="real-run-title">
+        <h2 id="real-run-title">A real run, recorded</h2>
+        <p className="sub">
+          Not an animation: our CI installs Sniffdog on a fresh kind cluster, plants an incident and records the terminal.
+          The agent finds an oversized cache in the logs, proposes a smaller one, and the test on a copy proves it before
+          the deployment changes. The same fix from Claude Code is tested the same way.
+        </p>
+        <img className="real-run" src="/demo/first-run.gif" width={1079} height={739} loading="lazy" decoding="async"
+          alt="A terminal recording: sniffdog doctor, the agent investigating a checkout service in a kind cluster, proposing CACHE_MB=128, and two verdicts: memory use fell 67.5% and 82.5% against an unchanged copy." />
+        <p className="more">
+          <a className="link" href={`${SOURCE_REPO}/blob/main/.github/workflows/first-run.yml`}>Rerun it yourself</a>
+        </p>
+      </section>
+
       <section className="frame block" id="how" aria-labelledby="how-title">
         <h2 id="how-title">How it works</h2>
         <ol className="steps three">
