@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# The first run, as a person does it, on the incident in incident.yaml. Two paths:
+#   1. a person runs Sniffdog's own agent: doctor, investigate, approve, live-traffic test (needs a model key);
+#   2. Claude Code (or any agent) proposes a config fix and Sniffdog tests it on a copy (no model key).
+# Exits non-zero with one line saying which step failed. Writes its files to $OUT.
+set -uo pipefail
+OUT="${OUT:-first-run-out}"
+mkdir -p "$OUT"
+say() { printf '\n\033[1m$ %s\033[0m\n' "$*"; }
+fail() { printf '\nFIRST RUN FAILED: %s\n' "$*" | tee "$OUT/failed.txt"; exit 1; }
+idle() { printf '\n# %s\n' "$*"; }
+
+if [ "${FROM:-release}" = "release" ]; then
+  say "curl -fsSL https://sniffdog.dev/install.sh | sh"
+  curl -fsSL https://sniffdog.dev/install.sh | sh || fail "the installer failed"
+  export PATH="$HOME/.local/bin:$HOME/.sniffdog/bin:$PATH"
+fi
+command -v sniffdog >/dev/null || fail "sniffdog is not on PATH after install"
+sniffdog --version
+
+say "sniffdog doctor"
+sniffdog doctor || fail "the doctor found a problem"
+
+if [ "${PATHS:-both}" != "referee" ]; then
+  q="checkout in namespace shop sits near its memory limit and its pods get OOMKilled; find out why and propose a fix"
+  say "sniffdog ask \"$q\""
+  sniffdog ask "$q" --json > "$OUT/transcript.json"; code=$?
+  python3 - "$OUT/transcript.json" <<'PY'
+import json, sys
+for t in json.load(open(sys.argv[1], encoding="utf-8")):
+    if t.get("assistant"):
+        print(t["assistant"])
+PY
+  [ $code -eq 0 ] || fail "sniffdog ask exited $code"
+  id=$(grep -oE 'fc_[0-9a-f]{12}' "$OUT/transcript.json" | tail -1)
+  [ -n "$id" ] || id=$(sniffdog fixes --json | grep -oE 'fc_[0-9a-f]{12}' | head -1)
+  [ -n "$id" ] || fail "the agent proposed no fix (its answer is in transcript.json)"
+  echo "$id" > "$OUT/fix-id.txt"
+
+  idle "the next step runs a live-traffic test on copies of checkout (several minutes, sped up in the recording)"
+  say "sniffdog review $id --approve --yes"
+  SNIFFDOG_UNATTENDED_APPROVE=1 sniffdog review "$id" --approve --yes || fail "the review of $id failed"
+  sniffdog fix "$id" --json > "$OUT/fix.json" || fail "sniffdog fix $id failed"
+  sniffdog report "$id" -o "$OUT/report.html" || true
+fi
+
+if [ "${PATHS:-both}" != "agent" ]; then
+  cat > "$OUT/claude-fix.json" <<'JSON'
+{"workload": {"namespace": "shop", "deployment": "checkout"},
+ "change": [{"container": "app", "env": {"CACHE_MB": "64"}}],
+ "claim": {"metric": "memory_usage", "direction": "down", "min_effect_pct": 30}}
+JSON
+  idle "Claude Code proposes a config fix (the cache is sized too large) and Sniffdog tests it on a copy"
+  say "sniffdog referee submit claude-fix.json --agent claude"
+  sniffdog referee submit "$OUT/claude-fix.json" --agent claude | tee "$OUT/submit.txt" || fail "the submission failed"
+  sid=$(grep -oE 'sub_[0-9a-f]{12}' "$OUT/submit.txt" | head -1)
+  [ -n "$sid" ] || fail "no submission id in the submit output"
+  echo "$sid" > "$OUT/submission-id.txt"
+  say "sniffdog referee approve $sid"
+  SNIFFDOG_UNATTENDED_APPROVE=1 sniffdog referee approve "$sid" | tee "$OUT/referee.txt" || fail "the test of $sid failed"
+fi
+
+# The verdicts, for the job summary. The check passes only if a real fix was proven on live traffic.
+proven=0
+if [ -f "$OUT/fix.json" ]; then
+  python3 - "$OUT/fix.json" <<'PY' | tee "$OUT/agent-verdict.txt"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+v = d.get("verdict") or {}
+print(f"agent's fix {d.get('fix_class')}: {d.get('status')} — {v.get('sentence') or d.get('outcome') or ''}")
+PY
+  grep -q "Proven" "$OUT/agent-verdict.txt" && proven=1
+fi
+if [ -f "$OUT/referee.txt" ]; then
+  grep -iE "proven|not proven|worse|inconclusive" "$OUT/referee.txt" | head -3 | tee "$OUT/referee-verdict.txt"
+  grep -q "^.*Proven" "$OUT/referee-verdict.txt" && proven=1
+fi
+[ $proven -eq 1 ] || fail "no fix was proven on live traffic (verdicts above)"
+echo "FIRST RUN PASSED"

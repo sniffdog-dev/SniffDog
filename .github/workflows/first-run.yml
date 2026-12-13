@@ -1,0 +1,72 @@
+name: first-run
+# What a new person gets: install, the doctor, an investigation, a fix tested on live traffic, and a config fix
+# from another agent tested the same way. Recorded as a terminal cast and a GIF for the site.
+on:
+  workflow_dispatch:
+    inputs:
+      from: {description: "install from the live installer (release) or this checkout (source)", default: release,
+             type: choice, options: [release, source]}
+      paths: {description: "which paths to run", default: both, type: choice, options: [both, agent, referee]}
+  push: {branches: ["first-run/**"]}
+
+jobs:
+  first-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      FROM: ${{ inputs.from || 'source' }}
+      PATHS: ${{ inputs.paths || 'both' }}
+      OUT: ${{ github.workspace }}/first-run-out
+      SNIFFDOG_TELEMETRY: "off"
+      SNIFFDOG_AGENT_MODEL: ${{ vars.FIRST_RUN_MODEL || 'anthropic:claude-sonnet-5-5' }}
+      ANTHROPIC_API_KEY: ${{ secrets.FIRST_RUN_MODEL_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - uses: helm/kind-action@v1
+        with: {cluster_name: first-run, version: v0.24.0}
+      - name: install kube-prometheus-stack
+        run: |
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm install kps prometheus-community/kube-prometheus-stack -n monitoring --create-namespace \
+            --set grafana.enabled=false --set nodeExporter.enabled=false --set alertmanager.enabled=false \
+            --set prometheus.prometheusSpec.scrapeInterval=10s --wait --timeout 10m
+      - name: the incident
+        run: |
+          kubectl apply -f .github/first-run/incident.yaml
+          kubectl -n shop rollout status deploy/checkout --timeout 5m
+          sleep 120  # a couple of minutes of traffic and memory readings before anyone looks
+          kubectl -n shop get pods
+      - name: install from this checkout
+        if: env.FROM == 'source'
+        run: pip install .
+      - name: recording tools
+        run: |
+          pip install "asciinema>=2.4,<3"
+          curl -fsSL -o /usr/local/bin/agg https://github.com/asciinema/agg/releases/latest/download/agg-x86_64-unknown-linux-gnu
+          chmod +x /usr/local/bin/agg
+      - name: the first run, recorded
+        run: |
+          mkdir -p "$OUT"
+          # script gives asciinema the terminal a person has; asciinema gives the recording
+          script -qec "asciinema rec --quiet --overwrite --cols 110 --rows 32 -c 'bash .github/first-run/run.sh' '$OUT/first-run.cast'" /dev/null
+          test ! -f "$OUT/failed.txt"
+      - name: the GIF
+        if: always()
+        run: |
+          test -f "$OUT/first-run.cast" && agg --speed 6 --idle-time-limit 2 --font-size 16 \
+            "$OUT/first-run.cast" "$OUT/first-run.gif" || true
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "## First run ($FROM, $PATHS)"
+            for f in failed.txt agent-verdict.txt referee-verdict.txt; do
+              test -f "$OUT/$f" && { echo; echo '```'; cat "$OUT/$f"; echo '```'; }
+            done
+            echo; kubectl -n shop get deploy,pods 2>/dev/null | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: first-run, path: first-run-out, if-no-files-found: warn}
