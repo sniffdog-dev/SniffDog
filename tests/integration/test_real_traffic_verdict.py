@@ -38,7 +38,11 @@ from tests.integration.test_k8s_cluster import CONTEXT, _load  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not os.getenv("SNIFFDOG_TEST_TRAFFIC"), reason="SNIFFDOG_TEST_TRAFFIC not set")
 
-LEAK_KB = "256"  # kept per request; at a few requests a second per pod this is tens of MiB a minute
+# Kept per request. Four pods (the two originals and the two copies) share the load generator's requests, a few a
+# second each, so this is roughly 15-20 MiB a minute per pod: the leaking copy ends the 8-minute window at about a
+# fifth of its 768Mi limit, even if the traffic is three times heavier. It must stay well under the limit (80% at
+# most): an OOM restart resets a copy's memory, and the gap between the copies stops being a steady line.
+LEAK_KB = "64"
 SERVER = """
 import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -167,11 +171,11 @@ def _unchanged(apps, ns):
     assert set((e.name for e in web.spec.template.spec.containers[0].env)) == {"LEAK_KB"}
 
 
-@pytest.mark.xfail(strict=False, reason=(
-    "open (2026-12-05): a leak makes the treatment-control gap grow steadily, and the verdict treats a steady "
-    "trend as autocorrelated noise (long_run_sd's AR(1) inflation), so it stays inconclusive; the leaking copy also "
-    "reaches its memory limit within the window. The engine errs to 'not proven', never to a false 'proven' (the "
-    "placebo test below must pass). Public copy says the statistics are checked in simulation until this passes."))
+# What CI must show (it cannot be run on a laptop): the leak the fix stops builds a steady gap between the copies,
+# which the verdict reads on a line through the gap at the latest look (causal.judge), so this is proven within the
+# window and the placebo below is not. If this fails in CI, look at the copies' memory_usage series first: a restart
+# of either copy (OOM, a node's memory pressure) breaks the line, and a verdict of "refuted" or "couldn't tell"
+# here is then the engine erring to "not proven", not a false proof.
 def test_a_real_fix_is_proven_on_live_traffic(traffic, tmp_path):
     apps, core, ns = traffic
     r = _referee_verdict(apps, core, ns, tmp_path, {"LEAK_KB": "0"})
