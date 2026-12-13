@@ -124,7 +124,7 @@ export const FEATURES: Feature[] = [
       'Separates the effect of the fix from traffic changes, cache warm-up and upstream recovery',
       'Uses a sequential test with a confidence sequence, so results can be checked continuously as data arrives. Variance is estimated from the data, with a correction for autocorrelated samples',
       'Returns a clear verdict with the measured effect and its 95% interval. The 5% error budget has been checked in simulation, not yet on a large set of production incidents',
-      'Fixes whose effect builds up over time, such as stopping a slow memory leak, are judged on how the gap between the copies grows as well as on its average, within the same 5% error budget (checked in simulation)',
+      'Fixes whose effect builds up over time, such as stopping a slow memory leak, are judged on how the gap between the copies grows as well as on its average, within the same 5% error budget. Checked in simulation, and on every change in CI, where a real fix that stops a leak is proven on live traffic and a placebo is not',
       'Stops the test as soon as a guardrail metric such as error rate, p99 latency or restarts degrades',
       'Test copies carry the workload’s pod labels, so the Service sends them a share of live traffic. The copy with the fix serves real requests until the test ends or a guardrail stops it',
       'Refuses to copy a workload that looks unsafe to copy, and says why. This is a heuristic: see How verification works for what it checks',
