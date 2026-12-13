@@ -53,6 +53,8 @@ if [ "${PATHS:-both}" != "agent" ]; then
  "claim": {"metric": "memory_usage", "direction": "down", "min_effect_pct": 30}}
 JSON
   idle "Claude Code proposes a config fix (the cache is sized too large) and Sniffdog tests it on a copy"
+  say "sniffdog referee connect claude"  # what installing the Claude Code plugin does once
+  sniffdog referee connect claude --namespace shop | head -3 || fail "connecting Claude failed"
   say "sniffdog referee submit claude-fix.json --agent claude"
   sniffdog referee submit "$OUT/claude-fix.json" --agent claude | tee "$OUT/submit.txt" || fail "the submission failed"
   sid=$(grep -oE 'sub_[0-9a-f]{12}' "$OUT/submit.txt" | head -1)
