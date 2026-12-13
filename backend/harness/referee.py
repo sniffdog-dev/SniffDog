@@ -239,6 +239,7 @@ def verdict_view(row: dict, attempt) -> dict:
             "evidence": (getattr(getattr(attempt, "evidence", None), "value", None)
                          if status in ("confirmed", "refuted", "aborted") else None),
             "metric": metric, "effect_pct": effect, "ci_pct": ci,
+            "direction": ("down" if moved == "fell" else "up") if contract else None,  # which way the claim said it moves
             "guardrails": {"unchecked": json.loads(row.get("guardrails_unchecked") or "[]"),
                            "checked": [a.metric for a in contract.abort_if] if contract else []},
             "production_touched": touched, "promotion": promotion, "contract_id": row["contract_id"],

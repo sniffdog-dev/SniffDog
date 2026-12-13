@@ -28,16 +28,12 @@ hold 4
 agent_path() {
   q="checkout in namespace shop sits at about 90% of its memory limit; find out why and propose a fix"
   say "sniffdog ask \"$q\""
-  sniffdog ask "$q" --json > "$OUT/transcript.json"; code=$?
-  python3 - "$OUT/transcript.json" <<'PY'
-import json, sys
-for t in json.load(open(sys.argv[1], encoding="utf-8")):
-    if t.get("assistant"):
-        print(t["assistant"])
-PY
+  # what a person sees (kept in answer.txt for the ids): colours and the terminal's width survive the pipe
+  FORCE_COLOR=1 COLUMNS="${COLUMNS:-$(tput cols 2>/dev/null || echo 110)}" sniffdog ask "$q" | tee "$OUT/answer.txt"
+  code=${PIPESTATUS[0]}
   hold 8
   [ $code -eq 0 ] || { miss "sniffdog ask exited $code"; return; }
-  sid=$(grep -oE 'sub_[0-9a-f]{12}' "$OUT/transcript.json" | tail -1)
+  sid=$(grep -oE 'sub_[0-9a-f]{12}' "$OUT/answer.txt" | tail -1)
   if [ -n "$sid" ]; then  # the agent proposed a config fix itself: the person tests it on a copy
     echo "$sid" > "$OUT/agent-submission-id.txt"
     idle "the agent proposed a config fix; the next step tests it on a copy taking live traffic (sped up)"
@@ -47,9 +43,9 @@ PY
     hold 7
     return
   fi
-  id=$(grep -oE 'fc_[0-9a-f]{12}' "$OUT/transcript.json" | tail -1)
+  id=$(grep -oE 'fc_[0-9a-f]{12}' "$OUT/answer.txt" | tail -1)
   [ -n "$id" ] || id=$(sniffdog fixes --json | grep -oE 'fc_[0-9a-f]{12}' | head -1)
-  [ -n "$id" ] || { miss "the agent proposed no fix (its answer is in transcript.json)"; return; }
+  [ -n "$id" ] || { miss "the agent proposed no fix (its answer is in answer.txt)"; return; }
   echo "$id" > "$OUT/fix-id.txt"
 
   idle "the next step runs a live-traffic test on copies of checkout (several minutes, sped up in the recording)"
@@ -69,7 +65,7 @@ JSON
   idle "Claude Code proposes a config fix (the cache is sized too large) and Sniffdog tests it on a copy"
   say "sniffdog referee connect claude"  # what installing the Claude Code plugin does once
   sniffdog referee connect claude --namespace shop > "$OUT/connect.txt" || fail "connecting Claude failed"
-  head -3 "$OUT/connect.txt"
+  head -5 "$OUT/connect.txt"  # connected, and the two lines that install the Claude Code plugin
   say "sniffdog referee submit claude-fix.json --agent claude"
   sniffdog referee submit "$OUT/claude-fix.json" --agent claude | tee "$OUT/submit.txt" || fail "the submission failed"
   sid=$(grep -oE 'sub_[0-9a-f]{12}' "$OUT/submit.txt" | head -1)
@@ -80,10 +76,11 @@ JSON
   hold 7
 fi
 
-# The verdicts, for the job summary. The check passes only if a real fix was proven on live traffic.
+# The verdicts, for the job summary (into files, not the recording: the cards above already show them).
+# The check passes only if a real fix was proven on live traffic.
 proven=0
 if [ -f "$OUT/fix.json" ]; then
-  python3 - "$OUT/fix.json" <<'PY' | tee "$OUT/agent-verdict.txt"
+  python3 - "$OUT/fix.json" > "$OUT/agent-verdict.txt" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 v = d.get("verdict") or {}
@@ -92,13 +89,13 @@ PY
   grep -q "Proven" "$OUT/agent-verdict.txt" && proven=1
 fi
 if [ -f "$OUT/agent-referee.txt" ]; then
-  grep -iE "proven|not proven|worse|inconclusive" "$OUT/agent-referee.txt" | head -3 | tee "$OUT/agent-verdict.txt"
+  grep -iE "proven|not proven|worse|inconclusive" "$OUT/agent-referee.txt" | head -3 > "$OUT/agent-verdict.txt"
   grep -q "Proven" "$OUT/agent-verdict.txt" && proven=1
 fi
 if [ -f "$OUT/referee.txt" ]; then
-  grep -iE "proven|not proven|worse|inconclusive" "$OUT/referee.txt" | head -3 | tee "$OUT/referee-verdict.txt"
+  grep -iE "proven|not proven|worse|inconclusive" "$OUT/referee.txt" | head -3 > "$OUT/referee-verdict.txt"
   grep -q "^.*Proven" "$OUT/referee-verdict.txt" && proven=1
 fi
 [ $proven -eq 1 ] || fail "no fix was proven on live traffic (verdicts above)"
 [ ! -s "$OUT/failed.txt" ] || fail "a fix was proven, but a step failed (above)"
-echo "FIRST RUN PASSED"
+echo "FIRST RUN PASSED" > "$OUT/result.txt"

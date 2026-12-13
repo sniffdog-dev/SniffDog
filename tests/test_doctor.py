@@ -137,3 +137,68 @@ def test_in_demo_mode_the_agent_is_not_told_the_cluster_is_missing(home, monkeyp
     checks = doctor.preflight()
     assert [c.name for c in checks] == ["cluster"] and checks[0].ok is None and "demo" in checks[0].detail
     assert "NOT CONNECTED" not in doctor.environment_text(checks)
+
+
+def _connected(cluster, monkeypatch):  # noqa: F811
+    cluster({"/api/v1/services": (200, {"items": STACK}), **DATA},
+            posts={SSAR: (201, {"status": {"allowed": True}})})
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setattr(llm, "check_key", lambda provider, key, model=None: llm.KeyCheck(True, "ok", "answered", 9))
+    from sniffdog import toolcheck
+
+    monkeypatch.setattr(toolcheck, "last_probe", lambda spec: {"ok": 4, "of": 4, "results": [], "usage_honest": False})
+
+
+def test_the_report_is_one_line_a_check_and_the_optional_extras_fold_into_one_line(home, cluster, monkeypatch):  # noqa: F811
+    """Seen in the first recorded run: 14 rows of long sentences, half of them extras nobody needs on day one, and the
+    one word that mattered (Ready) at the bottom of a wall of text."""
+    from sniffdog.cli import app
+
+    _connected(cluster, monkeypatch)
+    out = runner.invoke(app, ["doctor"], env={"COLUMNS": "120"}).output
+    rows = [line for line in out.splitlines() if line.strip()]
+    marks = [line for line in rows if line.startswith(("  ✓", "  !", "  ✗"))]
+    assert len(marks) >= 6  # model, tool calls, cluster, access, metrics, undo timer, forecaster
+    # every check is one line: nothing between the rows but the rows
+    first, last = rows.index(marks[0]), rows.index(marks[-1])
+    assert rows[first:last + 1] == marks, "\n".join(rows)
+    extras = next(line for line in rows if "not set up (optional)" in line)
+    assert all(name in extras for name in ("local model", "sandbox", "black box", "slack", "gitops", "team"))
+    assert "sniffdog doctor --all" in out
+    for detail in ("vcluster.com", "sniffdog setup --slack", "mistral.rs", "token counts", "http_requests_total",
+                   "107 ms", "checked in default"):
+        assert detail not in out
+    ready = next(i for i, line in enumerate(rows) if line.startswith("Ready."))
+    assert ready > rows.index(extras) and ready >= len(rows) - 2  # the answer, then the next step, at the end
+
+
+def test_all_shows_what_each_extra_adds_and_how_to_set_it_up(home, cluster, monkeypatch):  # noqa: F811
+    _connected(cluster, monkeypatch)
+    r = run("--all")
+    assert r.exit_code == 0, r.text
+    for detail in ("vcluster", "sniffdog setup --slack", "mistral.rs", "sniffdog brief --live", "sniffdog.dev/pricing"):
+        assert detail in r.text
+    assert "not set up (optional):" not in r.text
+
+
+def test_a_check_that_works_only_in_part_is_marked_and_says_what_to_do(home, cluster, monkeypatch):  # noqa: F811
+    cluster({"/api/v1/services": (200, {"items": STACK}), **DATA},
+            posts={SSAR: lambda body: (201, {"status": {"allowed": body["spec"]["resourceAttributes"]["verb"] != "create"}})})
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setattr(llm, "check_key", lambda provider, key, model=None: llm.KeyCheck(True, "ok", "answered", 9))
+    r = run()
+    assert "! access" in r.text and "create and delete deployments" in r.text
+
+
+def test_the_forecaster_keeps_onnx_runtimes_own_warnings_off_the_screen(monkeypatch):
+    """Seen in the first recorded run: a GPU discovery warning from ONNX Runtime above the doctor's report."""
+    import onnxruntime as ort
+
+    from backend.harness import forecast as F
+
+    calls = []
+    monkeypatch.setattr(ort, "set_default_logger_severity", lambda level: calls.append(("severity", level)))
+    monkeypatch.setattr(ort, "InferenceSession", lambda *a, **k: calls.append(("session",)) or object())
+    monkeypatch.setattr(F.Toto, "_session", None)
+    F.Toto.session()
+    assert calls[:2] == [("severity", 3), ("session",)]

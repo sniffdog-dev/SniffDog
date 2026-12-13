@@ -314,6 +314,9 @@ def probe(model, spec: str = "", *, save: bool = True) -> dict:
 
     tools = _probe_tools()
     schemas = tool_schemas(tools)
+    # what every request carries besides the messages: the tool definitions, and the provider's own instructions for
+    # using tools (a few hundred tokens), so a model that counts honestly is not called dishonest
+    carried = len(json.dumps(schemas, default=str)) / 4 + 400
     bound = model.bind_tools(tools)
     results, honest = [], None
     for name, question, prior, want in PROBES:
@@ -348,7 +351,7 @@ def probe(model, spec: str = "", *, save: bool = True) -> dict:
         results.append({"probe": name, "ok": ok, **({"why": why} if why else {})})
         usage = getattr(reply, "usage_metadata", None) or {}
         if usage.get("input_tokens") and honest is None:
-            estimate = sum(len(str(m.content)) for m in msgs) / 4 + 15 * len(tools)
+            estimate = sum(len(str(m.content)) for m in msgs) / 4 + carried
             honest = 0.4 <= usage["input_tokens"] / max(estimate, 1) <= 2.5
     report = {"ok": sum(r["ok"] for r in results), "of": len(results), "results": results,
               "usage_honest": honest, "when": time.time()}

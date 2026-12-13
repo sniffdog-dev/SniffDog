@@ -50,9 +50,10 @@ class FakeApiServer:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 path = urlparse(self.path).path.rstrip("/")
-                status, body = outer.posts.get(path, (404, {"kind": "Status", "code": 404, "message": "not found"}))
+                answer = outer.posts.get(path, (404, {"kind": "Status", "code": 404, "message": "not found"}))
+                status, body = answer(json.loads(sent or b"{}")) if callable(answer) else answer
                 data = json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")

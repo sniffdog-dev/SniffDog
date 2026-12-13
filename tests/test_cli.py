@@ -187,7 +187,7 @@ def test_a_headless_run_names_the_command_that_approves_each_kind_of_change():
     assert "sniffdog review fc_1 --approve" in _headless_hint("run_canary", {"contract_id": "fc_1"})
     assert "sniffdog referee approve sub_1" in _headless_hint("test_change", {"submission_id": "sub_1"})
     assert "sniffdog referee promote sub_1" in _headless_hint("ship_change", {"submission_id": "sub_1"})
-    assert "no human" in _headless_hint("practice", {"action": "start"})
+    assert "nobody was asked" in _headless_hint("practice", {"action": "start"})
 
 
 def test_ask_with_json_shows_its_progress_on_stderr_and_keeps_stdout_for_the_json(capsys):

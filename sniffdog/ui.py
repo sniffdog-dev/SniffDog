@@ -71,13 +71,13 @@ def call_line(name: str, args: dict) -> str:
     elif name == "promql_query":
         line = f"promql {a.get('query', '')}"
     elif name == "list_incidents":
-        line = "incidents"
+        line = "past incidents"
     elif name == "list_fixes":
         line = " ".join(["fixes", *(f"{k}={v}" for k, v in a.items())])
     elif name == "show_fix":
         line = f"fix {a.get('contract_id', '?')}"
     elif name == "plan_fixes":
-        line = f"plan fixes for {a.get('incident_id', '?')}"
+        line = "plan fixes from runbooks and past fixes"
     elif name == "dry_run_fix":
         line = f"dry-run {a.get('contract_id', '?')}"
     elif name == "run_canary":
@@ -106,7 +106,9 @@ def call_line(name: str, args: dict) -> str:
     elif name == "remember":
         line = "remember " + re.sub(r"\s+", " ", str(a.get("note", "")))
     elif name == "recall":
-        line = f"recall {a.get('query', '')}"
+        line = f"notes about {a.get('query', '')}"
+    elif name == "backtest":
+        line = f"backtest {ns}/{a.get('deployment', '?')} at a {a.get('memory_limit', '?')} memory limit"
     elif name == "task":
         line = "investigate " + re.sub(r"\s+", " ", str(a.get("description", "")))
     else:
@@ -529,27 +531,39 @@ _WORD_STYLE = {"proven": "ok", "not proven": "change", "made things worse": "bad
                "blocked": "change", "rejected": "muted", "waiting for approval": "accent", "testing": "accent"}
 
 
+def _moved(effect_pct: float, direction: str | None) -> str:
+    """The effect in the words of the claim: a fix that should lower memory and did reads "67.5% lower"."""
+    if direction not in ("down", "up"):
+        return f"{effect_pct:+g}%"
+    better = "lower" if direction == "down" else "higher"
+    worse = "higher" if direction == "down" else "lower"
+    return f"{abs(effect_pct):g}% {better if effect_pct >= 0 else worse}"
+
+
 def verdict_card(view: dict) -> Panel:
     sid, words = view.get("submission_id", ""), view.get("words", "")
     style = _WORD_STYLE.get(words, "")
     rows = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2))
     rows.add_column(style="muted", no_wrap=True)
     rows.add_column(overflow="fold")
-    rows.add_row("agent", escape(view.get("agent", "")))
+    who = str(view.get("agent", "")).removeprefix("agent:")
+    rows.add_row("proposed by", escape("Sniffdog" if who == "sniffdog" else who))
     if view.get("metric"):
-        rows.add_row("judged on", escape(view["metric"].replace("_", " ")) + (
-            f"  ({view['evidence']} evidence)" if view.get("evidence") else ""))
+        how = {"causal": "against an unchanged copy"}.get(view.get("evidence") or "", "")
+        rows.add_row("measured", escape(view["metric"].replace("_", " ")) + (f"  [muted]{how}[/]" if how else ""))
     ci = view.get("ci_pct")
     if ci and view.get("effect_pct") is not None:
         span = max(1.0, max(abs(ci[0]), abs(ci[1])) / 100 * 1.2)
         rows.add_row("effect", Text.assemble(proof_bar(ci[0] / 100, ci[1] / 100, view["effect_pct"] / 100, span=span),
-                                             f"  {view['effect_pct']:+g}%  (95% CI {ci[0]:g}% to {ci[1]:g}%)"))
+                                             f"  {_moved(view['effect_pct'], view.get('direction'))}",
+                                             (f"  (95% interval {ci[0]:g}% to {ci[1]:g}%)", "muted")))
     guards = view.get("guardrails") or {}
     if guards.get("checked") or guards.get("unchecked"):
         g = ", ".join(m.replace("_", " ") for m in guards.get("checked") or []) or "none"
-        missing = guards.get("unchecked") or []
-        rows.add_row("do-no-harm", escape(g) + (f"  [muted](no data for {escape(', '.join(missing))})[/]" if missing else ""))
-    rows.add_row("deployment", "[change]changed[/]" if view.get("production_touched") else "not changed")
+        missing = [m.replace("_", " ") for m in guards.get("unchecked") or []]
+        rows.add_row("also watched", escape(g) + (f"  [muted](no data here for {escape(', '.join(missing))})[/]"
+                                                  if missing else ""))
+    rows.add_row("your deployment", "[change]changed[/]" if view.get("production_touched") else "not changed")
     if view.get("promotion"):
         rows.add_row("promotion", escape(view["promotion"].replace("_", " ")))
     if words == "waiting for approval":

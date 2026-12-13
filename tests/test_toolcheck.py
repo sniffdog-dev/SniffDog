@@ -119,7 +119,7 @@ def test_doctor_reports_the_measurement(monkeypatch):
     monkeypatch.setattr(llm, "effective_chain", lambda env, cfg: ["scripted:good"])
     toolcheck.probe(Scripted(decide=good_model), "scripted:good")
     check = doctor.check_tool_calls(deep=False)
-    assert check.ok is True and "tool calls 4/4" in check.detail
+    assert check.ok is True and "4 of 4 worked" in check.detail
 
 
 def test_a_model_whose_every_tool_call_fails_is_not_ready_and_the_doctor_says_why(monkeypatch):
@@ -133,7 +133,7 @@ def test_a_model_whose_every_tool_call_fails_is_not_ready_and_the_doctor_says_wh
     monkeypatch.setattr(llm, "effective_chain", lambda env, cfg: ["scripted:refuses"])
     toolcheck.probe(Refuses(decide=good_model), "scripted:refuses")
     check = doctor.check_tool_calls(deep=False)
-    assert check.ok is False and "tool calls 0/4" in check.detail
+    assert check.ok is False and "0 of 4 worked" in check.detail
     assert "/thinking" in check.fix and "sniffdog setup" in check.fix  # the setting the model refused, and where to change it
 
 
@@ -149,4 +149,29 @@ def test_a_failed_probe_is_checked_again_instead_of_shown_for_a_week(monkeypatch
     toolcheck.probe(Refuses(decide=good_model), "scripted:fixed")  # saved: 0/4
     monkeypatch.setattr(agent, "make_model", lambda spec: Scripted(decide=good_model))  # the setting was changed
     check = doctor.check_tool_calls(deep=True)
-    assert check.ok is True and "tool calls 4/4" in check.detail
+    assert check.ok is True and "4 of 4 worked" in check.detail
+
+
+def _counting(factor: float):
+    """A model that reports `factor` times the input tokens its request really holds, counted the way Claude counts
+    them: the messages and the definitions of the tools it was given (JSON is about 3.5 characters a token), and a
+    few hundred tokens of the provider's own instructions for using tools."""
+    import json
+
+    tools = len(json.dumps(toolcheck.tool_schemas(toolcheck._probe_tools()), default=str))
+
+    def decide(messages):
+        reply = good_model(messages)
+        real = (sum(len(str(m.content)) for m in messages) + tools) / 3.5 + 500
+        n = int(real * factor)
+        reply.usage_metadata = {"input_tokens": n, "output_tokens": 20, "total_tokens": n + 20}
+        return reply
+    return decide
+
+
+def test_a_model_that_counts_its_tool_definitions_is_not_called_dishonest():
+    """Seen on Claude Sonnet 5.5: the doctor said its token counts looked wrong, because the estimate left out the
+    tool definitions that every request carries."""
+    assert toolcheck.probe(Scripted(decide=_counting(1.1)), "scripted:counts")["usage_honest"] is True
+    assert toolcheck.probe(Scripted(decide=_counting(8)), "scripted:inflates")["usage_honest"] is False
+    assert toolcheck.probe(Scripted(decide=_counting(0.1)), "scripted:hides")["usage_honest"] is False

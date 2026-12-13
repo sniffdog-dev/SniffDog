@@ -60,6 +60,7 @@ class Toto:
         if cls._session is None:
             import onnxruntime as ort
 
+            ort.set_default_logger_severity(3)  # errors only: its hardware discovery warns on machines without a GPU
             so = ort.SessionOptions()
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             so.inter_op_num_threads = 1

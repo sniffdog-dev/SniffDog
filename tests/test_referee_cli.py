@@ -50,7 +50,7 @@ def test_a_submission_reads_as_a_card_that_leads_with_the_state(workspace):
     cli("connect", "bits")
     r = cli("submit", str(fix_file(workspace)), "--agent", "bits")
     assert r.exit_code == 0, r.output
-    assert "sub_" in r.output and "agent:bits" in r.output
+    assert "sub_" in r.output and "proposed by" in r.output and "bits" in r.output
     assert "not touched" in r.output
     sid = next(w for w in r.output.split() if w.startswith("sub_"))
     status = cli("status", sid.strip(".,"))

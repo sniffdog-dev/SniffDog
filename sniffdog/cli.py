@@ -275,6 +275,16 @@ def _progress(as_json: bool):
     return lambda name, args: err.print(f"  [dim]› {escape(call_line(name, args))}[/]")
 
 
+def _narration(as_json: bool):
+    """Where `ask` shows what the agent says between its tool calls: the terminal, or stderr with --json."""
+    from rich.markdown import Markdown
+
+    from .ui import make_console
+
+    out = make_console(stderr=True) if as_json else console
+    return lambda text: out.print(Markdown(text.strip()))
+
+
 def _show_notes(notes, scope: str | None) -> None:
     from .memory import age
 
@@ -300,9 +310,11 @@ def _headless_hint(tool: str, args: dict) -> str:
     command = {"run_canary": f"sniffdog review {cid} --approve",
                "test_change": f"sniffdog referee approve {sid}",
                "ship_change": f"sniffdog referee promote {sid}"}.get(tool)
+    why = ("Nobody can approve changes in a one-off `sniffdog ask` run, so this was not run and nothing changed. The "
+           "person has not refused it: nobody was asked.")
     if command:
-        return f"headless run: no human present to approve this. Tell the person to run `{command}`."
-    return "headless run: no human present to approve this; say what you would do and why."
+        return f"{why} Tell them it is ready, and the command that does it: `{command}`."
+    return f"{why} Say what you would do and why."
 
 
 def _thinking_command(arg: str) -> str | None:
@@ -591,7 +603,21 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
     chain = _run(lambda: agent_mod.model_chain(model))
     meter = make_meter()
     transcript: list[dict] = []
-    progress = _progress(as_json)
+    progress, narrate = _progress(as_json), _narration(as_json)
+    held: list[str] = []  # the agent's latest words: a note once more work follows them, else its answer
+
+    def said(text: str) -> None:
+        transcript.append({"assistant": text})
+        for note in held:
+            narrate(note)
+        held[:] = [text]
+
+    def called(name: str, args: dict) -> None:
+        transcript.append({"tool": name, "args": args})
+        for note in held:
+            narrate(note)
+        held.clear()
+        progress(name, args)
 
     def switched(frm: str, to: str, reason: str) -> None:
         transcript.append({"switched": {"from": frm, "to": to, "reason": reason}})
@@ -612,9 +638,8 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
             agent = build_agent(chain.primary, Session(notes=Notes(), scope=kube.current_context()), saver,
                                 fallbacks=chain.fallbacks, primary_spec=chain.primary_spec, on_switch=switched,
                                 meter=meter, environment=environment)
-            await turn(agent, f"ask-{uuid.uuid4().hex[:8]}", question, approve=reject,
-                       on_message=lambda m: transcript.append({"assistant": m}),
-                       on_tool=lambda n, a: (transcript.append({"tool": n, "args": a}), progress(n, a)))
+            await turn(agent, f"ask-{uuid.uuid4().hex[:8]}", question, approve=reject, on_message=said,
+                       on_tool=called)
 
     try:
         asyncio.run(go())
@@ -631,13 +656,11 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
     if as_json:
         typer.echo(json.dumps([*transcript, {"usage": usage}], indent=2, default=str))
         return
-    for t in transcript:
-        if "tool" in t or "switched" in t:
-            continue  # already streamed live
-        elif "assistant" in t:
-            console.print(escape(t["assistant"]))
-        else:
-            console.print(f"  [yellow]rejected[/] {t['approval_rejected']} (headless)")
+    if held:  # the notes and tool calls are already on screen, in order; the answer comes last, formatted
+        from rich.markdown import Markdown
+
+        console.print()
+        console.print(Markdown(held[-1].strip()))
     if meter.calls:
         console.print(f"[dim]↳ {meter.summary()}[/]")
 

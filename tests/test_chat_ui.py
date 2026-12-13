@@ -80,7 +80,13 @@ def test_tool_calls_read_like_the_commands_an_sre_would_type():
         "kubectl logs checkout-1 -n shop --previous --tail 50"
     assert call_line("k8s_events", {"namespace": "shop", "name": "checkout"}) == "kubectl get events -n shop (checkout)"
     assert call_line("promql_query", {"query": "up{job='x'}"}) == "promql up{job='x'}"
-    assert call_line("plan_fixes", {"incident_id": "inc-1"}) == "plan fixes for inc-1"
+    # the agent's own bookkeeping reads as what it does, without ids nobody typed
+    assert call_line("plan_fixes", {"incident_id": "am-fc4595c4e4cae5ca-1797146497"}) == \
+        "plan fixes from runbooks and past fixes"
+    assert call_line("list_incidents", {}) == "past incidents"
+    assert call_line("recall", {"query": "checkout shop"}) == "notes about checkout shop"
+    assert call_line("backtest", {"namespace": "shop", "deployment": "checkout", "memory_limit": "768Mi",
+                                  "container": "app"}) == "backtest shop/checkout at a 768Mi memory limit"
     assert call_line("some_new_tool", {"a": 1}) == "some new tool a=1"  # unknown tools still read sensibly
 
 
@@ -90,7 +96,7 @@ def test_only_a_change_to_the_cluster_is_marked_as_a_change():
     ui.tool("report_incident", {"namespace": "shop", "deployment": "checkout", "failure_type": "oom", "summary": "x"})
     ui.tool("run_canary", {"contract_id": "fc_x1"})
     text = console.export_text()
-    assert "› plan fixes for inc-1" in text and "› record incident shop/checkout (oom)" in text
+    assert "› plan fixes from runbooks and past fixes" in text and "› record incident shop/checkout (oom)" in text
     assert text.count("▲") == 1 and "▲ run canary fc_x1" in text
 
 
@@ -362,3 +368,33 @@ def test_doctor_is_a_command_inside_the_chat():
     from sniffdog.ui import SLASH_COMMANDS
 
     assert "/doctor" in SLASH_COMMANDS
+
+
+PROVEN = {"submission_id": "sub_82f3a24d1cda", "agent": "agent:sniffdog", "words": "proven",
+          "sentence": "Proven: memory use fell 67.5% against an unchanged copy (95% interval 65.5% to 69.6%).",
+          "evidence": "causal", "metric": "memory_usage", "effect_pct": 67.5, "ci_pct": [65.5, 69.6], "direction": "down",
+          "guardrails": {"checked": ["restart_count"], "unchecked": ["error_rate", "p99_latency"]},
+          "production_touched": False, "promotion": None}
+
+
+def test_a_verdict_card_reads_in_words_that_agree_with_its_sentence():
+    """Seen in the first recorded run: "memory use fell 67.5%" above "+67.5% (95% CI ...)", with labels like
+    do-no-harm, causal evidence and agent:sniffdog."""
+    from sniffdog.ui import verdict_card
+
+    console = make_console(record=True, width=110, force_terminal=False, color_system=None)
+    console.print(verdict_card(PROVEN))
+    text = console.export_text()
+    assert "67.5% lower" in text and "+67.5%" not in text and "95% interval 65.5% to 69.6%" in text
+    assert "proposed by" in text and "agent:sniffdog" not in text
+    assert "against an unchanged copy" in text and "causal" not in text
+    assert "error rate" in text and "error_rate" not in text and "do-no-harm" not in text
+    assert "sniffdog referee promote sub_82f3a24d1cda" in text
+
+
+def test_a_verdict_that_went_the_wrong_way_says_so():
+    from sniffdog.ui import verdict_card
+
+    console = make_console(record=True, width=110, force_terminal=False, color_system=None)
+    console.print(verdict_card({**PROVEN, "words": "made things worse", "effect_pct": -12.0, "ci_pct": [-20.0, -4.0]}))
+    assert "12% higher" in console.export_text()
