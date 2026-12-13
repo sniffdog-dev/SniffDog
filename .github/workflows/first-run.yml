@@ -18,7 +18,7 @@ jobs:
       PATHS: ${{ inputs.paths || 'both' }}
       OUT: ${{ github.workspace }}/first-run-out
       SNIFFDOG_TELEMETRY: "off"
-      SNIFFDOG_AGENT_MODEL: ${{ vars.FIRST_RUN_MODEL || 'anthropic:claude-sonnet-5-5' }}
+      SNIFFDOG_AGENT_MODEL: anthropic:claude-sonnet-5-5  # pinned: the model this check is known to run on
       ANTHROPIC_API_KEY: ${{ secrets.FIRST_RUN_MODEL_KEY }}
     steps:
       - uses: actions/checkout@v4

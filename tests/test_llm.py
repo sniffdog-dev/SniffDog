@@ -234,3 +234,15 @@ def test_a_failed_model_call_is_one_sentence_with_the_next_step():
     assert "reach" in explain_failure(httpx.ConnectError("no route"))
     odd = explain_failure(ValueError("the tool schema is wrong"))
     assert odd.startswith("That didn\'t work") and "the tool schema is wrong" in odd
+
+
+def test_sonnet_5_5_builds_with_its_lowest_thinking_setting(monkeypatch):
+    """Sonnet 5.5 refuses `thinking: disabled`; its lowest setting is `between_tools` (no up-front thinking)."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    monkeypatch.delenv("SNIFFDOG_AGENT_THINKING", raising=False)
+    from sniffdog.llm import build_model
+
+    m = build_model("anthropic:claude-sonnet-5-5")
+    m._get_request_payload("hi")  # LangChain checks the thinking setting against the model here
+    assert m.thinking == {"type": "between_tools"}
+    assert build_model("anthropic:claude-haiku-5-5").thinking == {"type": "disabled"}

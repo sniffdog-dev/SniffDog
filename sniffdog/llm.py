@@ -468,9 +468,10 @@ def build_model(spec: str, *, keys: KeyStore | None = None):
 
         # Thinking blocks are signed against the exact message prefix; the approval middleware rewrites that
         # prefix, so a replayed block is rejected (400) right after the human approves. Off unless asked for.
+        # Sonnet 5.5 refuses "disabled": its lowest setting is "between_tools" (no up-front thinking).
         think = os.getenv("SNIFFDOG_AGENT_THINKING", "off").strip().lower()
-        extra = {"thinking": {"type": "adaptive"}} if think in ("adaptive", "on") else {
-            "thinking": {"type": "disabled"}}
+        off = {"type": "between_tools"} if name.startswith("claude-sonnet-5-5") else {"type": "disabled"}
+        extra = {"thinking": {"type": "adaptive"}} if think in ("adaptive", "on") else {"thinking": off}
         base = {"base_url": "https://opencode.ai/inference/anthropic"} if provider == "opencode" else {}
         return ChatAnthropic(model=name, api_key=key, max_tokens=4096, max_retries=3, timeout=90, **base, **extra)
     from langchain_openai import ChatOpenAI
