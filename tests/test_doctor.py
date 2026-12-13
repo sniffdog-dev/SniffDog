@@ -57,6 +57,9 @@ def test_everything_connected_reads_as_ready(home, cluster, monkeypatch):  # noq
             posts={SSAR: (201, {"status": {"allowed": True}})})
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
     monkeypatch.setattr(llm, "check_key", lambda provider, key, model=None: llm.KeyCheck(True, "ok", "answered", 9))
+    from sniffdog import toolcheck  # the model calls its tools fine (no real request from a test)
+
+    monkeypatch.setattr(toolcheck, "last_probe", lambda spec: {"ok": 4, "of": 4, "results": []})
     r = run()
     assert r.exit_code == 0, r.text
     assert "✓ model" in r.text and "anthropic:claude-haiku-5-5" in r.text

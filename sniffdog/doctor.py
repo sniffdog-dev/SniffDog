@@ -81,6 +81,14 @@ def check_tool_calls(deep: bool = True) -> Check:
     if report is None:
         return Check("tool calls", None, f"{spec}: not measured yet{record}")
     ok = report["ok"] == report["of"] and (live is None or live >= toolcheck.UNRELIABLE)
+    if report["of"] and report["ok"] == 0:  # not one call worked: the agent can't investigate at all
+        why = " ".join(str(r.get("why", "")) for r in report.get("results", []))
+        fix = ("The model refused a setting Sniffdog sent. Change how hard it thinks with `/thinking` in the chat or "
+               "`sniffdog setup --thinking ... --effort ...`, or put another model first with `sniffdog setup`."
+               if any(w in why for w in ("thinking", "effort", "not supported")) else
+               "Not one tool call worked, so the agent can't investigate. Put another model first in the chain with "
+               "`sniffdog setup`, then run `sniffdog doctor` again.")
+        return Check("tool calls", False, f"{spec}: {toolcheck.summary(report)}{record}", fix)
     fix = "" if ok else ("Sniffdog checks every tool call and sends broken ones back, but this model needs that "
                          "often; a stronger model first in the chain (`sniffdog setup`) will investigate faster.")
     return Check("tool calls", ok if ok else None, f"{spec}: {toolcheck.summary(report)}{record}", fix)

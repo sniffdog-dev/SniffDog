@@ -120,3 +120,18 @@ def test_doctor_reports_the_measurement(monkeypatch):
     toolcheck.probe(Scripted(decide=good_model), "scripted:good")
     check = doctor.check_tool_calls(deep=False)
     assert check.ok is True and "tool calls 4/4" in check.detail
+
+
+def test_a_model_whose_every_tool_call_fails_is_not_ready_and_the_doctor_says_why(monkeypatch):
+    """Seen on a clean machine: every call errored (the model refused a setting) and the doctor still said Ready."""
+    from sniffdog import doctor, llm
+
+    class Refuses(Scripted):
+        def invoke(self, messages, **kw):
+            raise ValueError('`thinking={"type": "disabled"}` is not supported for claude-sonnet-5-5')
+
+    monkeypatch.setattr(llm, "effective_chain", lambda env, cfg: ["scripted:refuses"])
+    toolcheck.probe(Refuses(decide=good_model), "scripted:refuses")
+    check = doctor.check_tool_calls(deep=False)
+    assert check.ok is False and "tool calls 0/4" in check.detail
+    assert "/thinking" in check.fix and "sniffdog setup" in check.fix  # the setting the model refused, and where to change it
