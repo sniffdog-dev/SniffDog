@@ -308,13 +308,16 @@ CONTRACT = {"hypothesis": "cache oversized", "actions": [{"kind": "patch_contain
 
 
 def _referee_stubs(backend, monkeypatch, approved):
-    seen = {"submitted": [], "approved": []}
+    seen = {"submitted": [], "approved": [], "rejected": []}
     monkeypatch.setattr(backend, "ensure_agent", lambda name: seen.setdefault("agent", name))
     monkeypatch.setattr(backend, "referee_submit",
                         lambda payload, agent=None: seen["submitted"].append((payload, agent)) or SUBMITTED)
     monkeypatch.setattr(backend, "referee_contract", lambda sid: CONTRACT)
     monkeypatch.setattr(backend, "referee_approve",
                         lambda sid: seen["approved"].append(sid) or approved)
+    monkeypatch.setattr(backend, "referee_reject",
+                        lambda sid, reason: seen["rejected"].append((sid, reason)) or {"status": "rejected"})
+    monkeypatch.setattr(backend, "referee_view", lambda sid: {"on_copy": True})
     return seen
 
 
@@ -347,6 +350,8 @@ def test_the_agent_proposes_a_config_fix_and_testing_it_waits_for_a_person(backe
     assert [r["name"] for r in asked] == ["test_change"]
     assert "CACHE_MB=64" in asked[0]["description"] and "memory_usage" in asked[0]["description"]
     assert seen["approved"] == []  # rejected: no copy was made
+    # and withdrawn, with the person's reason: the workload is free for the next fix (seen in review: it stayed locked)
+    assert seen["rejected"] == [("sub_0000000000a1", "not during the sale")]
     assert "not during the sale" in said[-1]
 
 
@@ -374,3 +379,33 @@ def test_a_change_with_nothing_to_change_is_refused_before_anything_is_submitted
 
     said, _ = run_agent(backend, decide, None)
     assert seen["submitted"] == [] and "env, image or a limit" in said[-1]
+
+
+def test_the_approval_says_so_when_a_test_changes_the_deployment_itself(backend, monkeypatch):
+    """Seen in review: with the before/after fallback on, the card still said "tested on a copy"."""
+    _referee_stubs(backend, monkeypatch, approved={})
+    monkeypatch.setattr(backend, "referee_view", lambda sid: {"on_copy": False})
+    asked = []
+
+    async def reject(req):
+        asked.append(req)
+        return {"type": "reject", "message": "no"}
+
+    run_agent(backend, _proposes_then_tests, reject)
+    text = asked[0]["description"]
+    assert "changes the deployment itself" in text and "not changed" not in text
+
+
+def test_a_long_reason_is_shortened_rather_than_failing_the_proposal(backend, monkeypatch):
+    seen = _referee_stubs(backend, monkeypatch, approved={})
+
+    def decide(messages):
+        res = tool_results(messages)
+        if "propose_change" not in res:
+            return call("propose_change", namespace="shop", deployment="checkout", container="app",
+                        env={"CACHE_MB": "64"}, metric="memory_usage", direction="down", min_effect_pct=30,
+                        why="x" * 900)
+        return AIMessage(content="ok")
+
+    run_agent(backend, decide, None)
+    assert len(seen["submitted"][0][0]["incident"]["summary"]) <= 500

@@ -241,7 +241,8 @@ def verdict_view(row: dict, attempt) -> dict:
             "metric": metric, "effect_pct": effect, "ci_pct": ci,
             "guardrails": {"unchecked": json.loads(row.get("guardrails_unchecked") or "[]"),
                            "checked": [a.metric for a in contract.abort_if] if contract else []},
-            "production_touched": touched, "promotion": promotion, "contract_id": row["contract_id"]}
+            "production_touched": touched, "promotion": promotion, "contract_id": row["contract_id"],
+            "on_copy": not direct}  # False: the test changes the deployment itself (before/after), rolled back on failure
 
 
 def _short(text: str | None, limit: int = 400) -> str:

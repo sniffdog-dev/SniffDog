@@ -12,6 +12,7 @@ interrupts into approval prompts, over a checkpointed thread so sessions can be 
 from __future__ import annotations
 
 import asyncio
+import logging
 import contextvars
 import functools
 import threading
@@ -186,7 +187,7 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
                              cpu_limit: str | None = None) -> str:
         """Propose a config, image or resource fix for one container: env (KEY to value, or null to unset), image,
         memory_limit (e.g. "768Mi") or cpu_limit (e.g. "500m"). metric is the one it should move (memory_usage,
-        error_rate, p99_latency, restarts, cpu_usage), direction "down" or "up", min_effect_pct how much (e.g. 15),
+        error_rate, p99_latency, restart_count, cpu_usage), direction "down" or "up", min_effect_pct how much (e.g. 15),
         why one sentence. Changes nothing: returns the submission id for test_change, and how it will be tested."""
         change: dict = {"container": container}
         if image:
@@ -200,7 +201,7 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
             return "nothing to change: give env, image or a limit (memory_limit, cpu_limit)"
         payload = {"workload": {"namespace": namespace, "deployment": deployment}, "change": [change],
                    "claim": {"metric": metric, "direction": direction, "min_effect_pct": float(min_effect_pct)},
-                   **({"incident": {"summary": why}} if why.strip() else {})}
+                   **({"incident": {"summary": " ".join(why.split())[:500]}} if why.strip() else {})}
         await s.call(s.backend.ensure_agent, SELF)
         return _dump(await s.call(s.backend.referee_submit, payload, SELF))
 
@@ -385,15 +386,22 @@ def change_description(session: Session, verb: str):
             parts = []
             for a in c["actions"]:
                 p = a.get("container_patch") or {}
-                bits = [f"{k}={'(unset)' if v is None else v}" for k, v in (p.get("env") or {}).items()]
+                bits = [f"{k}={'(unset)' if v is None else ' '.join(str(v).split())}" for k, v in (p.get("env") or {}).items()]
                 bits += [f"image {p['image']}"] if p.get("image") else []
                 bits += [f"{k} limit {v}" for k, v in ((p.get("resources") or {}).get("limits") or {}).items()]
                 parts.append(f"{a.get('namespace', '')}/{a['target']} {p.get('container', '')}: {', '.join(bits)}")
             exps = "; ".join(f"{e['metric']} {e['comparator']} {e['value']:g} within {e['within_seconds']}s"
                              for e in c["expectations"])
-            what = ("tested on a copy next to an unchanged copy, both taking live traffic; the deployment itself is "
-                    "not changed" if verb == "Test" else "applied to the deployment itself (it was proven on a copy)")
-            return (f"{verb} change {sid}\n  hypothesis: {c.get('hypothesis', '')}\n  change:     {'; '.join(parts)}\n"
+            view = session.backend.referee_view(sid)
+            if verb == "Test":
+                what = ("tested on a copy next to an unchanged copy, both taking live traffic; the deployment itself is "
+                        "not changed" if view.get("on_copy", True) else
+                        "this workload can't be copied: the test changes the deployment itself, and rolls it back if "
+                        "the prediction fails")
+            else:
+                what = "applied to the deployment itself: " + (view.get("sentence") or "it was tested first")
+            hypothesis = " ".join(str(c.get("hypothesis", "")).split())
+            return (f"{verb} change {sid}\n  hypothesis: {hypothesis}\n  change:     {'; '.join(parts)}\n"
                     f"  predicts:   {exps}\n  {what}")
         except Exception:
             return f"{verb} change {sid}: {'a test on copies taking live traffic' if verb == 'Test' else 'changes the deployment'}"
@@ -513,6 +521,14 @@ def build_agent(model, session: Session, checkpointer, *, fallbacks=None, primar
         name="sniffdog",
     )
     agent.sniffdog_record = session.record  # turn() keeps each investigation as a case (evolve/cases.py)
+
+    def withdraw(sid: str, reason: str) -> None:
+        try:
+            session.backend.referee_reject(sid, reason)
+        except Exception as exc:  # noqa: BLE001 - already decided or gone: nothing to free
+            logging.getLogger(__name__).debug("withdrawing %s: %s", sid, exc)
+
+    agent.sniffdog_withdraw = withdraw
     agent.sniffdog_model = primary_spec or model_id(model)
     return agent
 
@@ -605,8 +621,16 @@ async def _turn_once(agent, thread_id: str, text: str, *, approve: Approver,
             return
         resume = {}
         for intr in interrupts:
-            decisions = [await approve(req) for req in intr.value.get("action_requests", [])]
+            reqs = intr.value.get("action_requests", [])
+            decisions = [await approve(req) for req in reqs]
             resume[intr.id] = {"decisions": decisions}
+            withdraw = getattr(agent, "sniffdog_withdraw", None)
+            for req, d in zip(reqs, decisions):
+                # a proposed change the person declined is withdrawn, or it would hold the workload for every later fix
+                if withdraw and req.get("name") == "test_change" and d.get("type") == "reject":
+                    sid = (req.get("args") or {}).get("submission_id")
+                    if sid:
+                        await asyncio.to_thread(withdraw, sid, d.get("message") or "not approved")
         payload = Command(resume=resume)
 
 
