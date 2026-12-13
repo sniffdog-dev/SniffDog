@@ -1,14 +1,16 @@
 """One thinking and effort choice for the whole model chain, mapped to what each provider and model accepts."""
 
 from sniffdog.llm import LLMConfig
-from sniffdog.thinking import choice, plan
+from sniffdog.thinking import choice, is_chosen, plan
 
 BIND = {"prefix_mismatch_behavior": "drop_block"}
 BETA = ["thinking-binding-controls-2026-08-01"]
 
 
 def test_the_choice_is_saved_with_the_chain_and_defaults_to_today(tmp_path):
-    assert (LLMConfig().thinking, LLMConfig().effort) == ("off", "default")
+    assert (LLMConfig().thinking, LLMConfig().effort) == ("", "")  # nothing chosen yet
+    assert choice({}, LLMConfig()) == ("off", "default") and not is_chosen({}, LLMConfig())
+    assert is_chosen({"SNIFFDOG_AGENT_EFFORT": "low"}, LLMConfig()) and is_chosen({}, LLMConfig(thinking="off"))
     LLMConfig(chain=["anthropic:claude-sonnet-5-5"], thinking="adaptive", effort="high").save(tmp_path / "llm.json")
     cfg = LLMConfig.load(tmp_path / "llm.json")
     assert (cfg.thinking, cfg.effort, cfg.chain) == ("adaptive", "high", ["anthropic:claude-sonnet-5-5"])
@@ -27,9 +29,9 @@ def test_off_on_each_claude_model_is_the_lowest_setting_that_model_accepts():
     assert plan("anthropic:claude-sonnet-5-5", "off", "default").kwargs == {"thinking": {"type": "between_tools"}}
     for model in ("claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-1"):
         p = plan(f"anthropic:{model}", "off", "default")
-        assert p.kwargs == {"thinking": {"type": "adaptive", "block_binding": BIND}, "betas": BETA}, model
+        assert p.kwargs["thinking"] == {"type": "adaptive", "block_binding": BIND} and p.kwargs["betas"] == BETA
         assert "always thinks" in p.says
-    assert plan("anthropic:claude-fable-5", "off", "default").kwargs == {"thinking": {"type": "adaptive"}}
+    assert plan("anthropic:claude-fable-5", "off", "default").kwargs["thinking"] == {"type": "adaptive"}
 
 
 def test_between_steps_exists_only_on_sonnet_5_5_and_others_say_what_they_do_instead():
@@ -40,8 +42,8 @@ def test_between_steps_exists_only_on_sonnet_5_5_and_others_say_what_they_do_ins
 
 def test_adaptive_survives_a_rewritten_history_where_the_model_supports_it():
     p = plan("anthropic:claude-sonnet-5-5", "adaptive", "default")
-    assert p.kwargs == {"thinking": {"type": "adaptive", "block_binding": BIND}, "betas": BETA}
-    assert plan("anthropic:claude-opus-4-8", "adaptive", "default").kwargs == {"thinking": {"type": "adaptive"}}
+    assert p.kwargs["thinking"] == {"type": "adaptive", "block_binding": BIND} and p.kwargs["betas"] == BETA
+    assert plan("anthropic:claude-opus-4-8", "adaptive", "default").kwargs["thinking"] == {"type": "adaptive"}
     old = plan("anthropic:claude-haiku-4-5-20251001", "adaptive", "default")  # extended thinking only
     assert old.kwargs["thinking"]["type"] == "enabled" and old.kwargs["thinking"]["budget_tokens"] < 4096
 
@@ -79,3 +81,61 @@ def test_thinking_in_chat_sets_the_choice_and_asks_for_a_rebuild(tmp_path, monke
     assert (llm.LLMConfig.load().thinking, llm.LLMConfig.load().effort) == ("between", "high")
     assert cli._slash(None, "/thinking", "sideways") is None  # nothing changes; the choices are listed
     assert "off, between, adaptive" in " ".join(capsys.readouterr().out.split())
+
+
+def test_a_claude_model_that_thinks_has_room_for_it():
+    assert plan("anthropic:claude-haiku-5-5", "off", "default").kwargs.get("max_tokens") is None  # today's 4096
+    assert plan("anthropic:claude-opus-5-5", "off", "default").kwargs["max_tokens"] >= 16000
+    assert plan("anthropic:claude-sonnet-5-5", "adaptive", "max").kwargs["max_tokens"] >= 32000
+
+
+def test_claude_effort_is_the_nearest_level_each_model_accepts():
+    p = plan("anthropic:claude-sonnet-4-6", "adaptive", "xhigh")  # 4.6 models have no xhigh
+    assert p.kwargs["effort"] == "high" and "high effort" in p.says
+    p = plan("anthropic:claude-haiku-4-5-20251001", "off", "high")  # no effort setting at all
+    assert "effort" not in p.kwargs and "no effort setting" in p.says
+    assert plan("anthropic:claude-opus-5-5", "adaptive", "max").kwargs["effort"] == "max"
+
+
+def test_other_providers_keep_their_own_defaults_until_the_person_chooses():
+    for spec in ("openai:gpt-5.5", "groq:openai/gpt-oss-120b", "google:gemini-2.5-flash", "openrouter:x/y"):
+        p = plan(spec, "off", "default", chosen=False)
+        assert p.kwargs == {} and "default" in p.says, spec
+    # Claude keeps today's behaviour either way: the lowest thinking it accepts
+    assert plan("anthropic:claude-haiku-5-5", "off", "default", chosen=False).kwargs == {"thinking": {"type": "disabled"}}
+
+
+def test_off_on_other_providers_is_none_where_allowed_and_the_lowest_level_elsewhere():
+    assert plan("openai:gpt-5.5", "off", "default").kwargs == {"reasoning_effort": "none"}
+    assert plan("google:gemini-2.5-flash", "off", "default").kwargs == {"reasoning_effort": "none"}
+    p = plan("groq:openai/gpt-oss-120b", "off", "default")
+    assert p.kwargs == {"reasoning_effort": "low"} and "can't turn thinking off" in p.says
+    p = plan("openai:gpt-5.5", "between", "default")
+    assert p.kwargs == {"reasoning_effort": "low"} and "no between-steps mode" in p.says
+
+
+def test_effort_on_other_providers_is_clamped_to_what_each_model_accepts():
+    p = plan("openai:o3", "adaptive", "xhigh")
+    assert p.kwargs == {"reasoning_effort": "high"} and "the most it allows" in p.says
+    assert plan("openai:gpt-5.6", "adaptive", "max").kwargs == {"reasoning_effort": "max"}
+    assert plan("openai:gpt-5.5", "adaptive", "default").kwargs == {}  # the model's own default
+    assert plan("openai:gpt-4.1", "adaptive", "high").kwargs == {}  # not a reasoning model we know: nothing sent
+
+
+def test_openrouter_gets_its_own_reasoning_object():
+    assert plan("openrouter:a/b", "adaptive", "high").kwargs == {"extra_body": {"reasoning": {"effort": "high"}}}
+    assert plan("openrouter:a/b", "off", "default").kwargs == {"extra_body": {"reasoning": {"effort": "minimal"}}}
+
+
+def test_openai_style_models_are_built_with_the_choice(monkeypatch, tmp_path):
+    from sniffdog import llm
+
+    monkeypatch.setattr(llm, "HOME", tmp_path)
+    for var in ("OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.setenv(var, "sk-test")
+    monkeypatch.delenv("SNIFFDOG_AGENT_THINKING", raising=False)
+    monkeypatch.delenv("SNIFFDOG_AGENT_EFFORT", raising=False)
+    assert llm.build_model("openai:gpt-5.5").reasoning_effort is None  # nothing chosen: as before
+    llm.LLMConfig(thinking="adaptive", effort="high").save()
+    assert llm.build_model("openai:gpt-5.5").reasoning_effort == "high"
+    assert llm.build_model("openrouter:a/b").extra_body == {"reasoning": {"effort": "high"}}

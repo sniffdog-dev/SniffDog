@@ -4,8 +4,9 @@ The person chooses a thinking mode (off, between steps, adaptive) and an effort 
 gets the nearest settings it is documented to accept, and `plan(...).says` tells the person what that model will
 actually do. A value a model is documented to refuse is never sent; an unknown model gets no parameters at all.
 
-Sources (read 2026-12-13): Anthropic, "Thinking" (per-model table of thinking values) and "Fix a thinking block
-bound to a different conversation" (block_binding, beta thinking-binding-controls-2026-08-01).
+Sources (read 2026-12-13): Anthropic, "Thinking" (per-model table of thinking values), "Effort" (levels per
+model) and "Fix a thinking block bound to a different conversation" (block_binding, beta
+thinking-binding-controls-2026-08-01); the other providers' pages are named above their table below.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ MODE_HELP = {"off": "fastest and cheapest", "between": "thinks only between tool
 _ALIASES = {"on": "adaptive", "disabled": "off", "none": "off", "between_tools": "between"}
 
 BINDING_BETA = "thinking-binding-controls-2026-08-01"
-_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"]
+_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,12 @@ def choice(env: Mapping[str, str], cfg) -> tuple[str, str]:
     thinking = mode(env.get("SNIFFDOG_AGENT_THINKING", "")) or mode(getattr(cfg, "thinking", "")) or "off"
     effort = effort_level(env.get("SNIFFDOG_AGENT_EFFORT", "")) or effort_level(getattr(cfg, "effort", "")) or "default"
     return thinking, effort
+
+
+def is_chosen(env: Mapping[str, str], cfg) -> bool:
+    """Whether the person chose anything. Until they do, providers other than Claude keep their own defaults."""
+    return bool(mode(env.get("SNIFFDOG_AGENT_THINKING", "")) or effort_level(env.get("SNIFFDOG_AGENT_EFFORT", ""))
+                or mode(getattr(cfg, "thinking", "")) or effort_level(getattr(cfg, "effort", "")))
 
 
 def mode(v: str) -> str | None:
@@ -65,16 +72,22 @@ def from_words(words: str) -> tuple[str | None, str | None, str | None]:
     return m, e, None
 
 
-def describe(chain: list[str], thinking: str, effort: str) -> list[str]:
+def describe(chain: list[str], thinking: str, effort: str, chosen: bool = True) -> list[str]:
     """One line per model in the chain: what it will actually do with the choice."""
-    return [plan(spec, thinking, effort).says for spec in chain]
+    return [plan(spec, thinking, effort, chosen=chosen).says for spec in chain]
 
 
-def plan(spec: str, thinking: str, effort: str) -> Plan:
+def plan(spec: str, thinking: str, effort: str, *, chosen: bool = True) -> Plan:
     provider, _, name = spec.partition(":")
     if provider == "anthropic" or (provider == "opencode" and name.startswith("claude-")):
-        return _claude(name, thinking, effort)
-    return Plan(says=f"{spec}: no thinking settings known for this model; it runs with its provider's defaults")
+        return _claude(name, thinking, effort)  # Claude: the lowest thinking it accepts, chosen or not (as before)
+    if not chosen:
+        return Plan(says=f"{name or spec}: its provider's default (nothing chosen yet)")
+    if provider == "openrouter":
+        return _openrouter(name, thinking, effort)
+    if provider in ("openai", "google", "groq"):
+        return _reasoning_effort(provider, name, thinking, effort)
+    return Plan(says=f"{name or spec}: no thinking settings known for this model; it runs with its defaults")
 
 
 # ── Claude ────────────────────────────────────────────────────────────────────
@@ -85,6 +98,7 @@ class _ClaudeModel:
     adaptive: bool = True  # accepts {"type": "adaptive"}; False: extended thinking (enabled + budget) instead
     binding: bool = False  # accepts block_binding (drop thinking bound to a rewritten history)
     off_max_effort: str | None = None  # with thinking off, effort above this is refused
+    efforts: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")  # () = no effort setting
 
 
 # Longest prefix first: "claude-sonnet-5-5" must win over "claude-sonnet-5".
@@ -98,18 +112,20 @@ _CLAUDE: list[tuple[str, _ClaudeModel]] = [
     ("claude-mythos-5-1", _ClaudeModel(off=None, binding=True)),
     ("claude-fable-5", _ClaudeModel(off=None)),
     ("claude-mythos-5", _ClaudeModel(off=None)),
-    ("claude-mythos-preview", _ClaudeModel(off=None)),
+    ("claude-mythos-preview", _ClaudeModel(off=None, efforts=("low", "medium", "high", "max"))),
     ("claude-opus-5", _ClaudeModel(off="disabled", off_max_effort="high")),
     ("claude-sonnet-5", _ClaudeModel(off="disabled")),
     ("claude-opus-4-8", _ClaudeModel(off="disabled")),
     ("claude-opus-4-7", _ClaudeModel(off="disabled")),
-    ("claude-opus-4-6", _ClaudeModel(off="disabled")),
-    ("claude-sonnet-4-6", _ClaudeModel(off="disabled")),
-    ("claude-opus-4-5", _ClaudeModel(off="disabled", adaptive=False)),
-    ("claude-sonnet-4-5", _ClaudeModel(off="disabled", adaptive=False)),
-    ("claude-haiku-4-5", _ClaudeModel(off="disabled", adaptive=False)),
+    ("claude-opus-4-6", _ClaudeModel(off="disabled", efforts=("low", "medium", "high", "max"))),
+    ("claude-sonnet-4-6", _ClaudeModel(off="disabled", efforts=("low", "medium", "high", "max"))),
+    ("claude-opus-4-5", _ClaudeModel(off="disabled", adaptive=False, efforts=())),
+    ("claude-sonnet-4-5", _ClaudeModel(off="disabled", adaptive=False, efforts=())),
+    ("claude-haiku-4-5", _ClaudeModel(off="disabled", adaptive=False, efforts=())),
 ]
 _EXTENDED_BUDGET = 2048  # below the 4096 max_tokens the agent's Claude models are built with
+_ROOM = 16384  # max_tokens when the model thinks: thinking counts towards it
+_ROOM_HARD = 32768  # ... at extra high or max effort
 
 
 def _claude_model(name: str) -> _ClaudeModel | None:
@@ -144,14 +160,79 @@ def _claude(name: str, thinking: str, effort: str) -> Plan:
             says = "thinking off"
     if effort != "default":
         lowest_thinking = kwargs["thinking"]["type"] in ("disabled", "between_tools")
-        if lowest_thinking and m.off_max_effort and _rank(effort) > _rank(m.off_max_effort):
+        if not m.efforts:
+            says += ", no effort setting on this model"
+        elif lowest_thinking and m.off_max_effort and _rank(effort) > _rank(m.off_max_effort):
             says += f", {EFFORTS[m.off_max_effort].lower()} effort (the most it allows with thinking off)"
-            effort = m.off_max_effort
+            kwargs["effort"] = m.off_max_effort
         else:
-            says += f", {EFFORTS[effort].lower()} effort"
-        kwargs["effort"] = effort
+            near = _nearest(effort, m.efforts)
+            says += f", {EFFORTS[near].lower()} effort" + (" (the most it allows)" if near != effort else "")
+            kwargs["effort"] = near
+    if kwargs["thinking"]["type"] in ("adaptive", "enabled"):
+        kwargs["max_tokens"] = _ROOM_HARD if kwargs.get("effort") in ("xhigh", "max") else _ROOM
     return Plan(kwargs=kwargs, says=f"{name}: {says}")
 
 
 def _rank(effort: str) -> int:
-    return _EFFORT_ORDER.index(effort)
+    return _LEVELS.index(effort)
+
+
+def _nearest(effort: str, accepted: tuple[str, ...]) -> str:
+    """The accepted level closest to the chosen one, preferring the one below (it never costs more than asked)."""
+    if effort in accepted:
+        return effort
+    below = [a for a in accepted if _rank(a) < _rank(effort) and a != "none"]
+    return below[-1] if below else min((a for a in accepted if a != "none"), key=_rank)
+
+
+# ── OpenAI-style providers ────────────────────────────────────────────────────
+# Sources (read 2026-12-13): OpenAI reasoning guide and model pages; Google AI Studio "OpenAI compatibility" and
+# "Thinking"; Groq "Reasoning" and API reference; OpenRouter "Reasoning tokens". A model not listed gets nothing.
+
+_REASONING: list[tuple[str, str, tuple[str, ...]]] = [  # (provider, model prefix, accepted values, low to high)
+    ("openai", "gpt-5.6", ("none", "low", "medium", "high", "xhigh", "max")),
+    ("openai", "gpt-5.5", ("none", "low", "medium", "high", "xhigh")),
+    ("openai", "gpt-6.3-astra", ("low", "medium", "high", "xhigh", "max")),
+    ("openai", "o3", ("low", "medium", "high")),
+    ("google", "gemini-4-neon", ("low", "medium", "high", "xhigh")),
+    ("google", "gemini-4-hydrogen", ("low", "medium", "high", "xhigh")),
+    ("google", "gemini-4", ("low", "medium", "high")),
+    ("google", "gemini-3", ("low", "medium", "high")),
+    ("google", "gemini-2.5", ("none", "low", "medium", "high")),
+    ("groq", "openai/gpt-oss", ("low", "medium", "high")),
+    ("groq", "qwen/qwen3.8", ("none", "low", "medium", "high")),
+    ("groq", "qwen/qwen3", ("none",)),
+    ("groq", "meta-models/muse-spark", ("low", "medium", "high", "xhigh")),
+]
+
+
+def _reasoning_effort(provider: str, name: str, thinking: str, effort: str) -> Plan:
+    bare = name.removeprefix("models/")
+    accepted = next((a for p, prefix, a in _REASONING if p == provider and bare.startswith(prefix)), None)
+    if accepted is None:
+        return Plan(says=f"{name}: no thinking settings known for this model; it runs with its defaults")
+    levels = [a for a in accepted if a != "none"]
+    if thinking == "off" and "none" in accepted:
+        return Plan({"reasoning_effort": "none"}, f"{name}: thinking off")
+    if thinking in ("off", "between"):
+        if not levels:
+            return Plan(says=f"{name}: thinking can't be lowered; its default")
+        why = "can't turn thinking off" if thinking == "off" else "no between-steps mode"
+        return Plan({"reasoning_effort": levels[0]}, f"{name}: {why}: {levels[0]} effort")
+    if effort == "default" or not levels:
+        return Plan(says=f"{name}: thinks with its default effort")
+    near = _nearest(effort, accepted)
+    return Plan({"reasoning_effort": near},
+                f"{name}: {EFFORTS[near].lower()} effort" + (" (the most it allows)" if near != effort else ""))
+
+
+def _openrouter(name: str, thinking: str, effort: str) -> Plan:
+    """OpenRouter takes one reasoning object for every model and fits it to the model (nearest level)."""
+    if thinking in ("off", "between"):  # "none" is refused by models that must reason; "minimal" never is
+        return Plan({"extra_body": {"reasoning": {"effort": "minimal"}}},
+                    f"{name}: the least thinking the model allows (OpenRouter fits it to the model)")
+    if effort == "default":
+        return Plan(says=f"{name}: thinks with its default effort")
+    return Plan({"extra_body": {"reasoning": {"effort": effort}}},
+                f"{name}: {EFFORTS[effort].lower()} effort (OpenRouter fits it to the model)")

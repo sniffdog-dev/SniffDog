@@ -147,8 +147,8 @@ class LLMConfig:
     budget_usd: float | None = None
     prices: dict[str, list[float]] = field(default_factory=dict)  # model -> [input, output] USD per 1M tokens
     local_url: str = ""  # an OpenAI-compatible server on this machine, chosen with `sniffdog connect`
-    thinking: str = "off"  # off, between or adaptive: one choice for every model in the chain (sniffdog/thinking.py)
-    effort: str = "default"  # default (send nothing), low, medium, high, xhigh or max
+    thinking: str = ""  # off, between or adaptive for every model in the chain ("" = not chosen; sniffdog/thinking.py)
+    effort: str = ""  # default (send nothing), low, medium, high, xhigh or max ("" = not chosen)
 
     @staticmethod
     def path() -> Path:
@@ -162,8 +162,8 @@ class LLMConfig:
             return cls()
         return cls(chain=list(data.get("chain") or []), budget_usd=data.get("budget_usd"),
                    prices={k: list(v) for k, v in (data.get("prices") or {}).items()},
-                   local_url=str(data.get("local_url") or ""), thinking=str(data.get("thinking") or "off"),
-                   effort=str(data.get("effort") or "default"))
+                   local_url=str(data.get("local_url") or ""), thinking=str(data.get("thinking") or ""),
+                   effort=str(data.get("effort") or ""))
 
     def save(self, path: Path | None = None) -> Path:
         p = Path(path or self.path())
@@ -171,8 +171,8 @@ class LLMConfig:
         data = {"chain": self.chain, **({"budget_usd": self.budget_usd} if self.budget_usd is not None else {}),
                 **({"prices": self.prices} if self.prices else {}),
                 **({"local_url": self.local_url} if self.local_url else {}),
-                **({"thinking": self.thinking} if self.thinking != "off" else {}),
-                **({"effort": self.effort} if self.effort != "default" else {})}
+                **({"thinking": self.thinking} if self.thinking else {}),
+                **({"effort": self.effort} if self.effort else {})}
         p.write_text(json.dumps(data, indent=1), encoding="utf-8")
         return p
 
@@ -478,14 +478,23 @@ def build_model(spec: str, *, keys: KeyStore | None = None):
         # block_binding drop_block where they support it, so that rewrite doesn't fail the next request.
         from . import thinking
 
-        extra = thinking.plan(spec, *thinking.choice(os.environ, LLMConfig.load())).kwargs
+        cfg = LLMConfig.load()
+        params = {"max_tokens": 4096, "timeout": 90,
+                  **thinking.plan(spec, *thinking.choice(os.environ, cfg), chosen=thinking.is_chosen(os.environ, cfg)
+                                  ).kwargs}
         base = {"base_url": "https://opencode.ai/inference/anthropic"} if provider == "opencode" else {}
-        return ChatAnthropic(model=name, api_key=key, max_tokens=4096, max_retries=3, timeout=90, **base, **extra)
+        if "max_tokens" in params and params["max_tokens"] > 4096:
+            params["timeout"] = 300  # a model that thinks can take minutes on a hard step
+        return ChatAnthropic(model=name, api_key=key, max_retries=3, **base, **params)
     from langchain_openai import ChatOpenAI
 
     base_url = ("https://generativelanguage.googleapis.com/v1beta/openai/" if provider == "google"
                 else OPENAI_STYLE_BASE[provider])
-    return ChatOpenAI(model=name, api_key=key, base_url=base_url, max_retries=3, timeout=60)
+    from . import thinking
+
+    cfg = LLMConfig.load()
+    extra = thinking.plan(spec, *thinking.choice(os.environ, cfg), chosen=thinking.is_chosen(os.environ, cfg)).kwargs
+    return ChatOpenAI(model=name, api_key=key, base_url=base_url, max_retries=3, timeout=60, **extra)
 
 
 @dataclass

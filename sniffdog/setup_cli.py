@@ -65,10 +65,12 @@ def show_thinking(cfg: llm.LLMConfig) -> None:
 
     con = _console()
     mode, effort = thinking.choice(os.environ, cfg)
+    chosen = thinking.is_chosen(os.environ, cfg)
     over = [v for v in ("SNIFFDOG_AGENT_THINKING", "SNIFFDOG_AGENT_EFFORT") if os.environ.get(v, "").strip()]
     con.print(f"thinking: {thinking.MODES[mode]} · effort: {thinking.EFFORTS[effort]}"
-              + (f" [muted](set by {', '.join(over)})[/]" if over else ""))
-    for line in thinking.describe(_chain(cfg), mode, effort):
+              + (f" [muted](set by {', '.join(over)})[/]" if over else "")
+              + ("" if chosen else " [muted](not chosen yet)[/]"))
+    for line in thinking.describe(_chain(cfg), mode, effort, chosen=chosen):
         con.print(f"  [muted]{escape(line)}[/]")
     con.print("[muted]change it: sniffdog setup --thinking off|between|adaptive --effort default|low|medium|high|"
               "xhigh|max, or /thinking in the chat[/]")
