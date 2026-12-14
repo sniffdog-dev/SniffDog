@@ -40,9 +40,9 @@ What it does:
 The [`first-run` workflow](.github/workflows/first-run.yml) does what a new user does, on a fresh kind cluster with
 kube-prometheus-stack: install Sniffdog, run the doctor, plant an incident (a service whose cache is sized too large
 for its pod), let Sniffdog's agent investigate it, and test the fix it proposes on a copy taking live traffic. Then
-it submits the same kind of fix the way Claude Code does. In the run of 2026-12-13 the agent found the cause in the
-logs and proposed `CACHE_MB=64` itself: **proven, memory fell 67.7% against an unchanged copy (95% interval 64.6% to
-70.8%)**, with the deployment unchanged. Claude's fix: proven, 82.4% (81.8% to 83%). Run it yourself from the
+it sends a second proposal from a file, the way Claude Code would send one. In the run of 2026-12-14 the agent found
+the cause in the logs and proposed `CACHE_MB=128` itself: **proven, memory fell 67.7% against an unchanged copy (95%
+interval 64.6% to 70.8%)**, with the deployment unchanged. The second proposal: proven, 82.5% (79.2% to 85.9%). Run it yourself from the
 Actions tab with your own model key; it also records the terminal session.
 
 ---
