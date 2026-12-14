@@ -62,7 +62,7 @@ if [ "${PATHS:-both}" != "agent" ]; then
  "change": [{"container": "app", "env": {"CACHE_MB": "64"}}],
  "claim": {"metric": "memory_usage", "direction": "down", "min_effect_pct": 30}}
 JSON
-  idle "Claude Code proposes a config fix (the cache is sized too large) and Sniffdog tests it on a copy"
+  idle "a second proposal, sent as Claude Code would send one (from a file here), gets the same test"
   say "sniffdog referee connect claude"  # what installing the Claude Code plugin does once
   sniffdog referee connect claude --namespace shop > "$OUT/connect.txt" || fail "connecting Claude failed"
   head -5 "$OUT/connect.txt"  # connected, and the two lines that install the Claude Code plugin
