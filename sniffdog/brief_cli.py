@@ -831,27 +831,27 @@ def heading_next(h) -> tuple[str, str]:
             "finds the limit it needs on live traffic, before it runs out")
 
 
-def cluster_check(clients: kit.Kube, namespace: list[str] | None, now: float) -> dict:
+def cluster_check(clients: kit.Kube, namespace: list[str] | None, now: float, reading=None) -> dict:
     """What is wrong in the cluster itself (DNS, nodes, networking...). A fault here must not cost the brief."""
     from . import checkup
 
     try:
-        return checkup.check(clients, _prometheus(clients), now, namespace).to_dict()
+        return checkup.check(clients, _prometheus(clients), now, namespace, reading).to_dict()
     except Exception as exc:  # noqa: BLE001
         return {"findings": [], "checked": {}, "not_checked": [], "error": f"{type(exc).__name__}: {exc}"[:200]}
 
 
 def collect(clients: kit.Kube, window: float, namespace: list[str] | None = None, all_namespaces: bool = False,
-            system: bool = False, now: float | None = None, cluster: bool = False) -> tuple[dict, "Gathered"]:
+            system: bool = False, now: float | None = None, cluster: bool = False, reading=None) -> tuple[dict, "Gathered"]:
     """The brief as data: what the terminal, --json, --html, Slack, the timeline and the chat agent all show.
-    ``cluster``: also check the cluster itself, at the same time."""
+    ``cluster``: also check the cluster itself, at the same time; ``reading`` is told how far that is."""
     if cluster:
         from concurrent.futures import ThreadPoolExecutor
 
         now = now or NOW()
         pool = ThreadPoolExecutor(1)
         try:
-            checked = pool.submit(cluster_check, clients, namespace, now)
+            checked = pool.submit(cluster_check, clients, namespace, now, reading)
             b, g = collect(clients, window, namespace, all_namespaces, system, now)
             b["cluster"] = checked.result()
         finally:

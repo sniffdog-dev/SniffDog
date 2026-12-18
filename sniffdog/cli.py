@@ -384,6 +384,79 @@ def _slash(ui, cmd: str, arg: str, notes=None, scope: str = "") -> str | None:
     return None
 
 
+async def _unless_stopped(work) -> bool:
+    """Run one answer. Ctrl-C stops it and nothing else: False when it was stopped."""
+    import asyncio
+    import signal
+
+    loop, task, stopped = asyncio.get_running_loop(), asyncio.ensure_future(work), False
+
+    def stop(*_) -> None:
+        nonlocal stopped
+        stopped = True
+        loop.call_soon_threadsafe(task.cancel)
+
+    try:
+        before = signal.signal(signal.SIGINT, stop)
+    except ValueError:  # not the main thread: whoever runs it there handles the key
+        return await task or True
+    try:
+        await task
+        return True
+    except asyncio.CancelledError:
+        if not stopped:
+            raise
+        return False
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+_WARM: dict = {}  # what the chat needs, being made ready while a person reads: {"checks": Future, "at": seconds}
+WARM_FOR = 300.0
+
+
+def warm_up() -> None:
+    """Load the agent's libraries and look at the connections now, so that the chat opens at once."""
+    import threading
+    import time
+    from concurrent.futures import Future
+
+    checks: Future = Future()
+
+    def look() -> None:
+        from . import doctor
+
+        try:
+            checks.set_result(doctor.preflight())
+        except BaseException as exc:  # noqa: BLE001 - the chat looks again itself
+            checks.set_exception(exc)
+
+    def load() -> None:
+        try:
+            from . import agent  # noqa: F401 - seconds of imports
+        except Exception:  # noqa: BLE001 - said when the chat opens
+            pass
+
+    _WARM.update(checks=checks, at=time.monotonic())
+    for job in (look, load):
+        threading.Thread(target=job, daemon=True).start()
+
+
+def _checks() -> list:
+    """Which cluster and metrics this chat has: what warm_up() found, or a look now."""
+    import time
+
+    from . import doctor
+
+    ready, at = _WARM.pop("checks", None), _WARM.get("at", 0.0)
+    for find in ([ready.result] if ready is not None and time.monotonic() - at < WARM_FOR else []) + [doctor.preflight]:
+        try:
+            return find()
+        except Exception:  # noqa: BLE001 - a failed check must never keep the chat from opening
+            continue
+    return []
+
+
 def _in_background(fn):
     """Run ``fn`` in a daemon thread and return a future for it (must be called inside a running event loop).
 
@@ -469,16 +542,10 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
 
         return agent_mod, agent_mod.model_chain(model)
 
-    def look() -> list:
-        try:
-            return doctor.preflight()
-        except Exception:  # noqa: BLE001 - a failed check must never keep the chat from opening
-            return []
-
     async def loop():
         loading = _in_background(load)
         with console.status("[muted]connecting…[/]", spinner="dots", spinner_style=ACCENT):
-            checks = await _in_background(look)  # which cluster, which metrics: a second or two
+            checks = await _in_background(_checks)  # which cluster, which metrics: a second or two
             backend = get_backend()
             try:
                 me = await asyncio.to_thread(backend.whoami)
@@ -583,13 +650,17 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
                         console.print("[muted]applies from your next message[/]")
                     continue
                 ui.turn_started()
+
+                async def answer(text=text):
+                    agent, turn = await ready()
+                    await turn(agent, thread, text, approve=approve, on_message=ui.message,
+                               on_tool=ui.tool, on_result=ui.result, on_token=ui.token)
+
                 try:
                     with ui.thinking():
-                        agent, turn = await ready()
-                        await turn(agent, thread, text, approve=approve, on_message=ui.message,
-                                   on_tool=ui.tool, on_result=ui.result, on_token=ui.token)
-                except KeyboardInterrupt:
-                    ui.interrupted()
+                        finished = await _unless_stopped(answer())
+                    if not finished:
+                        ui.interrupted()
                 except BudgetExceeded as exc:
                     console.print(f"  [change]⚠ {escape(str(exc))}[/]")
                 except CLIError as exc:  # the model could not be set up (a key removed since the chat opened)

@@ -20,6 +20,7 @@ from .looks import AMBER, GREEN, card, keys, line, strip
 
 WINDOW = 24 * 3600.0
 OTHERS = 3  # findings named under the first one
+BAR = 16  # how wide the progress of a look is
 
 
 # ── the one thing that matters ───────────────────────────────────────────────
@@ -92,9 +93,14 @@ def look(con) -> dict | None:
     now, context = time.time(), kube.current_context()
     where = f" [bold]{escape(context)}[/]" if context else " your cluster"
     try:
-        with con.status(f"  looking at{where} [muted]· read-only, Secrets are never read[/]", spinner="dots"):
+        said = f"looking at{where} [muted]· read-only, Secrets are never read[/]"
+        with con.status(said, spinner="dots", spinner_style=GREEN) as status:
+            def reading(done: int, total: int) -> None:
+                filled = round(BAR * done / total)
+                status.update(f"{said}  [{GREEN}]{'━' * filled}[/][muted]{'━' * (BAR - filled)}[/]")
+
             clients = kit.kube(quiet=True)
-            b, _ = brief_cli.collect(clients, WINDOW, now=now, cluster=True)
+            b, _ = brief_cli.collect(clients, WINDOW, now=now, cluster=True, reading=reading)
     except Exception as exc:  # noqa: BLE001 - said in one sentence, with the way on
         problem, fix = kube.explain(exc, context=context)
         con.print(f"\n  [bad]✗[/] {escape(problem)} [muted]{escape(fix)}[/]")
@@ -216,6 +222,7 @@ def run(read: Callable[[str], str] | None = None) -> None:
         return
     connect.save(ran_at=time.time())
     found = tell(con, seen)
+    cli.warm_up()  # the next thing is likely a question: be ready before it is typed
     telemetry.event("hello", first=first, found=len(found))
     talk(con, found, read or prompt(seen["context"]), lambda text: cli.chat(model=None, resume=None, first=text), tui.run)
     if first:

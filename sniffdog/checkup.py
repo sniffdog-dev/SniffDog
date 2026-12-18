@@ -6,6 +6,7 @@ fine. The checks themselves are in ``backend/harness/checks``.
 
 from __future__ import annotations
 
+import itertools
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -50,8 +51,9 @@ def _why(exc: Exception) -> str:
     return "no answer in time" if "timeout" in type(exc).__name__.lower() else "could not be read"
 
 
-def snapshot(clients, prom=None, now: float | None = None) -> Snapshot:
-    """What every check needs, read at once. Raises only when nothing at all could be read."""
+def snapshot(clients, prom=None, now: float | None = None, reading=None) -> Snapshot:
+    """What every check needs, read at once. Raises only when nothing at all could be read.
+    ``reading(done, total)`` is told each time one kind of object has been read."""
     snap = Snapshot(now=now or time.time())
     api = clients.api
 
@@ -73,6 +75,10 @@ def snapshot(clients, prom=None, now: float | None = None) -> Snapshot:
             raise
     with ThreadPoolExecutor(READERS) as pool:
         lists = {key: pool.submit(_list, api, path) for key, (path, _) in RESOURCES.items()}
+        if reading is not None:
+            count = itertools.count(1)
+            for f in lists.values():
+                f.add_done_callback(lambda _: reading(next(count), len(lists)))
         extra = [pool.submit(health)]
         extra += [pool.submit(metric, m) for m in METRICS] if prom is not None else []
     failed: Exception | None = None
@@ -92,8 +98,8 @@ def snapshot(clients, prom=None, now: float | None = None) -> Snapshot:
     return snap
 
 
-def check(clients, prom=None, now: float | None = None, namespaces: list[str] | None = None) -> Report:
-    return only_for(run(snapshot(clients, prom, now)), namespaces)
+def check(clients, prom=None, now: float | None = None, namespaces: list[str] | None = None, reading=None) -> Report:
+    return only_for(run(snapshot(clients, prom, now, reading)), namespaces)
 
 
 def only_for(report: Report, namespaces: list[str] | None) -> Report:

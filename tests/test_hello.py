@@ -38,6 +38,7 @@ def desk(monkeypatch, tmp_path):
     monkeypatch.setattr(telemetry, "registered", lambda: False)
     monkeypatch.setattr(kit, "kube", lambda **k: SimpleNamespace(context="prod"))
     monkeypatch.setattr("backend.harness.kube.current_context", lambda *a: "prod")
+    monkeypatch.setattr(cli, "warm_up", lambda: None)
     monkeypatch.setattr(cli, "chat", lambda model, resume, first: d.chats.append(first))
     monkeypatch.setattr(tui, "run", lambda: d.__dict__.update(homes=d.homes + 1))
     monkeypatch.setattr(cli, "_register_first_run", lambda: d.__dict__.update(asked=d.asked + 1))

@@ -7,6 +7,7 @@ presentation; nothing decides what runs.
 from __future__ import annotations
 
 import re
+import time
 from contextlib import contextmanager
 from typing import Callable
 
@@ -174,6 +175,16 @@ def parse_description(description: str) -> tuple[str, list[tuple[str, str]]]:
     return headline, rows
 
 
+class _Now:
+    """Text made again each time it is drawn, so that a clock in it runs."""
+
+    def __init__(self, text: Callable[[], Text]) -> None:
+        self.text = text
+
+    def __rich__(self) -> Text:
+        return self.text()
+
+
 class ChatUI:
     def __init__(self, console: Console, *, thread: str, handle: str, mode: str, model: str = "",
                  meter=None, checks=None) -> None:
@@ -185,9 +196,12 @@ class ChatUI:
         self._turn_start = (0.0, 0)
         self._pending: dict[str, str] = {}  # call id -> its line, printed when the result arrives
         self._last_problem: str | None = None
+        self._began: float | None = None  # when this answer started
+        self._changing = ""  # the approved change that is running now, if any
         self._writing = ""  # the answer so far, shown under the spinner until the whole message arrives
 
     def turn_started(self) -> None:
+        self._began, self._changing = time.monotonic(), ""
         self._pending.clear()
         self._last_problem = None
         self._writing = ""
@@ -271,13 +285,15 @@ class ChatUI:
 
     def _spinner_text(self) -> Text:
         text = Text(f"{self.activity()}…", style="muted")
+        if self._began is not None and (gone := int(time.monotonic() - self._began)) >= 3:  # long enough to wonder
+            text.append(f" {gone // 60}m {gone % 60:02d}s" if gone >= 60 else f" {gone}s").append(" · ctrl-c stops")
         for line in self.preview() if not self._pending else []:
             text.append("\n  " + line, style="not dim")
         return text
 
     def _relabel(self) -> None:
         if self._status is not None:
-            self._status.update(self._spinner_text())
+            self._status.update(_Now(self._spinner_text))
 
     def token(self, words: str) -> None:
         """A piece of the answer as the model writes it: shown live, replaced by the rendered message at the end."""
@@ -286,7 +302,7 @@ class ChatUI:
 
     @contextmanager
     def thinking(self, label: str = "thinking"):
-        self._status = self.console.status(f"[muted]{label}…[/]", spinner="dots", spinner_style=ACCENT)
+        self._status = self.console.status(_Now(self._spinner_text), spinner="dots", spinner_style=ACCENT)
         self._status.start()
         try:
             yield self
@@ -329,6 +345,8 @@ class ChatUI:
 
     def result(self, name: str, text: str, call_id: str | None = None) -> None:
         line = self._pending.pop(call_id, None) if call_id is not None else None
+        if name == self._changing:
+            self._changing = ""
         if name in ("write_todos",):
             self._relabel()
             return
@@ -351,8 +369,6 @@ class ChatUI:
 
     def canary_event(self, event: dict) -> None:
         """One line per canary phase as it happens (called from the harness thread while the turn waits)."""
-        import time
-
         kind = event.get("type", "")
         if kind not in _PHASES:
             return
@@ -404,9 +420,13 @@ class ChatUI:
         self._quiet(show)
         if self._status is not None:
             self._status.stop()
-        answer = (await ask("approve? › ")).strip()
+        try:
+            answer = (await ask("approve? › ")).strip()
+        except (KeyboardInterrupt, EOFError):  # nothing is approved by leaving
+            answer = ""
         if answer.lower() in ("y", "yes"):
             self.console.print(f"  [ok]✓ approved[/]: {STARTED.get(req['name'], 'starting')}\n")
+            self._changing = req["name"]
             if self._status is not None:
                 self._status.start()
             return {"type": "approve"}
@@ -417,7 +437,9 @@ class ChatUI:
         return {"type": "reject", "message": reason}
 
     def interrupted(self) -> None:
-        self.console.print("[muted]interrupted. The session is saved; ask again or continue.[/]")
+        self.console.print("  [muted]■ stopped. Ask something else, or go on from here.[/]")
+        if self._changing:  # it was approved and has started: stopping the answer doesn't undo that
+            self.console.print("  [change]▲[/] The change you approved goes on by itself: /fixes shows how it went.")
 
     def switched(self, from_spec: str, to_spec: str, reason: str) -> None:
         """The provider failed over: say so once, and name the model now answering."""
@@ -468,8 +490,6 @@ class CanaryView:
         self._live = None
 
     def feed(self, event: dict) -> None:
-        import time
-
         kind = event.get("type", "")
         if kind not in _PHASES:
             return
@@ -502,8 +522,6 @@ class CanaryView:
 
     @contextmanager
     def live(self):
-        import time
-
         from rich.live import Live
 
         self.t0 = time.monotonic()
