@@ -25,5 +25,12 @@ def test_the_test_itself_gets_more_time_on_screen():
     assert out[-1][0] == show.TEST > show.WAIT
 
 
+def test_the_replies_follow_the_verdict():
+    assert "test that" in show.reply("", False)
+    assert "ship it" in show.reply("└ Proven: memory use fell 67%", True)
+    assert "other fix" in show.reply("└ Not proven: restarts did not move", True)
+    assert "ship it" in show.reply("└ Not proven: restarts did not move ... └ Proven: memory use fell 67%", True)
+
+
 def test_colours_do_not_hide_words_from_the_script():
     assert show.plain("\x1b[1mShip\x1b[0m change\r") == "Ship change"

@@ -4,7 +4,7 @@
     python show.py speed show.cast short.cast        the same, with the waits sped up (nothing is cut or reordered)
 
 It types what a person would, waits for what the screen says, and fails when the agent takes another way than
-find, test, ship. Nothing it shows is written by this script except the shell prompt and the typing.
+find, test, ship (a fix that isn't proven is followed by another). Nothing it shows is written by this script except the shell prompt and the typing.
 """
 
 import json
@@ -52,6 +52,14 @@ def wait(child, patterns: list[str], timeout: float) -> int:
         return child.expect(patterns, timeout=timeout)
     finally:
         marks.append((start, time.time() - START))
+
+
+def reply(said: str, tested: bool) -> str:
+    """What a person answers at the end of a turn, from the last verdict on the screen."""
+    if not tested:
+        return "Yes, test that on a copy first."
+    verdicts = re.findall(r"└ (Proven|Not proven|Made things worse|Couldn.t tell)", said)
+    return "Yes, ship it." if not verdicts or verdicts[-1] == "Proven" else "OK, test the other fix you suggested."
 
 
 def shell(words: str) -> None:
@@ -119,9 +127,9 @@ def session() -> None:
             if shipped:
                 break
             asked += 1
-            if asked > 3:
+            if asked > 6:
                 stop("the agent did not get from the finding to a shipped fix")
-            type_(child, "Yes, ship it." if tested else "Yes, test that on a copy first.")
+            type_(child, reply(said, tested))
             pump(child, 0.5)
             child.send("\r")
         else:
