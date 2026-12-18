@@ -16,7 +16,7 @@ from rich.markup import escape
 from rich.text import Text
 
 from . import kit
-from .looks import AMBER, GREEN, card, keys, line, strip
+from .looks import AMBER, GREEN, card, keys, line, of_casualty, strip
 
 WINDOW = 24 * 3600.0
 OTHERS = 3  # findings named under the first one
@@ -39,10 +39,7 @@ def things(b: dict) -> list[dict]:
         if same := told.get(f"{ns}/deployment/{name}"):  # the check and the brief saw the same thing: tell it once
             same["also"].insert(0, c["headline"])
             continue
-        why = c.get("message") or ", ".join((c.get("change") or {}).get("words") or [])
-        out.append({"id": f"died|{c['ref']}|{c['cause']}", "title": f"{c['ref']}: {c['headline']}", "why": why,
-                    "next": c.get("next_note") or "", "command": c.get("next_step") or "",
-                    "severity": "broken" if c["still_dying"] else "died", "also": []})
+        out.append({"id": f"died|{c['ref']}|{c['cause']}", **of_casualty(c)})
     for h in b.get("heading") or []:
         out.append({"id": f"heading|{h['ref']}|{h['kind']}", "title": f"{h['ref']} is heading for trouble ({h['kind']})",
                     "why": "", "next": h.get("next_note") or "", "command": h.get("next_step") or "", "severity": "at_risk",

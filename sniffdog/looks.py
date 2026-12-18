@@ -119,6 +119,36 @@ def keys(con, *pairs: tuple[str, str]) -> list[Text]:
     return rows
 
 
+def race(r: dict, width: int) -> list[Text]:
+    """A running test: what both copies read so far, on one scale. Readings, never a verdict."""
+    from backend.harness.casualties import BLOCKS
+    from backend.harness.tune import UNITS
+
+    points = r["points"]
+    unit = UNITS.get(r["metric"], "")
+    short = "%" if unit.startswith("%") else f" {unit}" if unit else ""
+    room = max(8, min(40, width - 32))
+    shown = points[-room:]
+    top = max([p[side] for p in shown for side in ("fix", "same")] + [1e-9])
+    rows = []
+    for side, label, colour in (("fix", "with the fix", GREEN), ("same", "unchanged", "#94a3b8")):
+        bars = "".join(BLOCKS[min(len(BLOCKS) - 1, int(max(p[side], 0) / top * (len(BLOCKS) - 1) + 0.5))] for p in shown)
+        rows.append(Text.assemble((f"  {label:<13}", "dim"), (bars, f"not dim {colour}"),
+                                  (f"  {shown[-1][side]:.3g}{short}", f"not dim bold {colour}")))
+    what = r["metric"].replace("_", " ") + (" of the limit" if "limit" in unit else "")
+    note = f"  {what} · not the verdict yet"
+    return [*rows, Text(note[:width - 1], style="dim")]
+
+
+def of_casualty(c: dict) -> dict:
+    """Something that died, in the shape card() and line() draw."""
+    ch = c.get("change") or {}
+    words = ", ".join((ch.get("words") or [])[:3])
+    why = c.get("message") or (words if ch.get("nothing") or not words else f"changed shortly before: {words}")
+    return {"title": f"{c['ref']}: {c['headline']}", "why": why, "next": c.get("next_note") or "",
+            "command": c.get("next_step") or "", "severity": "broken" if c["still_dying"] else "died", "also": []}
+
+
 def of_finding(f: dict) -> dict:
     """A cluster finding in the shape card() and line() draw."""
     return {"title": f["title"], "why": f["cause"], "next": f["next_step"], "command": f["command"], "severity": f["severity"],

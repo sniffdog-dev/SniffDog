@@ -722,7 +722,21 @@ class Home(App[None]):
         now = (self.brief or {}).get("now") or time.time()
         width = max(36, (pane.parent.size.width if pane.parent else 0) - 6) if pane.parent and pane.parent.size.width             else 60  # the brief's own words, wrapped to this pane
         if key.startswith("c"):
-            text = rich_text(lambda con: brief_cli.render_casualty(con, item, now), width)
+            from . import looks
+
+            facts = []
+            if (mem := item.get("memory") or {}).get("series"):
+                from backend.harness.casualties import sparkline
+
+                limit = f" of {mem['limit_mi']:.0f}Mi" if mem.get("limit_mi") else ""
+                facts.append(f"memory {sparkline(mem['series'])} {mem['peak_mi']:.0f}Mi{limit} at its peak")
+            if item.get("last_words"):
+                from backend.harness.casualties import telling_line
+
+                facts.append(f"last words: {telling_line(item['last_words'])[:200]}")
+            if item.get("recurrence"):
+                facts.append(item["recurrence"])
+            text = rich_text(lambda con: looks.page(con, looks.of_casualty(item), facts), width)
             hint = "\n\n[dim]enter runs the next step (you see it first) · a asks the agent about it[/]" \
                 if item.get("next_step") else "\n\n[dim]a asks the agent about it[/]"
             pane.update(text + Text.from_markup(hint))

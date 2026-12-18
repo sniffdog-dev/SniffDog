@@ -60,6 +60,8 @@ CHANGES = {"run_canary", "test_change", "ship_change", "practice"}
 STARTED = {"run_canary": "running the canary; it rolls back by itself if the prediction fails",
            "test_change": "testing it now", "ship_change": "applying it to the deployment now",
            "practice": "the practice incident is next"}
+DOING = {"run_canary": "testing it", "test_change": "testing it on a copy", "ship_change": "applying it",
+         "practice": "working on the practice incident"}
 # shown the moment they start, because they run long or stop for a person
 SHOWN_AT_ONCE = CHANGES | {"task"}
 
@@ -148,7 +150,8 @@ def _in_words(name: str, text: str) -> str:
         return (f"{dead[0].get('ref')}: {dead[0].get('headline')}" + (f" (+{len(dead) - 1} more)" if len(dead) > 1 else "")
                 if dead else "nothing died")
     if "proposals" in d:
-        kinds = [str(p.get("fix_class") or "fix").replace("_", " ") for p in d["proposals"]]
+        kinds = [str(p.get("fix_class") or next((a.get("kind") for a in p.get("actions") or []), "") or "fix").replace("_", " ")
+                 for p in d["proposals"]]
         return (f"{len(kinds)} possible fix{'es' if len(kinds) > 1 else ''}: {', '.join(kinds[:4])}" if kinds
                 else "no fix in the runbooks for this")
     if "findings" in d:
@@ -157,6 +160,8 @@ def _in_words(name: str, text: str) -> str:
                 else "nothing wrong found")
     for key in ("sentence", "summary", "detail", "status"):
         if m := re.search(rf'"{key}":\s*"((?:[^"\\]|\\.)+)"', text):
+            if key == "status":
+                return {"awaiting_approval": "ready to test, once you approve it"}.get(m.group(1), m.group(1).replace("_", " "))
             return re.sub(r"\s+", " ", m.group(1).replace('\\"', '"').replace("\\n", " "))
     return "done"
 
@@ -240,6 +245,7 @@ class ChatUI:
         self._last_problem: str | None = None
         self._began: float | None = None  # when this answer started
         self._changing = ""  # the approved change that is running now, if any
+        self._tested, self._race_at, self._race_rows = "", 0.0, []  # the submission being tested, and its picture
         self._writing = ""  # the answer so far, shown under the spinner until the whole message arrives
 
     def turn_started(self) -> None:
@@ -310,6 +316,8 @@ class ChatUI:
 
     def activity(self) -> str:
         """What the spinner says: the read in flight (and how many more), writing, or just thinking."""
+        if self._changing:
+            return DOING.get(self._changing, "working")
         if self._pending:
             first, *rest = self._pending.values()
             return first + (f" (+{len(rest)} more)" if rest else "")
@@ -331,9 +339,27 @@ class ChatUI:
             clock = (f" {gone // 60}m {gone % 60:02d}s" if gone >= 60 else f" {gone}s") + " · ctrl-c stops"
         room = max(12, self.console.width - 4 - len(clock))  # one line: a spinner that wraps jumps about
         text = Text(self.activity().rstrip("…")[:room - 1] + "…" + clock, style="muted")
-        for line in self.preview() if not self._pending else []:
+        for row in self._race():
+            text.append("\n").append_text(row)
+        for line in self.preview() if not self._pending and not self._changing else []:
             text.append("\n  " + line, style="not dim")
         return text
+
+    def _race(self) -> list[Text]:
+        """The running test as far as it is, read from its file at most once a second."""
+        if self._changing != "test_change":
+            return []
+        from . import looks, race
+
+        if time.monotonic() - self._race_at >= 1:
+            self._race_at = time.monotonic()
+            try:
+                r = race.find(self._tested)
+                self._race_rows = ([] if r is None else looks.race(r, self.console.width - 4) if r.get("points")
+                                   else [Text(f"  {race.standing(r)}", style="muted")])
+            except Exception:  # noqa: BLE001 - a picture of the test, never a reason to stop
+                self._race_rows = []
+        return self._race_rows
 
     def _relabel(self) -> None:
         if self._status is not None:
@@ -404,7 +430,8 @@ class ChatUI:
                 self._call(name, line, problem is None)
             cross = "" if line is not None else "[bad]✗[/] "  # its step was printed before it was known
             if problem is None:
-                self.console.print(f"    [muted]└ {escape(summarize_result(name, text))}[/]")
+                said = summarize_result(name, text, max(24, self.console.width - 26))  # room for "(+n more findings)"
+                self.console.print(f"    [muted]└ {escape(said)}[/]", no_wrap=True, overflow="ellipsis")
             elif problem == self._last_problem:
                 self.console.print(f"    [muted]└[/] {cross}[muted]same problem[/]")
             else:
@@ -474,7 +501,9 @@ class ChatUI:
             answer = ""
         if answer.lower() in ("y", "yes"):
             self.console.print(f"  [ok]✓ approved[/]: {STARTED.get(req['name'], 'starting')}\n")
-            self._changing = req["name"]
+            self._changing, self._race_at = req["name"], 0.0
+            self._tested = str((req.get("args") or {}).get("submission_id") or "")
+            self._relabel()
             if self._status is not None:
                 self._status.start()
             return {"type": "approve"}

@@ -215,7 +215,12 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
     async def test_change(submission_id: str) -> str:
         """Test a proposed change on a copy of the workload next to an unchanged copy, both taking live traffic.
         ALWAYS requires human approval. The deployment itself is not changed; returns the verdict."""
-        return _dump(await s.call(s.backend.referee_approve, submission_id))
+        from backend.harness.tune import UNITS
+
+        result = await s.call(s.backend.referee_approve, submission_id)
+        if isinstance(result, dict) and (unit := UNITS.get(result.get("metric") or "")):
+            result = {**result, "readings_are_in": unit}
+        return _dump(result)
 
     async def ship_change(submission_id: str) -> str:
         """Apply a change that test_change proved to the deployment itself. ALWAYS requires human approval."""
