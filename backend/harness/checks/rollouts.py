@@ -1012,13 +1012,13 @@ def restart_wave_after_rollout(snap: Snapshot):
                     r,
                     f"{len(hot)} of {len(pods)} pods of Deployment {short(r)} "
                     + ("run out of memory and restart" if starved else "keep restarting")
-                    + (f" since the release {ago} min ago" if old else f" since it was created {ago} min ago"),
+                    + (f" since the release {ago} min ago" if old else f" since this version appeared {ago} min ago"),
                     ("They were killed at their memory limit. " if starved else "")
                     + (
                         "Every replica of the new version restarts, which points to the version rather than to one pod: "
                         f"likely the release.{changed}"
                         if old
-                        else "It happens to every replica, so it is how this workload is set up or built, not one bad pod."
+                        else f"{len(hot)} of {len(pods)} replicas do it, so it is likely how this workload is set up or built, not one bad pod."
                     ),
                     (
                         "Find what uses the memory: the previous container's log often says. Then lower that use or raise the limit"

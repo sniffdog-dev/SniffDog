@@ -6,10 +6,13 @@ for terminals and eyes without it.
 
 from __future__ import annotations
 
+import unicodedata
+
 from rich.box import ROUNDED
-from rich.console import Group
+from rich.console import Console, Group
 from rich.padding import Padding
 from rich.panel import Panel
+from rich.segment import Segment
 from rich.table import Table
 from rich.text import Text
 
@@ -19,6 +22,33 @@ TONE = {"broken": (RED, "#3b1219", "●"), "at_risk": (AMBER, "#38270a", "▲"),
 SHORT = {"control_plane": "Control plane", "nodes": "Nodes", "dns": "DNS", "network": "Network", "scheduling": "Scheduling",
          "storage": "Storage", "access": "Access", "rollouts": "Rollouts", "jobs": "Jobs"}
 WIDE = 96  # wider than this, lines get hard to read
+
+
+def clean(text: str) -> str:
+    """Without the characters that steer a terminal or reorder text: a log line or a setting must not redraw the screen."""
+    if text.isprintable():
+        return text
+    return "".join(ch for ch in text if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf"))
+
+
+def clean_all(data):
+    """The same for every string in a JSON-like structure."""
+    if isinstance(data, str):
+        return clean(data)
+    if isinstance(data, dict):
+        return {k: clean_all(v) for k, v in data.items()}
+    return [clean_all(v) for v in data] if isinstance(data, (list, tuple)) else data
+
+
+class SafeConsole(Console):
+    """A console on which printed text can't act as terminal commands. Rich's own cursor movements still work."""
+
+    def render(self, renderable, options=None):
+        for seg in super().render(renderable, options):
+            if seg.control or seg.text.isprintable() or seg.text == "\n":
+                yield seg
+            else:
+                yield Segment(clean(seg.text), seg.style)
 
 
 def pill(text: str, tone: str) -> Text:
@@ -37,6 +67,11 @@ def areas(cluster: dict) -> dict[str, str]:
     return out
 
 
+def unread(b: dict) -> list[str]:
+    """The notes of a brief that say something could not be read."""
+    return [n for n in b.get("notes") or [] if "no permission" in n]
+
+
 def _width(con) -> int:
     return min(con.width - 2, WIDE)
 
@@ -45,7 +80,8 @@ def strip(con, b: dict) -> None:
     """The whole cluster at a glance."""
     row, used = Text("  "), 0
     blocks = [pill(SHORT[a], tone) for a, tone in areas(b.get("cluster") or {}).items()]
-    blocks.append(pill("Workloads", "broken" if b.get("still_dying") else "died" if b.get("casualties") else "ok"))
+    blocks.append(pill("Workloads", "broken" if b.get("still_dying") else "died" if b.get("casualties")
+                       else "unknown" if unread(b) else "ok"))
     for p in blocks:
         if used and used + len(p) + 1 > _width(con) - 2:
             con.print(row)
@@ -140,13 +176,22 @@ def race(r: dict, width: int) -> list[Text]:
     return [*rows, Text(note[:width - 1], style="dim")]
 
 
+def _quote(message) -> str:
+    """What a container or Kubernetes said, fit to show and to pass on: secrets masked, instructions to an AI taken out."""
+    from backend.harness.model import sanitize_log_lines
+    from backend.harness.redaction import redact_text
+
+    return " ".join(sanitize_log_lines([redact_text(clean(str(message or "")))[0]], max_len=240)).strip()
+
+
 def of_casualty(c: dict) -> dict:
     """Something that died, in the shape card() and line() draw."""
     ch = c.get("change") or {}
     words = ", ".join((ch.get("words") or [])[:3])
-    why = c.get("message") or (words if ch.get("nothing") or not words else f"changed shortly before: {words}")
+    said = _quote(c.get("message"))
+    why = said or (words if ch.get("nothing") or not words else f"changed shortly before: {words}")
     return {"title": f"{c['ref']}: {c['headline']}", "why": why, "next": c.get("next_note") or "",
-            "command": c.get("next_step") or "", "severity": "broken" if c["still_dying"] else "died", "also": []}
+            "command": c.get("next_step") or "", "severity": "broken" if c["still_dying"] else "died", "also": [], "quoted": bool(said)}
 
 
 def of_finding(f: dict) -> dict:

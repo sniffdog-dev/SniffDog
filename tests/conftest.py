@@ -17,6 +17,7 @@ def _no_reporting(monkeypatch):
     monkeypatch.delenv("SNIFFDOG_EMAIL", raising=False)
     # the test runner has no terminal: approvals are allowed here on purpose (tests of the rule remove this)
     monkeypatch.setenv("SNIFFDOG_UNATTENDED_APPROVE", "1")
+    monkeypatch.setenv("SNIFFDOG_KUBE_CONTEXT", "")  # a chat pins its cluster here: undone after each test
     monkeypatch.delenv("SNIFFDOG_CLONE", raising=False)
     # night mode reads the wall clock: off here, so a run after midnight sees what a daytime run sees
     monkeypatch.setenv("SNIFFDOG_NIGHT_MODE", "off")

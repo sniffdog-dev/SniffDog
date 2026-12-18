@@ -237,6 +237,26 @@ def _msys_terminal(stream) -> bool:
         return False
 
 
+def _unattended() -> bool:
+    """Was this run told, on purpose, to approve without a person (a pipeline)?"""
+    return os.getenv("SNIFFDOG_UNATTENDED_APPROVE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _code() -> str:
+    """Two characters nobody types by accident."""
+    import secrets
+
+    return secrets.choice("abcdefghkmpqrstuvwxz") + secrets.choice("23456789")
+
+
+def _stay_on_this_cluster() -> None:
+    """Keep this session on one cluster: the kubectl context may be switched in another terminal while a change waits."""
+    from backend.harness import kube
+
+    if not os.getenv("SNIFFDOG_KUBE_CONTEXT") and (context := kube.current_context()):
+        os.environ["SNIFFDOG_KUBE_CONTEXT"] = context
+
+
 def _require_person(action: str) -> None:
     """Approving a test or a production change is a person's decision: refuse when nobody is at a terminal.
 
@@ -244,7 +264,7 @@ def _require_person(action: str) -> None:
     whether or not the Claude Code guard is installed. A pipeline that really should approve on its own says
     so with SNIFFDOG_UNATTENDED_APPROVE=1.
     """
-    if _can_prompt() or os.getenv("SNIFFDOG_UNATTENDED_APPROVE", "").strip().lower() in ("1", "true", "yes", "on"):
+    if _can_prompt() or _unattended():
         return
     if _msys_terminal(sys.stdin) and _msys_terminal(sys.stdout):
         return  # Git Bash on Windows: a real terminal that Windows reports as a pipe
@@ -448,6 +468,7 @@ def _checks() -> list:
 
     from . import doctor
 
+    _stay_on_this_cluster()
     ready, at = _WARM.pop("checks", None), _WARM.get("at", 0.0)
     for find in ([ready.result] if ready is not None and time.monotonic() - at < WARM_FOR else []) + [doctor.preflight]:
         try:
@@ -589,7 +610,17 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
             return await read(text)
 
         async def approve(req: dict) -> dict:
-            return await ui.approve(req, ask)
+            from .agent import values_now
+
+            code = ""
+            if not interactive and not _unattended():
+                if not (_msys_terminal(sys.stdin) and _msys_terminal(sys.stdout)):
+                    console.print("  [bad]✗ not approved[/]: approving is a person's decision, and nobody is at a terminal.")
+                    return {"type": "reject", "message": "nobody is at a terminal, and approving needs a person. Do not retry; "
+                                                         "say what should be approved and that a person has to do it."}
+                code = _code()  # Git Bash: what was typed early can't be dropped, so "y" alone is not enough
+            now = await asyncio.to_thread(values_now, engine["session"], req) if "session" in engine else {}
+            return await ui.approve({**req, "now": now, "cluster": ui.cluster_name()}, ask, code)
 
         engine: dict = {}
         from .memory import Notes
@@ -601,10 +632,11 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
             async def ready():
                 """The agent, built the first time it is needed (its libraries have been loading meanwhile)."""
                 if not engine:
-                    agent_mod, chain = await loading
+                    agent_mod, chain = await asyncio.shield(loading)  # stopping an answer must not stop the loading
                     saver = await stack.enter_async_context(agent_mod.checkpointer_cm())
                     session = agent_mod.Session(backend=backend, notes=notes, scope=scope)
                     session.on_event = ui.canary_event
+                    engine["session"] = session
                     engine["agent"] = agent_mod.build_agent(
                         chain.primary, session, saver, fallbacks=chain.fallbacks, primary_spec=chain.primary_spec,
                         on_switch=ui.switched, meter=meter, environment=doctor.environment_text(checks))

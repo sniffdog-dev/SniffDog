@@ -402,8 +402,41 @@ def practice_description(tool_call, state, runtime) -> str:
 
 
 def _one_line(value) -> str:
-    """A value as it may appear in an approval: it can't start a row of its own."""
-    return " ".join(str(value).split())
+    """A value as it may appear in an approval: it can't start a row of its own, or move the cursor."""
+    from .looks import clean
+
+    return " ".join(clean(str(value)).split())
+
+
+def _where(action: dict) -> str:
+    container = (action.get("container_patch") or {}).get("container", "")
+    return _one_line(f"{action.get('namespace', '')}/{action['target']} · {container}")
+
+
+def _settings(patch: dict) -> list[tuple[str, str, str, Any]]:
+    """What a change sets, as (kind, name, label, new value)."""
+    out = [("env", k, _one_line(k), "(unset)" if v is None else v) for k, v in (patch.get("env") or {}).items()]
+    out += [("image", "", "image", patch["image"])] if patch.get("image") else []
+    for kind in ("limit", "request"):
+        out += [(kind, k, f"{k} {kind}", v) for k, v in ((patch.get("resources") or {}).get(f"{kind}s") or {}).items()]
+    return out
+
+
+def values_now(session: Session, req: dict) -> dict[tuple[str, str], str]:
+    """(where, label) -> the value a change would replace. Read when the question is shown, and kept nowhere: the rest of an
+    approval is saved with the session. Empty when it can't be read; that must not stop the question."""
+    sid = (req.get("args") or {}).get("submission_id")
+    if not sid:
+        return {}
+    out = {}
+    try:
+        for a in session.backend.referee_contract(sid)["actions"]:
+            patch = a.get("container_patch") or {}
+            now = session.cluster.settings_now(a.get("namespace", ""), a["target"], patch.get("container", ""))
+            out.update({(_where(a), label): _one_line(now(kind, name)) for kind, name, label, _ in _settings(patch)})
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
 
 
 def in_words(e: dict) -> str:
@@ -428,17 +461,8 @@ def change_description(session: Session, verb: str):
             rows = []
             for a in c["actions"]:
                 p = a.get("container_patch") or {}
-                rows.append(f"  where:      {a.get('namespace', '')}/{a['target']} · {p.get('container', '')}\n")
-                new = [("env", k, k, "(unset)" if v is None else v) for k, v in (p.get("env") or {}).items()]
-                new += [("image", "", "image", p["image"])] if p.get("image") else []
-                new += [("limit", k, f"{k} limit", v) for k, v in ((p.get("resources") or {}).get("limits") or {}).items()]
-                try:
-                    now = session.cluster.settings_now(a.get("namespace", ""), a["target"], p.get("container", ""))
-                    old = [f"{_one_line(now(kind, name))} → " for kind, name, _, _ in new]
-                except Exception:  # noqa: BLE001 - the old value helps; not having it must not stop the question
-                    old = [""] * len(new)
-                for (_, _, label, value), was in zip(new, old):
-                    rows.append(f"  change:     {label}: {was}{_one_line(value)}\n")
+                rows.append(f"  where:      {_where(a)}\n")
+                rows += [f"  change:     {label}: {_one_line(value)}\n" for _, _, label, value in _settings(p)]
             exps = "; ".join(in_words(e) for e in c["expectations"])
             view = session.backend.referee_view(sid)
             if verb == "Test":

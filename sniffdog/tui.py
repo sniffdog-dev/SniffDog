@@ -57,8 +57,10 @@ TABS = ("now", "changes", "fixes", "inbox", "timeline", "team")
 
 def rich_text(draw: Callable[[Console], None], width: int = 96) -> Text:
     """Whatever one of the CLI's renderers prints, as text this screen can show: the same words and colours."""
+    from .looks import SafeConsole
+
     buf = StringIO()
-    con = Console(file=buf, theme=VIVID, width=width, force_terminal=True, color_system="truecolor",
+    con = SafeConsole(file=buf, theme=VIVID, width=width, force_terminal=True, color_system="truecolor",
                   highlight=False, legacy_windows=False)
     draw(con)
     return Text.from_ansi(buf.getvalue().rstrip("\n"))
@@ -485,6 +487,9 @@ class Home(App[None]):
     def _show_brief(self, r: dict) -> None:
         from . import brief_cli
 
+        from .looks import clean_all
+
+        r = {**r, "b": clean_all(r["b"])} if r.get("b") else r  # names and messages from the cluster
         self.brief = r
         self.loaded_at = time.time()
         head = self.query_one("#now-head", Static)

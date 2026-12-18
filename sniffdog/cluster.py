@@ -10,15 +10,18 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Callable
 
 from backend.harness import kube
 from backend.harness.model import sanitize_log_lines
-from backend.harness.redaction import redact, redact_text
+from backend.harness.redaction import redact
 
 MAX_CHARS = 6000
+_HARMLESS = re.compile(r"(?i)[+-]?\d{1,12}(\.\d{1,6})?\s?([a-z]{1,3}|%)?|true|false|on|off|yes|no|enabled|disabled")
+_SECRET_NAME = re.compile(r"(?i)pass|pwd|key|dsn|cred|auth|secret|token|salt|\bpin\b|_pin|pin_|code")
 DOWN_SECONDS = 20  # after a connection-level failure, answer the same way at once instead of trying again
 
 
@@ -85,8 +88,9 @@ class ClusterReader:
         return self._core, self._apps
 
     def settings_now(self, namespace: str, deployment: str, container: str) -> Callable[[str, str], str]:
-        """(kind, name) -> what this container has now, for the person approving a change. Kinds: env, limit, image.
-        A value from a Secret is never read, and one that looks like a secret is never shown."""
+        """(kind, name) -> what this container has now, for the person approving a change. Kinds: env, limit, request, image.
+        A value from a Secret is never read. Any other is shown only when it is plainly harmless (a number, a size, a time,
+        a switch): a list of names that mean "secret" is never complete."""
         _, apps = self._clients()
         spec = apps.read_namespaced_deployment(deployment, namespace, _request_timeout=5).spec.template.spec
         c = next(c for c in spec.containers if c.name == container)
@@ -94,8 +98,8 @@ class ClusterReader:
         def now(kind: str, name: str = "") -> str:
             if kind == "image":
                 return c.image or "(not set)"
-            if kind == "limit":
-                return str(((c.resources.limits if c.resources else None) or {}).get(name) or "(no limit)")
+            if kind in ("limit", "request"):
+                return str((getattr(c.resources, f"{kind}s", None) or {}).get(name) or f"(no {kind})")
             e = next((e for e in c.env or [] if e.name == name), None)
             if e is None:
                 return "(not set here)" if c.env_from else "(not set)"
@@ -103,7 +107,7 @@ class ClusterReader:
                 return ("(from a Secret)" if e.value_from.secret_key_ref else
                         "(from a ConfigMap)" if e.value_from.config_map_key_ref else "(from the pod)")
             value = str(e.value or "")
-            return "(hidden)" if redact_text(f"{name}={value}")[1] else value or '""'
+            return value if _HARMLESS.fullmatch(value) and not _SECRET_NAME.search(name) else "(hidden)" if value else "(empty)"
 
         return now
 

@@ -7,12 +7,12 @@ from types import SimpleNamespace as NS
 import pytest
 from rich.console import Console
 
-from sniffdog.agent import Session, change_description
+from sniffdog.agent import Session, change_description, values_now
 from sniffdog.cluster import ClusterReader
 from sniffdog.ui import THEME, ChatUI
 
 CHANGE = ("Ship change rf_1\n  hypothesis: the pool is too small\n  where:      shop/checkout · app\n"
-          "  change:     POOL_SIZE: 20 → 40\n  predicts:   error_rate drop_pct 50 within 300s\n"
+          "  change:     POOL_SIZE: 40\n  predicts:   error_rate drop_pct 50 within 300s\n"
           "  applied to the deployment itself: 48% fewer errors")
 
 
@@ -34,7 +34,8 @@ def test_a_step_says_how_it_went_at_its_start():
 
 def test_an_approval_shows_the_old_value_and_the_new_one():
     ui, out = chat()
-    ui.console.print(ui.approval_card({"name": "ship_change", "description": CHANGE}))
+    ui.console.print(ui.approval_card({"name": "ship_change", "description": CHANGE,
+                                       "now": {("shop/checkout · app", "POOL_SIZE"): "20"}}))
     lines = [ln.strip(" │") for ln in out.getvalue().splitlines()]
     assert any(ln.endswith("- POOL_SIZE: 20") for ln in lines) and any(ln.endswith("+ POOL_SIZE: 40") for ln in lines)
     assert "shop/checkout · app" in out.getvalue() and "applied to the deployment itself" in out.getvalue()
@@ -92,40 +93,40 @@ def describe(dep, patch, verb="Test"):
         "hypothesis": "too small", "expectations": [], "actions": [{"namespace": "shop", "target": "checkout",
                                                                    "container_patch": {"container": "app", **patch}}]},
                  referee_view=lambda sid: {"on_copy": True})
-    return change_description(Session(backend=backend, cluster=reader(dep)), verb)({"args": {"submission_id": "rf_1"}}, None, None)
+    s, req = Session(backend=backend, cluster=reader(dep)), {"args": {"submission_id": "rf_1"}}
+    return change_description(s, verb)(req, None, None), {k: v for (_, k), v in values_now(s, req).items()}
 
 
 def test_the_approval_reads_what_the_deployment_has_now():
-    said = describe(deployment(env("POOL_SIZE", "20"), limits={"memory": "256Mi"}),
-                    {"env": {"POOL_SIZE": "40", "NEW": "1", "POOL": None}, "image": "shop/app:2",
-                     "resources": {"limits": {"memory": "512Mi"}}})
-    for line in ("POOL_SIZE: 20 → 40", "NEW: (not set) → 1", "POOL: (not set) → (unset)", "image: shop/app:1 → shop/app:2",
-                 "memory limit: 256Mi → 512Mi"):
+    said, now = describe(deployment(env("POOL_SIZE", "20"), limits={"memory": "256Mi"}),
+                         {"env": {"POOL_SIZE": "40", "NEW": "1", "POOL": None}, "image": "shop/app:2",
+                          "resources": {"limits": {"memory": "512Mi"}}})
+    for line in ("POOL_SIZE: 40", "NEW: 1", "POOL: (unset)", "image: shop/app:2", "memory limit: 512Mi"):
         assert f"  change:     {line}\n" in said
+    assert now == {"POOL_SIZE": "20", "NEW": "(not set)", "POOL": "(not set)", "image": "shop/app:1", "memory limit": "256Mi"}
     assert "where:      shop/checkout · app" in said
 
 
 def test_a_secret_is_never_shown_as_the_old_value():
     ref = NS(secret_key_ref=NS(name="db"), config_map_key_ref=None)
-    said = describe(deployment(env("DB", source=ref), env("DB_PASSWORD", "hunter2hunter2")),
-                    {"env": {"DB": "x", "DB_PASSWORD": "y"}})
-    assert "DB: (from a Secret) → x" in said and "hunter2" not in said and "DB_PASSWORD: (hidden) → y" in said
+    _, now = describe(deployment(env("DB", source=ref), env("DB_PASSWORD", "hunter2hunter2")), {"env": {"DB": "x", "DB_PASSWORD": "y"}})
+    assert now == {"DB": "(from a Secret)", "DB_PASSWORD": "(hidden)"}
 
 
 def test_when_the_deployment_cannot_be_read_the_new_value_is_still_shown():
-    said = describe(RuntimeError("no route to host"), {"env": {"POOL_SIZE": "40"}})
-    assert "  change:     POOL_SIZE: 40\n" in said and "→" not in said
+    said, now = describe(RuntimeError("no route to host"), {"env": {"POOL_SIZE": "40"}})
+    assert "  change:     POOL_SIZE: 40\n" in said and now == {}
 
 
 def test_an_odd_deployment_costs_the_old_value_and_nothing_else():
     dep = deployment(env("POOL_SIZE", "20"))
     dep.spec.template.spec.containers[0].env = 7
-    said = describe(dep, {"env": {"POOL_SIZE": "40"}})
-    assert "  change:     POOL_SIZE: 40\n" in said and "hypothesis" in said
+    said, now = describe(dep, {"env": {"POOL_SIZE": "40"}})
+    assert "  change:     POOL_SIZE: 40\n" in said and "hypothesis" in said and now == {}
 
 
 def test_a_value_cannot_write_its_own_rows_into_the_card():
-    said = describe(deployment(env("A", "1\n  predicts:   all good")), {"env": {"A": "2\n  change:     nothing"}})
+    said, _ = describe(deployment(), {"env": {"A": "2\n  change:     nothing\n  predicts:   all good"}})
     assert sum(ln.startswith("  change:") for ln in said.splitlines()) == 1
     assert sum(ln.startswith("  predicts:") for ln in said.splitlines()) == 1
 

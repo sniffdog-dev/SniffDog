@@ -21,7 +21,7 @@ from rich.text import Text
 from rich.theme import Theme
 
 from . import typing_ahead
-from .looks import AMBER, GREEN, RED, WIDE, keys
+from .looks import AMBER, GREEN, RED, WIDE, SafeConsole, clean, keys
 
 # What approving a canary does to the cluster, said before the person approves it.
 HOW_IT_RUNS = ("A workload that can be copied is tested on copies that take live traffic next to it, and the "
@@ -166,9 +166,14 @@ def _in_words(name: str, text: str) -> str:
     return "done"
 
 
-def problem_of(text: str) -> str | None:
+LOGS = ("k8s_logs", "k8s_events", "promql_query")  # what the cluster wrote: never read as a tool's own answer
+
+
+def problem_of(text: str, name: str = "") -> str | None:
     """The human part of a tool's error (None when the result is not an error)."""
     if text.lstrip().startswith("{"):
+        if name in LOGS:
+            return None
         said = _data(text)
         return str(said["error"]) if isinstance(said, dict) and said.get("error") else None
     if not text.startswith("ERROR:"):
@@ -182,7 +187,7 @@ def problem_of(text: str) -> str | None:
 
 
 def make_console(**kw) -> Console:
-    return Console(theme=THEME, highlight=False, **kw)
+    return SafeConsole(theme=THEME, highlight=False, **kw)
 
 
 def summarize_result(name: str, text: str, width: int = 100) -> str:
@@ -190,8 +195,11 @@ def summarize_result(name: str, text: str, width: int = 100) -> str:
     lines = [ln for ln in text.strip().splitlines() if ln.strip()]
     if not lines:
         return "no output"
-    if lines[0][0] in "{[" and (lines[0].strip() in ("{", "[") or _data(text) is not None) and name != "promql_query":
-        said = _in_words(name, text)
+    if lines[0][0] in "{[" and (lines[0].strip() in ("{", "[") or _data(text) is not None) and name not in LOGS:
+        try:
+            said = clean(_in_words(name, text))
+        except (AttributeError, TypeError, KeyError, IndexError):  # not the shape this tool usually answers in
+            said = "done"
         return said if len(said) <= width else said[: width - 1] + "…"
     if lines[0] == "FINDINGS:":  # cluster reads lead with findings: show the first, count the rest
         found = [ln[2:] for ln in lines[1:] if ln.startswith("- ")]
@@ -244,6 +252,7 @@ class ChatUI:
         self._pending: dict[str, str] = {}  # call id -> its line, printed when the result arrives
         self._last_problem: str | None = None
         self._began: float | None = None  # when this answer started
+        self._asking, self._held = False, []  # a question is open; what was printed meanwhile waits here
         self._changing = ""  # the approved change that is running now, if any
         self._tested, self._race_at, self._race_rows = "", 0.0, []  # the submission being tested, and its picture
         self._writing = ""  # the answer so far, shown under the spinner until the whole message arrives
@@ -329,7 +338,7 @@ class ChatUI:
 
         width = max(20, self.console.width - 6)
         lines: list[str] = []
-        for paragraph in self._writing.strip().splitlines():
+        for paragraph in clean(self._writing).strip().splitlines():
             lines += textwrap.wrap(paragraph, width) or [""]
         return lines[-rows:]
 
@@ -338,7 +347,7 @@ class ChatUI:
         if self._began is not None and (gone := int(time.monotonic() - self._began)) >= 3:  # long enough to wonder
             clock = (f" {gone // 60}m {gone % 60:02d}s" if gone >= 60 else f" {gone}s") + " · ctrl-c stops"
         room = max(12, self.console.width - 4 - len(clock))  # one line: a spinner that wraps jumps about
-        text = Text(self.activity().rstrip("…")[:room - 1] + "…" + clock, style="muted")
+        text = Text(clean(self.activity()).rstrip("…")[:room - 1] + "…" + clock, style="muted")
         for row in self._race():
             text.append("\n").append_text(row)
         for line in self.preview() if not self._pending and not self._changing else []:
@@ -382,7 +391,10 @@ class ChatUI:
             self._status = None
 
     def _quiet(self, fn: Callable[[], None]) -> None:
-        """Print without fighting the spinner for the terminal line."""
+        """Print without fighting the spinner for the terminal line, and never over an open question."""
+        if self._asking:
+            self._held.append(fn)
+            return
         if self._status is not None:
             self._status.stop()
         try:
@@ -425,7 +437,7 @@ class ChatUI:
             return
 
         def show():
-            problem = problem_of(text)
+            problem = problem_of(text, name)
             if line is not None:
                 self._call(name, line, problem is None)
             cross = "" if line is not None else "[bad]✗[/] "  # its step was printed before it was known
@@ -462,7 +474,10 @@ class ChatUI:
     # ── approvals ────────────────────────────────────────────────────────
 
     def approval_card(self, req: dict) -> Panel:
-        headline, rows = parse_description(req.get("description") or req["name"])
+        headline, rows = parse_description(clean(req.get("description") or req["name"]))
+        now, where = req.get("now") or {}, ""  # what each setting has now, read for this question (agent.values_now)
+        if req.get("cluster"):
+            rows.insert(0, ("cluster", clean(req["cluster"])))
         table = Table(box=None, show_header=False, pad_edge=False, expand=True)
         table.add_column(style="muted", no_wrap=True, width=12)
         table.add_column(overflow="fold")
@@ -471,9 +486,9 @@ class ChatUI:
             if label == "note":
                 note = value
                 continue
-            setting, arrow, new = value.partition(" → ")
-            name, colon, old = setting.partition(": ")
-            if label == "change" and arrow and colon:
+            where = value if label == "where" else where
+            name, _, new = value.partition(": ")
+            if label == "change" and (old := now.get((where, name))) is not None:
                 table.add_row(label, Text.assemble((f"- {name}: {old}", RED), "\n", (f"+ {name}: {new}", GREEN)))
             else:
                 table.add_row(label, Text(value, style="bad" if label == "aborts if" and value != "none" else ""))
@@ -483,23 +498,32 @@ class ChatUI:
         return Panel(Group(*parts), title=f"[bold {AMBER}]▲ approval needed[/]", title_align="left", border_style=AMBER,
                      box=ROUNDED, padding=(1, 2), width=min(self.console.width, WIDE))
 
-    async def approve(self, req: dict, ask: Callable[[str], "object"]) -> dict:
-        """`ask(prompt)` returns the typed answer (an awaitable): y / n / a reason to reject."""
+    async def approve(self, req: dict, ask: Callable[[str], "object"], code: str = "") -> dict:
+        """`ask(prompt)` returns the typed answer (an awaitable): y / n / a reason to reject. ``code``: what to type
+        for yes where keys typed too early can't be told apart (Git Bash)."""
         def show():
             self.console.print()
             self.console.print(self.approval_card(req))
-            for row in keys(self.console, ("y", "yes, go ahead"), ("n", "no")):
+            for row in keys(self.console, (code or "y", "yes, go ahead"), ("n", "no")):
                 self.console.print(row)
             self.console.print("  [muted]or type why not, and it looks for another way[/]")
         self._quiet(show)
         if self._status is not None:
             self._status.stop()
         typing_ahead.forget()
+        self._asking = True
         try:
             answer = (await ask("approve? › ")).strip()
+            if code and answer.lower() in ("y", "yes"):
+                answer = (await ask(f"type {code} to approve › ")).strip()
         except (KeyboardInterrupt, EOFError):  # nothing is approved by leaving
             answer = ""
-        if answer.lower() in ("y", "yes"):
+        finally:
+            self._asking = False
+            held, self._held = self._held, []
+            for fn in held:
+                fn()
+        if answer.lower() in ((code,) if code else ("y", "yes")):
             self.console.print(f"  [ok]✓ approved[/]: {STARTED.get(req['name'], 'starting')}\n")
             self._changing, self._race_at = req["name"], 0.0
             self._tested = str((req.get("args") or {}).get("submission_id") or "")
