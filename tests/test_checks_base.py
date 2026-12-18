@@ -182,3 +182,9 @@ def test_secrets_in_what_the_cluster_said_never_leave_the_report(checks):
         return [finding(title=f"failed: {secret}", cause=secret, evidence=[f"it said {secret}"])]
 
     assert "hunter2secret" not in str(run(Snapshot()).to_dict())
+
+
+def test_a_read_only_root_filesystem_is_not_a_full_disk():
+    """Talos and other image-based systems mount / read-only and always 100% full."""
+    for q in ("node_disk_available", "node_inodes_free"):
+        assert 'unless node_filesystem_readonly{mountpoint="/"} == 1' in base.METRICS[q]
