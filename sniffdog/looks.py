@@ -55,12 +55,11 @@ def strip(con, b: dict) -> None:
     con.print(row)
 
 
-def card(con, t: dict, everything: bool = False) -> None:
-    """The one thing that matters."""
-    fg, _, sign = TONE[t["severity"]]
-    body = Table.grid(padding=(0, 2), expand=True)
-    body.add_column(style="dim", no_wrap=True, width=4)
-    body.add_column(ratio=1)
+def body(t: dict, everything: bool = False) -> Table:
+    """Why, what follows, and what to do."""
+    grid = Table.grid(padding=(0, 2), expand=True)
+    grid.add_column(style="dim", no_wrap=True, width=4)
+    grid.add_column(ratio=1)
     rows = []
     if t["why"]:
         rows.append(("why", Text(t["why"])))
@@ -74,10 +73,28 @@ def card(con, t: dict, everything: bool = False) -> None:
         rows.append(("next", what))
     for i, (label, text) in enumerate(rows):
         if i:
-            body.add_row("", "")
-        body.add_row(label, text)
-    con.print(Padding(Panel(body, title=Text(f" {sign} {t['title']} ", style=f"bold {fg}"), title_align="left",
+            grid.add_row("", "")
+        grid.add_row(label, text)
+    return grid
+
+
+def card(con, t: dict, everything: bool = False) -> None:
+    """The one thing that matters."""
+    fg, _, sign = TONE[t["severity"]]
+    con.print(Padding(Panel(body(t, everything), title=Text(f" {sign} {t['title']} ", style=f"bold {fg}"), title_align="left",
                             border_style=fg, box=ROUNDED, padding=(1, 2), width=_width(con)), (0, 0, 0, 1)))
+
+
+def page(con, t: dict, facts: list[str]) -> None:
+    """The same, for a pane that already has a frame: no box in a box."""
+    fg, _, sign = TONE[t["severity"]]
+    con.print(Text(f"{sign} {t['title']}", style=f"bold {fg}"))
+    con.print()
+    con.print(body(t, True))
+    if facts:
+        con.print(Text("\nwhat the cluster said", style="dim"))
+        for f in facts:
+            con.print(Text(f, style="dim"))
 
 
 def line(con, t: dict) -> None:

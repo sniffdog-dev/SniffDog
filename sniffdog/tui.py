@@ -218,45 +218,38 @@ class Home(App[None]):
     TITLE = "sniffdog"
     COMMANDS = App.COMMANDS | {Actions}
     CSS = """
-    Screen { background: #07120f; }
-    #bar { height: 1; background: #064e3b; }
+    Screen { background: #0b0f14; }
+    #bar { height: 1; background: #0b0f14; color: #94a3b8; padding: 0 2; margin-top: 1; }
     TabbedContent { height: 1fr; }
     TabPane { padding: 0 0; }
-    Tabs { background: #0a1f1a; }
-    Tab { color: #9fe8c9; text-style: bold; padding: 0 2; }
-    Tab:hover { color: #ffffff; background: #0f3b2e; }
-    Tab.-active { color: #03130c; background: #34d399; }
-    Tab.-active:hover { color: #03130c; background: #6ee7b7; }
-    Underline > .underline--bar { color: #34d399; background: #0f3b2e; }
-    .head { height: auto; padding: 0 2; margin: 1 1 0 1; border-left: thick #34d399; background: #0b2a21; }
+    Tabs { background: #0b0f14; padding: 0 1; }
+    Tab { color: #64748b; padding: 0 2; }
+    Tab:hover { color: #e2e8f0; background: #0b0f14; }
+    Tab.-active { color: #f1f5f9; text-style: bold; background: #0b0f14; }
+    Tab.-active:hover { color: #f1f5f9; background: #0b0f14; }
+    Underline > .underline--bar { color: #34d399; background: #1e293b; }
+    .head { height: auto; padding: 0 1; margin: 1 1 0 1; }
     #needs { height: auto; padding: 0 2; margin: 0 1; }
-    #needs.some { border-left: thick #fbbf24; background: #2a2207; padding: 0 2 0 2; }
-    .head.dying { border-left: thick #f87171; background: #3a0f14; }
-    .head.died { border-left: thick #fbbf24; background: #3a2a07; }
-    .split { height: 1fr; padding: 0 1; }
-    DataTable { background: #0a1814; scrollbar-size-vertical: 1; scrollbar-color: #10b981; }
-    DataTable > .datatable--header { background: #065f46; color: #ecfdf5; text-style: bold; }
-    DataTable > .datatable--even-row { background: #0c201a; }
-    DataTable > .datatable--odd-row { background: #0a1814; }
-    DataTable > .datatable--cursor { background: #34d399; color: #03130c; text-style: bold; }
-    DataTable:blur > .datatable--cursor { background: #10b981; color: #03130c; }
-    DataTable > .datatable--hover { background: #0f3b2e; }
+    #needs.some { border-left: outer #fbbf24; padding: 0 2; margin: 1 1 0 1; }
+    .split { height: 1fr; padding: 0 1; margin-top: 1; }
+    DataTable { background: #0b0f14; scrollbar-size-vertical: 1; scrollbar-size-horizontal: 0; scrollbar-color: #334155; }
+    DataTable > .datatable--header { background: #0b0f14; color: #64748b; }
+    DataTable > .datatable--even-row { background: #0b0f14; }
+    DataTable > .datatable--odd-row { background: #0b0f14; }
+    DataTable > .datatable--cursor { background: #1e293b; color: #f1f5f9; text-style: bold; }
+    DataTable:blur > .datatable--cursor { background: #141c26; }
+    DataTable > .datatable--hover { background: #141c26; }
     .split DataTable { width: 3fr; height: 1fr; }
-    DataTable, .detail, #team-body {
-        border: round #10b981; border-title-color: #03130c; border-title-background: #34d399;
-        border-title-style: bold;
-    }
-    DataTable:focus { border: heavy #34d399; }
-    .detail { width: 2fr; height: 1fr; padding: 0 1; background: #0b1d18; border: round #22d3ee;
-              border-title-background: #22d3ee; }
-    #team-body { padding: 0 2; height: auto; background: #0b1d18; margin: 1 1 0 1; border: round #a78bfa;
-                 border-title-background: #a78bfa; }
+    DataTable, .detail, #team-body { border: round #1e293b; border-title-color: #94a3b8; border-title-style: none; }
+    DataTable:focus { border: round #34d399; border-title-color: #34d399; background-tint: #0b0f14 0%; }
+    .detail { scrollbar-color: #334155; scrollbar-background: #0b0f14; width: 2fr; height: 1fr; padding: 1 2; background: #0b0f14; scrollbar-size-vertical: 1; }
+    #team-body { padding: 0 2; height: auto; margin: 1 1 0 1; }
     #team-table, #timeline-table { height: 1fr; margin: 0 1; }
-    Footer { background: #064e3b; }
-    FooterKey .footer-key--key { background: #34d399; color: #03130c; text-style: bold; padding: 0 1; }
-    FooterKey .footer-key--description { padding: 0 2 0 1; }
-    FooterKey .footer-key--description { color: #ecfdf5; }
-    FooterKey:hover .footer-key--description { color: #34d399; }
+    Footer { background: #0b0f14; }
+    FooterKey { background: #0b0f14; }
+    FooterKey .footer-key--key { background: #1e293b; color: #34d399; text-style: bold; padding: 0 1; }
+    FooterKey .footer-key--description { color: #94a3b8; padding: 0 2 0 1; }
+    FooterKey:hover .footer-key--description { color: #f1f5f9; }
     .dialog { width: 72; height: auto; max-height: 90%; padding: 1 2; border: heavy #34d399; background: #0b2a21; }
     .dialog.wide { width: 110; }
     .dialog-title { text-style: bold; color: #34d399; padding-bottom: 1; }
@@ -345,7 +338,7 @@ class Home(App[None]):
 
     @staticmethod
     def _table(tid: str, *cols: str) -> DataTable:
-        t = DataTable(id=tid, cursor_type="row", zebra_stripes=True)
+        t = DataTable(id=tid, cursor_type="row", zebra_stripes=True, cursor_foreground_priority="renderable", show_header=tid != "now-table")
         t.add_columns(*cols)
         return t
 
@@ -357,7 +350,7 @@ class Home(App[None]):
                                   warning="#fbbf24", error="#f87171", success=ACCENT, foreground="#dbe7f5",
                                   background="#0a0e14", surface="#111a26", panel="#142030", dark=True))
         self.theme = "sniffdog"
-        for tid, title in (("now-table", "what died · heading for trouble · on a timer"), ("changes-table", "changes"),
+        for tid, title in (("now-table", "now"), ("changes-table", "changes"),
                            ("fixes-table", "fixes"), ("inbox-table", "inbox"), ("timeline-table", "what happened"),
                            ("team-table", "the team")):
             self.query_one(f"#{tid}", DataTable).border_title = title
@@ -507,8 +500,12 @@ class Home(App[None]):
                             else ("▲", AMBER) if b.get("heading") else ("✓", GREEN))
             head.set_class(bool(b.get("still_dying") or broken), "dying")
             head.set_class(not b.get("still_dying") and not broken and bool(b.get("casualties")), "died")
-            head.update(Text.assemble((f"{mark} ", f"bold {colour}"), (brief_cli.headline(b, r["context"]),
-                                                                        f"bold {colour if colour != GREEN else '#f1f5f9'}")))
+            from .looks import strip
+
+            said = Text.assemble((f"{mark} ", f"bold {colour}"), (brief_cli.headline(b, r["context"]), "bold #f1f5f9"))
+            if b.get("cluster"):  # every part of the cluster at a glance, above the list
+                said.append("\n\n").append_text(rich_text(lambda con: strip(con, b), max(40, self.size.width - 6)))
+            head.update(said)
         self._fill_now()
         self._show_needs()
 
@@ -536,6 +533,7 @@ class Home(App[None]):
 
     def _now_rows(self) -> list[tuple[str, tuple, Any]]:
         from .brief_cli import wrong_in_cluster
+        from .looks import SHORT
 
         now = time.time()
         rows: list[tuple[str, tuple, Any]] = []
@@ -543,15 +541,16 @@ class Home(App[None]):
         for i, f in enumerate(wrong_in_cluster(b or {})):
             colour = RED if f["severity"] == "broken" else AMBER
             rows.append((f"f{i}", (Text("●" if f["severity"] == "broken" else "▲", style=f"bold {colour}"),
-                                   Text(f["ref"], style="bold #f1f5f9"), Text(f["title"], style=colour), ""), f))
+                                   Text(f["title"], style="bold #f1f5f9"), Text(SHORT[f["area"]], style=colour), ""), f))
         for i, c in enumerate((b or {}).get("casualties") or []):
             dot = Text("●", style=f"bold {RED}" if c["still_dying"] else f"bold {AMBER}")
-            rows.append((f"c{i}", (dot, Text(c["ref"], style="bold #f1f5f9"),
-                                   Text(c["headline"], style=RED if c["still_dying"] else AMBER),
+            rows.append((f"c{i}", (dot, Text.assemble((c["ref"], "bold #f1f5f9"),
+                                                      (f"  {c['headline']}", RED if c["still_dying"] else AMBER)),
+                                   Text("still dying" if c["still_dying"] else "", style=RED),
                                    Text(ago(c.get("last"), now), style=GREY)), c))
         for i, h in enumerate((b or {}).get("heading") or []):
-            rows.append((f"h{i}", (Text("▲", style=f"bold {AMBER}"), Text(h["ref"], style="bold #f1f5f9"),
-                                   Text("heading for trouble", style=AMBER), ""), h))
+            rows.append((f"h{i}", (Text("▲", style=f"bold {AMBER}"), Text.assemble((h["ref"], "bold #f1f5f9"),
+                                                                                  ("  heading for trouble", AMBER)), "", ""), h))
         for r in self.records:
             if r.get("status") != "armed":
                 continue
@@ -559,8 +558,9 @@ class Home(App[None]):
             what = "; ".join(f"{c['name']}: {', '.join(c.get('words') or [])}" for c in r.get("changes") or [])
             from backend.harness.undo import clock_left
 
-            rows.append((f"t{r['id']}", (Text("◷", style=f"bold {CYAN}"), Text(r["id"], style=f"bold {CYAN}"),
-                                         what or "-", Text(f"{clock_left(left)} left" if left > 0 else "past its deadline",
+            rows.append((f"t{r['id']}", (Text("◷", style=f"bold {CYAN}"), Text.assemble((what or "-", "bold #f1f5f9"),
+                                                                                        (f"  undoes itself · {r['id']}", CYAN)),
+                                         "", Text(f"{clock_left(left)} left" if left > 0 else "past its deadline",
                                                            style=f"bold {AMBER}" if 0 < left < 300 else CYAN)), r))
         return rows
 
@@ -727,10 +727,9 @@ class Home(App[None]):
                 if item.get("next_step") else "\n\n[dim]a asks the agent about it[/]"
             pane.update(text + Text.from_markup(hint))
         elif key.startswith("f"):
-            from .checkup import render
+            from . import looks
 
-            one = {"findings": [item], "checked": {}, "not_checked": []}
-            pane.update(rich_text(lambda con: render(con, one, everything=True, alone=True), width)
+            pane.update(rich_text(lambda con: looks.page(con, looks.of_finding(item), item["evidence"]), width - 3)
                         + Text.from_markup("\n\n[dim]enter or a asks the agent about it[/]"))
         elif key.startswith("h"):
             pane.update(rich_text(lambda con: brief_cli.render_heading(con, [item], now), width)

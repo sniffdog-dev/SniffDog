@@ -107,7 +107,7 @@ def only_for(report: Report, namespaces: list[str] | None) -> Report:
     return replace(report, findings=[f for f in report.findings if matters(f.namespaces)])
 
 
-def render(console, report: dict, *, everything: bool = False, alone: bool = False) -> None:
+def render(console, report: dict, *, everything: bool = False) -> None:
     """What is wrong in the cluster, worst first: one thing, why, and the next step."""
     found, ran = report["findings"], sum(report["checked"].values())
     shown = found if everything else [f for f in found if f["severity"] != "notice"][:SHOWN]
@@ -115,7 +115,7 @@ def render(console, report: dict, *, everything: bool = False, alone: bool = Fal
     blind = sum(n["why"] == NO_METRICS for n in report["not_checked"])
     unchecked = (f" · not checked: {', '.join(skipped)}" if skipped else "") + (
         f" · {blind} more need Prometheus" if blind else "")
-    if not ran and not alone:
+    if not ran:
         console.print(f"\n  [change]the cluster itself could not be checked{unchecked}[/]")
         return
     if not found and skipped:
@@ -124,8 +124,7 @@ def render(console, report: dict, *, everything: bool = False, alone: bool = Fal
     if not found:
         console.print(f"\n  [ok]✓[/] [muted]the cluster itself: {ran} checks found nothing wrong{unchecked}[/]")
         return
-    if not alone:  # one finding by itself, on the home screen
-        console.print(f"\n  [muted]the cluster itself[/] [muted]({ran} checks{unchecked})[/]")
+    console.print(f"\n  [muted]the cluster itself[/] [muted]({ran} checks{unchecked})[/]")
     for i, f in enumerate(shown):
         if f["severity"] == "notice":
             console.print(f"   [muted]· {escape(f['title'])}[/]")
