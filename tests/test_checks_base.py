@@ -117,3 +117,68 @@ def test_a_check_can_need_the_api_servers_own_health(checks):
 
     assert run(Snapshot()).not_checked == [{"check": "healthz", "area": "control_plane", "why": "health: not read"}]
     assert run(Snapshot(health={"ping": "ok"})).checked == {"control_plane": 1}
+
+
+def test_a_root_cause_takes_in_what_follows_from_it(checks):
+    @check("nodes", rank=10)
+    def node_down(snap):
+        return [finding(check="node_down", area="nodes", severity="at_risk", ref="node/n1", covers={"shop/pod/a", "shop/pod/b"})]
+
+    @check("rollouts", rank=70)
+    def stuck(snap):
+        return [finding(check="stuck", area="rollouts", ref="shop/deployment/web", title="web is stuck", covers={"shop/pod/a"}),
+                finding(check="stuck", area="rollouts", ref="shop/deployment/api", covers={"shop/pod/b", "shop/pod/other"}),
+                finding(check="stuck", area="rollouts", ref="shop/deployment/blank")]
+
+    r = run(Snapshot())
+    assert [f.ref for f in r.findings] == ["node/n1", "shop/deployment/api", "shop/deployment/blank"]
+    root = r.findings[0]
+    assert root.severity == "broken"  # something that follows from it is failing now
+    assert root.also == [{"check": "stuck", "ref": "shop/deployment/web", "title": "web is stuck", "severity": "broken"}]
+
+
+def test_equal_ranks_never_fold_into_each_other(checks):
+    @check("dns", rank=20)
+    def one(snap):
+        return [finding(ref="a", covers={"x/pod/1"})]
+
+    @check("dns", rank=20)
+    def two(snap):
+        return [finding(ref="b", covers={"x/pod/1"})]
+
+    assert len(run(Snapshot()).findings) == 2
+
+
+def test_a_notice_is_no_root_cause(checks):
+    """A hint must not swallow a failure: only something wrong can explain something wrong."""
+    @check("dns", rank=1)
+    def hint(snap):
+        return [finding(ref="a", severity="notice", covers={"x/pod/1"})]
+
+    @check("dns", rank=90)
+    def real(snap):
+        return [finding(ref="b", covers={"x/pod/1"})]
+
+    assert len(run(Snapshot()).findings) == 2
+
+
+def test_a_report_is_plain_json(checks):
+    import json
+
+    @check("dns")
+    def one(snap):
+        return [finding(covers={"x/pod/2", "x/pod/1"}, namespaces=["x"])]
+
+    d = run(Snapshot()).to_dict()
+    assert json.loads(json.dumps(d))["findings"][0]["covers"] == ["x/pod/1", "x/pod/2"]
+
+
+def test_secrets_in_what_the_cluster_said_never_leave_the_report(checks):
+    """A termination message can be the tail of a log (FallbackToLogsOnError)."""
+    secret = "postgres://app:hunter2secret@db.shop:5432/app"
+
+    @check("jobs")
+    def failed(snap):
+        return [finding(title=f"failed: {secret}", cause=secret, evidence=[f"it said {secret}"])]
+
+    assert "hunter2secret" not in str(run(Snapshot()).to_dict())

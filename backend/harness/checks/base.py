@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Literal
 
 from ..casualties import ts
+from ..redaction import redact_text
 
 logger = logging.getLogger(__name__)
 
@@ -112,9 +113,14 @@ class Finding:
     evidence: list[str] = field(default_factory=list)  # short facts it rests on, as the cluster said them
     since: float | None = None  # when it started, if known
     affects: int = 0  # how many other objects depend on it, if known
+    namespaces: list[str] = field(default_factory=list)  # whose problem it is; empty: the whole cluster's
+    # every object it explains: "shop/pod/web-1" for the pods it is about, all of them and not only the examples shown;
+    # "shop/deployment/web" only where there is no pod to name (a quota, a missing ServiceAccount)
+    covers: set[str] = field(default_factory=set)
+    also: list[dict] = field(default_factory=list)  # what ``run`` folded into it: the findings that follow from this one
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {**asdict(self), "covers": sorted(self.covers)}
 
 
 @dataclass
@@ -134,15 +140,18 @@ class _Check:
     area: str
     needs: tuple[str, ...]
     metrics: tuple[str, ...]
+    rank: int
     fn: Callable[[Snapshot], Iterable[Finding]]
 
 
 _CHECKS: dict[str, _Check] = {}
 
 
-def check(area: str, *, needs: tuple[str, ...] = (), metrics: tuple[str, ...] = ()):
+def check(area: str, *, needs: tuple[str, ...] = (), metrics: tuple[str, ...] = (), rank: int = 50):
     """Register a check. ``needs``: the RESOURCES keys (or "health") it cannot work without. ``metrics``: for a check that lives on
-    metrics alone, the METRICS it reads, of which one is enough. Without them it is "not checked", never fine."""
+    metrics alone, the METRICS it reads, of which one is enough. Without them it is "not checked", never fine. ``rank``: how close to the root cause it looks
+    (10 a machine, 20 a missing or refused thing, 30 no room, 50 the rest, 70 a rollout, 80 a Service, 90 a budget): a
+    finding folds into a lower-ranked one that covers everything it covers."""
     unknown = [n for n in needs if n not in RESOURCES and n != "health"] + [m for m in metrics if m not in METRICS]
     if area not in AREAS or unknown:
         raise ValueError(f"unknown area, resource or metric: {area}, {unknown}")
@@ -150,7 +159,7 @@ def check(area: str, *, needs: tuple[str, ...] = (), metrics: tuple[str, ...] = 
     def register(fn):
         if fn.__name__ in _CHECKS and _CHECKS[fn.__name__].fn.__module__ != fn.__module__:
             raise ValueError(f"two checks are called {fn.__name__}")
-        _CHECKS[fn.__name__] = _Check(fn.__name__, area, tuple(needs), tuple(metrics), fn)
+        _CHECKS[fn.__name__] = _Check(fn.__name__, area, tuple(needs), tuple(metrics), rank, fn)
         return fn
 
     return register
@@ -163,6 +172,26 @@ def all_checks() -> dict[str, _Check]:
         if m.name != "base":
             importlib.import_module(f"{package.__name__}.{m.name}")
     return _CHECKS
+
+
+def _fold(found: list[Finding]) -> list[Finding]:
+    """One root cause, one finding: what follows from it is listed under it. Partly explained findings stay."""
+    def rank(f: Finding) -> int:
+        return _CHECKS[f.check].rank if f.check in _CHECKS else 50
+
+    kept: list[Finding] = []
+    by_object: dict[str, list[Finding]] = {}  # object -> the kept findings that cover it, closest to the root first
+    for f in sorted(found, key=rank):
+        roots = by_object.get(next(iter(f.covers)), []) if f.covers else []
+        root = next((r for r in roots if rank(r) < rank(f) and f.covers <= r.covers), None)
+        if root is not None and (root.severity != "notice" or f.severity == "notice"):
+            root.also.append({"check": f.check, "ref": f.ref, "title": f.title, "severity": f.severity})
+            root.severity = min(root.severity, f.severity, key=SEVERITIES.index)
+            continue
+        kept.append(f)
+        for o in f.covers:
+            by_object.setdefault(o, []).append(f)
+    return kept
 
 
 def run(snap: Snapshot, only: Iterable[str] | None = None) -> Report:
@@ -188,6 +217,10 @@ def run(snap: Snapshot, only: Iterable[str] | None = None) -> Report:
         except Exception as exc:  # noqa: BLE001 - one broken check must not hide what the others found
             logger.exception("check %s failed", c.name)
             skipped.append({"check": c.name, "area": c.area, "why": f"the check failed: {type(exc).__name__}"})
+    for f in found:  # messages from the cluster are quoted, and some programs print their credentials
+        f.title, f.cause = redact_text(f.title)[0], redact_text(f.cause)[0]
+        f.evidence = [redact_text(e)[0] for e in f.evidence]
+    found = _fold(found)
     order = list(AREAS)
     found.sort(key=lambda f: (SEVERITIES.index(f.severity), order.index(f.area), -f.affects, f.ref))
     return Report(found, checked, skipped)

@@ -135,12 +135,17 @@ def test_a_healthy_cluster_is_one_line():
 
 
 def test_one_namespace_keeps_its_own_findings_and_the_clusters():
-    fs = [("shop/deployment/web", "rollouts"), ("other/deployment/api", "rollouts"), ("node/n1", "nodes"),
-          ("kube-system/deployment/coredns", "dns")]
-    r = Report([Finding("c", a, "broken", ref, ref, "", "") for ref, a in fs], {}, [])
-    assert [f.ref for f in checkup.only_for(r, ["shop"]).findings] == ["shop/deployment/web", "node/n1",
-                                                                       "kube-system/deployment/coredns"]
+    fs = [("web", ["shop"]), ("api", ["other"]), ("both", ["other", "shop"]), ("node/n1", []), ("coredns", ["kube-system"])]
+    r = Report([Finding("c", "nodes", "broken", ref, ref, "", "", namespaces=ns) for ref, ns in fs], {}, [])
+    assert [f.ref for f in checkup.only_for(r, ["shop"]).findings] == ["web", "both", "node/n1", "coredns"]
     assert checkup.only_for(r, None) is r
+
+
+def test_what_follows_is_shown_under_the_cause():
+    also = [{"check": "x", "ref": "r", "title": f"Service {i} has no pods", "severity": "broken"} for i in range(4)]
+    out = _shown(_report(also=also))
+    assert "Service 0 has no pods" in out and "Service 3" not in out and "2 more that follow from it" in out
+    assert "Service 3 has no pods" in _shown(_report(also=also), everything=True)
 
 
 def _brief(findings, casualties=()):

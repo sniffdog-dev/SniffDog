@@ -97,11 +97,10 @@ def only_for(report: Report, namespaces: list[str] | None) -> Report:
     if not namespaces:
         return report
 
-    def matters(ref: str) -> bool:
-        parts = ref.split("/")
-        return len(parts) < 3 or parts[0] in namespaces or is_system(parts[0])
+    def matters(found: list[str]) -> bool:
+        return not found or any(n in namespaces or is_system(n) for n in found)
 
-    return replace(report, findings=[f for f in report.findings if matters(f.ref)])
+    return replace(report, findings=[f for f in report.findings if matters(f.namespaces)])
 
 
 _MARKS = {"broken": "[bad]●[/]", "at_risk": "[change]▲[/]", "notice": "[muted]·[/]"}
@@ -125,6 +124,10 @@ def render(console, report: dict, *, everything: bool = False) -> None:
         if everything:
             for fact in f["evidence"]:
                 console.print(f"            [muted]{escape(fact)}[/]")
+        for a in f["also"] if everything else f["also"][:2]:
+            console.print(f"      [muted]so:   {escape(a['title'])}[/]")
+        if len(f["also"]) > 2 and not everything:
+            console.print(f"      [muted]so:   {len(f['also']) - 2} more that follow from it[/]")
         console.print(f"      [muted]next:[/] {escape(f['next_step'])}")
         if f["command"]:
             console.print(f"            [accent]{escape(f['command'])}[/]")
