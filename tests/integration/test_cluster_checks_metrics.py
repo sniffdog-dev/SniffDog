@@ -46,6 +46,9 @@ def test_every_query_is_valid_answered_and_quiet_on_a_healthy_cluster():
     report = checkup.check(clients, prom).to_dict()
     for f in report["findings"]:
         print(f"  {f['severity']} {f['check']} {f['ref']}: {f['title']} | {f['evidence'][:2]}")
-    # the CI machine's own disk really is nearly full
-    assert [f for f in report["findings"] if f["severity"] != "notice" and f["check"] != "node_disk_full"] == []
+    # the CI machine's own disk really is nearly full, and on a shared machine sometimes really slow: then that must be reported
+    true_here = {"node_disk_full"}
+    if max([float(r["value"][1]) for r in ask(queries["etcd_fsync_p99"])["data"]["result"]], default=0.0) >= 0.08:
+        true_here.add("etcd_slow_disk")  # reported from 0.1 s; a reading taken a moment later may be a little lower
+    assert [f for f in report["findings"] if f["severity"] != "notice" and f["check"] not in true_here] == []
     assert {n["check"] for n in report["not_checked"] if n["why"] != NO_METRICS} == set()
