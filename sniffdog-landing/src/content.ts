@@ -31,7 +31,7 @@ export const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'How do I install Sniffdog?',
-    a: 'On macOS and Linux, run curl -fsSL https://sniffdog.dev/install.sh | sh. On Windows, run irm https://sniffdog.dev/install.ps1 | iex in PowerShell. The installer checks the release signature and the build’s SHA-256 checksum, and adds sniffdog to your PATH. Run sniffdog to start. The first run asks for a model API key and offers to register your email, which is optional.',
+    a: 'On macOS and Linux, run curl -fsSL https://sniffdog.dev/install.sh | sh. On Windows, run irm https://sniffdog.dev/install.ps1 | iex in PowerShell. The installer checks the release signature and the build’s SHA-256 checksum, and adds sniffdog to your PATH. Run sniffdog to start. It looks at your cluster first, which needs no API key. The agent asks for a model API key when you first use it. Registering your email is optional.',
   },
   {
     q: 'How do I use Sniffdog with Claude Code, Cursor or another AI agent?',

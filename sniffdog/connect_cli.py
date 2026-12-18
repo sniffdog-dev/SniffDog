@@ -303,5 +303,5 @@ def connect_cmd(yes: bool = typer.Option(False, "--yes", "-y", help="connect the
         typer.echo(json.dumps(C.discover(cloud=not no_cloud).to_dict(), indent=2, default=str))
         return
     run(ask=not yes, cloud=not no_cloud)
-    kit.console().print("  [muted]next:[/] [accent]sniffdog[/] [muted]opens the home screen ·[/] [accent]sniffdog "
+    kit.console().print("  [muted]next:[/] [accent]sniffdog[/] [muted]looks at your cluster ·[/] [accent]sniffdog "
                         "doctor[/] [muted]checks everything in depth[/]\n")

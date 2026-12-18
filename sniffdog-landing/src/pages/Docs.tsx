@@ -87,14 +87,15 @@ export function InstallDoc({ path }: Page) {
       </Section>
       <Section id="first-run" title="2. Connect a model">
         <p>
-          Run <code>sniffdog</code>. On the first interactive run it offers optional email registration, which you can
-          skip, then asks for an API key. It identifies the provider from the key and confirms it works with a single
+          Run <code>sniffdog</code>. It looks at your cluster first, read-only, and shows the most urgent problem with its
+          cause and next step. That needs no API key. When you press Enter on it, or ask a question, it asks for a key
+          for the agent. It identifies the provider from the key and confirms it works with a single
           test request. Keys are stored in your operating system keychain. On machines
           without one, such as headless Linux or containers, they are stored in <code>~/.sniffdog/llm.json</code>,
           readable only by your user. Keys are never sent to us, only to the provider they belong to.
         </p>
         <p>
-          Registration is not asked for when <code>SNIFFDOG_TELEMETRY=off</code> or <code>DO_NOT_TRACK=1</code> is set, in
+          At the end of the first run it offers optional email registration, once, and you can skip it. It is not offered when <code>SNIFFDOG_TELEMETRY=off</code> or <code>DO_NOT_TRACK=1</code> is set, in
           CI, or without a terminal. Run <code>sniffdog register</code> to register later, and{' '}
           <code>sniffdog unregister</code> to delete your email and this install’s usage records from Sniffdog, and the
           registration from your machine.
@@ -121,7 +122,8 @@ export function InstallDoc({ path }: Page) {
       </Section>
       <Section id="investigate" title="4. Investigate an incident">
         <p>
-          <code>sniffdog</code> opens the home screen: what died and why, changes on an undo timer, fixes, your inbox
+          <code>sniffdog</code> shows the most urgent problem and what changed since you last looked. Press{' '}
+          <code>h</code> there, or run <code>sniffdog home</code>, for the home screen: what died and why, changes on an undo timer, fixes, your inbox
           and your team, with the next step one key away. Press <code>c</code> there (or run <code>sniffdog chat</code>)
           to talk to the agent, and describe a symptom or paste an alert:
         </p>
@@ -472,7 +474,8 @@ export function CliDoc({ path }: Page) {
       lead="All sniffdog commands and the environment variables they read. Run sniffdog <command> --help for every option.">
       <Section id="start" title="Getting started">
         <Table head={['Command', 'Description']} rows={[
-          [<code>sniffdog</code>, 'Opens the on-call agent. Same as sniffdog chat.'],
+          [<code>sniffdog</code>, 'Looks at your cluster, shows the most urgent problem, and takes your question. Reading needs no API key.'],
+          [<code>sniffdog home</code>, 'The home screen: what died, changes on a timer, fixes, inbox, timeline and team.'],
           [<code>sniffdog chat [--resume ID]</code>, 'The interactive agent. Investigation is read-only; changes require approval. Sessions can be resumed.'],
           [<code>sniffdog ask "QUESTION" [--json]</code>, 'Answers one question without a prompt. Any change is rejected and reported for later review.'],
           [<code>sniffdog setup</code>, 'Adds a model API key. Run it again to add a fallback. --check tests every key, --budget sets a session limit in USD.'],

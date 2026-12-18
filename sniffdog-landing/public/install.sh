@@ -123,7 +123,7 @@ fi
 say ""
 say "Sniffdog is installed: sniffdog $installed"
 say "Next: run  sniffdog"
-say "  The first run asks for a model API key. Registering your email is optional."
+say "  The first look at your cluster needs no API key."
 say "  sniffdog doctor shows what is connected."
 say "In Claude Code:"
 say "  /plugin marketplace add sniffdog-dev/sniffdog_plugin"

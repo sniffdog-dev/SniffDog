@@ -111,7 +111,7 @@ try {
     Write-Host ""
     Write-Host "Sniffdog is installed: sniffdog $installed"
     Write-Host "Next: run  sniffdog"
-    Write-Host "  The first run asks for a model API key. Registering your email is optional."
+    Write-Host "  The first look at your cluster needs no API key."
     Write-Host "  sniffdog doctor shows what is connected."
     Write-Host "In Claude Code:"
     Write-Host "  /plugin marketplace add sniffdog-dev/sniffdog_plugin"

@@ -13,11 +13,11 @@ Free and open source under Apache-2.0. Teams can add the paid [Team plan](#plans
 curl -fsSL https://sniffdog.dev/install.sh | sh   # macOS, Linux
 irm https://sniffdog.dev/install.ps1 | iex       # Windows (PowerShell)
 
-sniffdog                                         # the home screen; the first run connects a model and your cluster
+sniffdog                                         # looks at your cluster and says what matters most
 sniffdog doctor                                  # checks the model, the cluster, your permissions and the metrics
 ```
 
-You need access to a Kubernetes cluster through `kubectl` and an API key from a model provider. The installer checks the
+You need access to a Kubernetes cluster through `kubectl`, and an API key from a model provider for the agent. The installer checks the
 release signature and the build's SHA-256 checksum, and sets up everything else Sniffdog needs, so there is no Python
 to install. Sniffdog uses your current kubeconfig context and finds the cluster's Prometheus by itself, with nothing to
 port-forward and nothing to deploy in the cluster. Nothing broken? In the chat, say "let's practice" for a real practice
@@ -102,10 +102,14 @@ With the Team plan, your team's fix records are stored on the Team service. Deta
 
 ## Reference
 
-### The home screen
+### The first screen and the home screen
 
-`sniffdog` opens one screen for what an on-call person looks at, with the next step one key away. Every command also
-works on its own for scripts, and a bare `sniffdog` without a terminal (or with `SNIFFDOG_HOME_SCREEN=off`) opens the
+`sniffdog` looks at your cluster (read-only), shows how each part of it is, and puts the most urgent problem first, with
+its cause and the next step. That needs no API key. Press Enter and the agent explains it and plans a fix, or type any
+question. The next time it starts with what changed since you last looked. `h`, or `sniffdog home`, opens the home screen.
+
+The home screen holds what an on-call person looks at, with the next step one key away. Every command also works on its
+own for scripts, and a bare `sniffdog` without a terminal (or with `SNIFFDOG_HOME_SCREEN=off`) opens the
 chat.
 
 | key | tab | what you see |
@@ -118,7 +122,7 @@ chat.
 | `6` | Team | who is on the team: `i` invite, `x` remove, `j` join with an invite |
 
 Anywhere: `c` chat, `t` try a change, `a` ask one question, `r` refresh, `ctrl+p` every action, `q` quit.
-`sniffdog connect` (also the first run, and `o` on the home screen) finds the clusters, Prometheus, models, Alertmanager
+`sniffdog connect` (also on a first run without a cluster, and `o` on the home screen) finds the clusters, Prometheus, models, Alertmanager
 and team this machine can reach and connects them (`--yes` takes the suggested answers, `--json` only reports). A variable
 you set yourself (`SNIFFDOG_KUBE_CONTEXT`, `KUBECONFIG`, `SNIFFDOG_PROMETHEUS_URL`) always wins. Tab completion:
 `sniffdog --install-completion`.
@@ -339,7 +343,7 @@ you are on a team and in sync.
 | `SNIFFDOG_CAUSAL_REPLICAS` | `1` | pods per test copy |
 | `SNIFFDOG_UNATTENDED_APPROVE` | off | `1`: let the approval commands run without a person at a terminal; set it deliberately |
 | `SNIFFDOG_CHAT_APPROVE` | | `on` or `off`: dialogs for approvals outside Claude Code |
-| `SNIFFDOG_HOME_SCREEN` | on | `off`: a bare `sniffdog` opens the chat |
+| `SNIFFDOG_HOME_SCREEN` | on | `off`: a bare `sniffdog` opens the chat, without looking at the cluster first |
 | `SNIFFDOG_KUBECTL_IMAGE` | `registry.k8s.io/kubectl:<cluster version>` | image the `try` undo runs |
 | `SNIFFDOG_SLACK_WEBHOOK` | | incoming webhook for `sniffdog brief --slack env` |
 | `SNIFFDOG_PRICE_VCPU_HOUR`, `SNIFFDOG_PRICE_GIB_HOUR` | on-demand defaults | your rates for the savings in `brief` |

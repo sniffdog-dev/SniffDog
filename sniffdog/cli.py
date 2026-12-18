@@ -74,9 +74,9 @@ class _Commands(TyperGroup):
 
 
 app = typer.Typer(cls=_Commands, rich_markup_mode="rich",
-                  help="Sniffdog: know whether a fix worked.\n\nRun [bold]sniffdog[/] with no command for the home "
-                       "screen. On a new machine it first finds what it can connect to ([bold]sniffdog connect[/] "
-                       "does that again any time); [bold]sniffdog doctor[/] checks everything in depth.")
+                  help="Sniffdog: know whether a fix worked.\n\nRun [bold]sniffdog[/] with no command: it looks at "
+                       "your cluster and shows what matters most. [bold]sniffdog connect[/] chooses another cluster, "
+                       "model or metrics; [bold]sniffdog doctor[/] checks everything in depth.")
 console = make_console()
 
 
