@@ -32,7 +32,7 @@ _PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"), MARK),  # Hugging Face
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), MARK),  # Google API key
     # key=value / key: value pairs whose key names a secret
-    (re.compile(r"(?i)\b([\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
+    (re.compile(r"(?i)\b(?!unauthorized\b)([\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
                 r"|client[_-]?secret|credentials?|auth)[\w.-]*)(\"?\s*[:=]\s*\"?)[^\s\"',;&]+"),
      r"\1\2" + MARK),
 ]

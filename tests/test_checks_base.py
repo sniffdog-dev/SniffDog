@@ -242,3 +242,12 @@ def test_every_metric_a_check_reads_is_one_we_ask_prometheus_for():
     source = "".join(p.read_text(encoding="utf-8") for p in pathlib.Path(base.__file__).parent.glob("*.py"))
     read = set(re.findall(r'samples\(\s*snap,\s*"(\w+)"', source)) | set(re.findall(r'metrics\.get\("(\w+)"', source))
     assert read and read <= set(base.METRICS), read - set(base.METRICS)
+
+
+def test_masking_keeps_what_a_registry_or_api_server_says():
+    from backend.harness.redaction import redact_text
+
+    for said in ("pull access denied: unauthorized: authentication required", "Unauthorized: token expired for user x"):
+        assert redact_text(said)[0].split(":")[-1] == said.split(":")[-1], said
+    for secret in ("auth: c2VjcmV0", "X-Auth-Token: abc123", "basic_auth=user1", "proxy-authorization=zzz9"):
+        assert "[REDACTED]" in redact_text(secret)[0], secret
