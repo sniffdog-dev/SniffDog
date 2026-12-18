@@ -11,6 +11,7 @@ import time
 
 import pytest
 
+from backend.harness.checks.base import NO_METRICS
 from sniffdog import checkup, kit
 
 pytestmark = pytest.mark.skipif(os.getenv("SNIFFDOG_BREAK_CLUSTER") != "1", reason="needs a disposable cluster")
@@ -31,7 +32,7 @@ def serious(report: dict) -> list[dict]:
     return [f for f in report["findings"] if f["severity"] != "notice"]
 
 
-def wait_for(found, seconds: int, what: str) -> dict:
+def wait_for(found, seconds: int, what) -> dict:
     """Check again until ``found(report)``; fail with everything that was seen."""
     end = time.time() + seconds
     while True:
@@ -40,7 +41,7 @@ def wait_for(found, seconds: int, what: str) -> dict:
             return report
         if time.time() > end:
             seen = "\n".join(f"  {f['severity']} {f['check']} {f['ref']}: {f['title']}" for f in report["findings"])
-            pytest.fail(f"{what} after {seconds}s. Findings:\n{seen}\nnot checked: {report['not_checked']}")
+            pytest.fail(f"{what() if callable(what) else what} after {seconds}s. Findings:\n{seen}\nnot checked: {report['not_checked']}")
         time.sleep(5)
 
 
@@ -115,7 +116,8 @@ def test_the_checks_on_a_real_cluster():
     kubectl("wait", "node", "--all", "--for=condition=Ready", "--timeout=120s")
     report = check()
     assert serious(report) == [], json.dumps(serious(report), indent=1)
-    assert report["not_checked"] == []
+    blind = [n for n in report["not_checked"] if n["why"] != NO_METRICS]  # this cluster has no Prometheus
+    assert blind == []
 
     # 2. every fault at once, each in its own namespace, and healthy neighbours that must stay out of it
     quiet = ["ok-web", "ok-zero", "ok-done"]
@@ -137,7 +139,7 @@ def test_the_checks_on_a_real_cluster():
         return not waiting
 
     # a check may give a new object a few minutes before it calls it stuck
-    end = wait_for(all_named, 660, "not every fault was named (missing ones are not listed above)")
+    end = wait_for(all_named, 660, lambda: f"not named: {waiting}")
     for ns in quiet:
         assert not [f for f in serious(end) if ns in json.dumps(f)], f"{ns} is healthy"
     kubectl("delete", "validatingwebhookconfiguration", "dead-policy")
