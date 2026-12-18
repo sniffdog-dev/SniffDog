@@ -20,5 +20,10 @@ def test_only_long_waits_are_sped_up_and_every_event_stays_in_order():
     assert [e[2] for e in out] == [e[2] for e in events]
 
 
+def test_the_test_itself_gets_more_time_on_screen():
+    out = show.speed([[0.0, "o", ""], [210.0, "o", ""]], [(0.0, 210.0)])
+    assert out[-1][0] == show.TEST > show.WAIT
+
+
 def test_colours_do_not_hide_words_from_the_script():
     assert show.plain("\x1b[1mShip\x1b[0m change\r") == "Ship change"

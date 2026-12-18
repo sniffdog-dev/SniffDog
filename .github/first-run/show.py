@@ -17,6 +17,7 @@ from pathlib import Path
 OUT = Path(os.environ.get("OUT", "first-run-out"))
 MARKS = OUT / "marks.json"
 WAIT = 7.0  # seconds on screen that a longer wait is sped up to
+TEST = 12.0  # the same for the test itself, where both copies are drawn as they are read
 START = time.time()
 marks: list[tuple[float, float]] = []  # waits, as (from, to) in seconds since the start
 
@@ -144,12 +145,13 @@ def session() -> None:
 
 
 def speed(events: list, waits: list, most: float = WAIT) -> list:
-    """The same events with every wait longer than `most` seconds played in `most` seconds."""
+    """The same events with every wait longer than `most` seconds played in `most` seconds (the test: TEST)."""
     def at(t: float) -> float:
         saved = 0.0
         for a, b in waits:
-            if b - a > most and t > a:
-                saved += (min(t, b) - a) * (1 - most / (b - a))
+            into = max(most, TEST) if b - a > 120 else most
+            if b - a > into and t > a:
+                saved += (min(t, b) - a) * (1 - into / (b - a))
         return t - saved
 
     return [[round(at(e[0]), 6), *e[1:]] for e in events]
