@@ -274,7 +274,7 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
 
         from . import look
 
-        return _dump(await asyncio.to_thread(look.check_cluster, area, namespace))
+        return _dump(await asyncio.to_thread(look.check_cluster, area, namespace, 6000))
 
     async def what_changed(hours: float = 12, namespace: str = "") -> str:
         """What happened in order (read-only): deaths the black box recorded, and every change made with

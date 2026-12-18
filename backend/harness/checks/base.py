@@ -65,6 +65,21 @@ class Snapshot:
     version: str = ""  # the API server's, e.g. "v1.33.2"
     health: dict[str, str] = field(default_factory=dict)  # /readyz?verbose, per check: "ok" or what it said
 
+    _events: tuple | None = field(default=None, repr=False, compare=False)  # (the list it was made from, index)
+
+    def events_by_name(self) -> dict[str, list[tuple[float, dict]]]:
+        """Events by the name of the object they are about, with their time, newest first. Made once."""
+        events = self.get("events")
+        if self._events is None or self._events[0] is not events or self._events[1] != len(events):
+            index: dict[str, list[tuple[float, dict]]] = {}
+            for e in events:
+                about = e.get("involvedObject") or e.get("regarding") or {}
+                index.setdefault(about.get("name") or "", []).append((event_time(e), e))
+            for rows in index.values():
+                rows.sort(key=lambda r: r[0], reverse=True)
+            self._events = (events, len(events), index)
+        return self._events[2]
+
     def get(self, key: str) -> list[dict]:
         return self.objects.get(key) or []
 
@@ -87,7 +102,7 @@ METRICS: dict[str, str] = {
     "dns_p99": "histogram_quantile(0.99, sum by (le) (rate(coredns_dns_request_duration_seconds_bucket[5m])))",
     "api_errors": 'sum(rate(apiserver_request_total{code=~"5.."}[5m])) / sum(rate(apiserver_request_total[5m]))',
     "api_p99": 'histogram_quantile(0.99, sum by (le, verb) (rate(apiserver_request_duration_seconds_bucket'
-               '{verb!~"WATCH|CONNECT",subresource!="proxy"}[5m])))',
+               '{verb!~"WATCH|CONNECT",subresource!~"proxy|log|exec|attach|portforward"}[5m])))',
     "etcd_fsync_p99": "histogram_quantile(0.99, sum by (le) (rate(etcd_disk_wal_fsync_duration_seconds_bucket[5m])))",
     "etcd_db_used": "max(etcd_mvcc_db_total_size_in_bytes / etcd_server_quota_backend_bytes)",
     "storage_objects": "topk(5, max by (resource) (apiserver_storage_objects))",
@@ -146,6 +161,10 @@ class _Check:
 
 
 _CHECKS: dict[str, _Check] = {}
+
+
+class NotChecked(Exception):
+    """Raised by a check that finds it cannot judge this cluster; its text says why. Silence would pass for health."""
 
 
 def check(area: str, *, needs: tuple[str, ...] = (), metrics: tuple[str, ...] = (), rank: int = 50):
@@ -215,6 +234,8 @@ def run(snap: Snapshot, only: Iterable[str] | None = None) -> Report:
         try:
             found += list(c.fn(snap))
             checked[c.area] = checked.get(c.area, 0) + 1
+        except NotChecked as exc:
+            skipped.append({"check": c.name, "area": c.area, "why": str(exc)})
         except Exception as exc:  # noqa: BLE001 - one broken check must not hide what the others found
             logger.exception("check %s failed", c.name)
             skipped.append({"check": c.name, "area": c.area, "why": f"the check failed: {type(exc).__name__}"})
@@ -280,16 +301,17 @@ def events_about(snap: Snapshot, *, kind: str = "", name: str = "", namespace: s
                  reasons: Iterable[str] = (), within: float = 3600) -> list[dict]:
     """Recent events on an object, newest first. They are gone after about an hour: their absence proves nothing."""
     wanted = set(reasons)
+    by_name = snap.events_by_name()
+    rows = by_name.get(name, []) if name else [r for rs in by_name.values() for r in rs]
     out = []
-    for e in snap.get("events"):
+    for at, e in rows:
         about = e.get("involvedObject") or e.get("regarding") or {}
-        at = event_time(e)
-        if ((kind and about.get("kind") != kind) or (name and about.get("name") != name)
+        if ((kind and about.get("kind") != kind)
                 or (namespace is not None and (about.get("namespace") or "") != namespace)
                 or (wanted and e.get("reason") not in wanted) or (at and at < snap.now - within)):
             continue
-        out.append(e)
-    return sorted(out, key=event_time, reverse=True)
+        out.append((at, e))
+    return [e for _, e in (out if name else sorted(out, key=lambda r: r[0], reverse=True))]
 
 
 def event_time(e: dict) -> float:

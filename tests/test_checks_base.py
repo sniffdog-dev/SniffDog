@@ -188,3 +188,27 @@ def test_a_read_only_root_filesystem_is_not_a_full_disk():
     """Talos and other image-based systems mount / read-only and always 100% full."""
     for q in ("node_disk_available", "node_inodes_free"):
         assert 'unless node_filesystem_readonly{mountpoint="/"} == 1' in base.METRICS[q]
+
+
+def test_a_check_can_find_out_that_it_cannot_judge(checks):
+    @check("dns")
+    def unknown(snap):
+        raise base.NotChecked("no DNS workload was recognised")
+
+    r = run(Snapshot())
+    assert r.checked == {} and r.not_checked == [{"check": "unknown", "area": "dns", "why": "no DNS workload was recognised"}]
+
+
+def test_looking_up_events_for_every_pod_is_quick():
+    import time
+
+    events = [{"involvedObject": {"kind": "Pod", "name": f"p{i % 5000}", "namespace": "a"}, "reason": "Failed",
+               "lastTimestamp": "2026-12-18T11:50:00Z"} for i in range(20_000)]
+    snap = Snapshot(now=base.ts("2026-12-18T12:00:00Z"), objects={"events": events})
+    t = time.perf_counter()
+    assert all(len(base.events_about(snap, kind="Pod", name=f"p{i}", namespace="a")) == 4 for i in range(1000))
+    assert time.perf_counter() - t < 2
+
+
+def test_streaming_requests_do_not_count_as_a_slow_api():
+    assert 'subresource!~"proxy|log|exec|attach|portforward"' in base.METRICS["api_p99"]

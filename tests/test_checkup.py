@@ -189,3 +189,43 @@ def test_what_needs_prometheus_is_said_apart():
                                 {"check": "b", "area": "dns", "why": NO_METRICS}])
     out = _shown(r)
     assert "2 more need Prometheus" in out and "not checked: " not in out
+
+
+def test_nothing_checked_is_never_a_green_tick():
+    skipped = [{"check": "a", "area": "dns", "why": "pods: no permission"}]
+    assert "✓" not in _shown(Report([], {}, skipped)) and "could not be checked" in _shown(Report([], {}, skipped))
+    part = _shown(Report([], {"nodes": 3}, skipped))
+    assert "✓" not in part and "what could be read" in part and "Cluster DNS" in part
+
+
+def test_a_cluster_that_is_gone_is_noticed_at_once(monkeypatch):
+    api = Api(monkeypatch, {"/version": ConnectionError("refused")})
+    with pytest.raises(ConnectionError):
+        checkup.snapshot(CLIENTS)
+    assert len(api.asked) == 1  # not 38 timeouts
+
+
+def test_an_agent_gets_whole_findings_and_always_what_was_not_checked():
+    from sniffdog.look import cluster_report
+
+    r = _report(40, covers={f"shop/pod/{i}" for i in range(300)}).to_dict()
+    out = cluster_report(r, 6000)
+    text = json.dumps(out, indent=1)
+    assert len(text) <= 6000 and list(out)[:2] == ["checked", "not_checked"] and "covers" not in text
+    assert out["not_checked"] == {"Storage": ["pods: no permission"]}
+    assert out["findings"] and out["more_findings"] == 40 - len(out["findings"])
+    assert len(cluster_report(r)["findings"]) == 40
+
+
+def test_every_way_the_brief_is_sent_says_what_is_broken(monkeypatch):
+    from sniffdog import brief_cli, reports
+
+    b = _brief(_report().to_dict()["findings"])
+    b.update(heading=[], also_noticed=[], sources={"prometheus": False, "blackbox": False}, scope="all", notes=[],
+             missing=[], window={"words": "Last 24 hours", "seconds": 86400, "since": "", "until": ""})
+    page = brief_cli.to_html(b, "dev", 0.0)
+    assert "Cluster DNS is down" in page and "raise the limit" in page and "quiet night" not in page
+    assert "Cluster DNS is down" in json.dumps(brief_cli.slack_payload(b, "dev", 0.0))
+    monkeypatch.setattr(reports, "open_sandboxes", lambda now: [])
+    monkeypatch.setattr(reports, "waiting_approval", lambda: [])
+    assert "Cluster DNS is down" in reports.handover(b, [], [], "dev", 0.0)

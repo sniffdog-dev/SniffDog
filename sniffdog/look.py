@@ -37,7 +37,7 @@ def what_died(hours: float = 24, namespace: str = "") -> dict:
         "missing": b["missing"]}
 
 
-def check_cluster(area: str = "", namespace: str = "") -> dict:
+def check_cluster(area: str = "", namespace: str = "", limit: int = 0) -> dict:
     from backend.harness.checks.base import AREAS
 
     from . import kit
@@ -52,7 +52,31 @@ def check_cluster(area: str = "", namespace: str = "") -> dict:
         found["findings"] = [f for f in found["findings"] if f["area"] == area]
         found["checked"] = {k: n for k, n in found["checked"].items() if k == area}
         found["not_checked"] = [n for n in found["not_checked"] if n["area"] == area]
-    return found
+    return cluster_report(found, limit)
+
+
+def cluster_report(report: dict, limit: int = 0) -> dict:
+    """The cluster checks for an agent: what could not be checked first, then whole findings, as many as fit in
+    ``limit`` characters (0: all). Cut-off JSON would lose exactly what keeps the agent from calling unknown fine."""
+    import json
+
+    from backend.harness.checks.base import AREAS
+
+    unknown: dict[str, list[str]] = {}
+    for n in report["not_checked"]:
+        whys = unknown.setdefault(AREAS[n["area"]], [])
+        if n["why"] not in whys:
+            whys.append(n["why"])
+    out = {"checked": report["checked"], "not_checked": unknown, "findings": [], "more_findings": 0}
+    every = [{k: v for k, v in f.items() if k != "covers" and v not in (None, "", [], 0)} for f in report["findings"]]
+    for i, f in enumerate(every):
+        out["findings"].append(f)
+        out["more_findings"] = len(every) - i - 1
+        if limit and len(json.dumps(out, indent=1, default=str)) > limit:
+            out["findings"].pop()
+            out["more_findings"] = len(every) - i
+            break
+    return out
 
 
 def what_changed(hours: float = 12, namespace: str = "") -> list[dict]:

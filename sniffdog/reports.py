@@ -43,7 +43,7 @@ def handover(b: dict, story: list[dict], timers: list[dict], context: str, now: 
     from backend.harness.pricing import usd
     from backend.harness.undo import clock_left
 
-    from .brief_cli import heading_line, headline
+    from .brief_cli import heading_line, headline, wrong_in_cluster
 
     L = [f"# Handover: {context or 'this cluster'}, {_day(now)}", "", f"_{headline(b, context)}_", "",
          "## Still open"]
@@ -53,6 +53,10 @@ def handover(b: dict, story: list[dict], timers: list[dict], context: str, now: 
         left = f"{clock_left(t['left'])} left" if t["left"] > 0 else "past its deadline"
         L.append(f"- **On an undo timer:** `{t['id']}` ({what}), {left}. Keep it (`sniffdog try keep {t['id']}`) or "
                  f"undo it (`sniffdog try undo {t['id']}`) before you hand over.")
+        opened += 1
+    for f in wrong_in_cluster(b):
+        L.append(f"- **{'Broken' if f['severity'] == 'broken' else 'At risk'} in the cluster:** {f['title']}. Why: "
+                 f"{f['cause']} Next: {f['next_step']}")
         opened += 1
     for c in b.get("casualties") or []:
         if c.get("still_dying"):

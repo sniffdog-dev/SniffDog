@@ -278,8 +278,13 @@ def _clock(t: float | None, now: float) -> str:
     return local.strftime("%a %H:%M")
 
 
+def wrong_in_cluster(b: dict) -> list[dict]:
+    """What the cluster checks found that is failing or will, worst first (without the notices)."""
+    return [f for f in (b.get("cluster") or {}).get("findings") or [] if f["severity"] != "notice"]
+
+
 def broken_in_cluster(b: dict) -> int:
-    return sum(f["severity"] == "broken" for f in (b.get("cluster") or {}).get("findings") or [])
+    return sum(f["severity"] == "broken" for f in wrong_in_cluster(b))
 
 
 def headline(b: dict, context: str) -> str:
@@ -428,7 +433,7 @@ def render(console, b: dict, context: str, now: float, *, timers: list[dict] | N
     elif cluster:
         console.print(f"\n  [muted]the cluster itself could not be checked: {escape(cluster['error'])}[/]")
     if (not b["casualties"] and not b.get("heading") and b["window"]["seconds"] >= 6 * 3600
-            and not any(f["severity"] != "notice" for f in (cluster or {}).get("findings") or [])):
+            and not wrong_in_cluster(b)):
         console.print("  [ok]A quiet night.[/]")
     for c in b["casualties"]:
         console.print()
@@ -535,7 +540,11 @@ def to_html(b: dict, context: str, now: float) -> str:
         dl = "".join(f"<dt>{e(k)}</dt><dd>{v}</dd>" for k, v in rows)
         cards.append(f'<section class="card {"dying" if c["still_dying"] else "dead"}"><span class="ref">{e(c["ref"])}'
                      f'</span><span class="what">{e(c["headline"])}{when}</span>{rec}<dl>{dl}</dl></section>')
-    quiet = "" if b["casualties"] or b.get("heading") else '<p class="quiet">A quiet night.</p>'
+    wrong = "".join(f'<section class="card {"dying" if f["severity"] == "broken" else "dead"}"><span class="ref">'
+                    f'{e(f["title"])}</span><dl><dt>why</dt><dd>{e(f["cause"])}</dd><dt>next</dt><dd>{e(f["next_step"])}'
+                    f'</dd></dl></section>' for f in wrong_in_cluster(b))
+    wrong = ('<h2 style="font-size:15px;margin-top:20px">The cluster itself</h2>' + wrong) if wrong else ""
+    quiet = "" if b["casualties"] or b.get("heading") or wrong else '<p class="quiet">A quiet night.</p>'
     soon = "".join(f'<section class="card dead"><span class="ref">{e(h["ref"])}</span><span class="what">'
                    f'{e(heading_line(h, now))}</span><dl><dt>next</dt><dd><code>{e(h.get("next_step") or "")}</code>'
                    f'<br><span class=sub>{e(h.get("next_note") or "")}</span></dd></dl></section>'
@@ -549,7 +558,7 @@ def to_html(b: dict, context: str, now: float) -> str:
     return (f"<!DOCTYPE html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,"
             f"initial-scale=1\"><title>{e(headline(b, context))}</title><style>{_CSS}</style></head><body><main>"
             f"<h1>{e(headline(b, context))}</h1><div class=sub>{e(b['window']['since'] or '')} to "
-            f"{e(b['window']['until'] or '')} · {e(b['scope'] or '')}</div>{quiet}{soon}{''.join(cards)}{also}"
+            f"{e(b['window']['until'] or '')} · {e(b['scope'] or '')}</div>{quiet}{wrong}{soon}{''.join(cards)}{also}"
             f"<p class=foot>{t['workloads']} workloads · {t['restarts']} restarts · read from {e(src)}. Made by "
             f"sniffdog brief; log lines are redacted, env values are never included.</p></main></body></html>")
 
@@ -558,6 +567,14 @@ def to_html(b: dict, context: str, now: float) -> str:
 
 def slack_payload(b: dict, context: str, now: float, with_logs: bool = False) -> dict:
     blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": f"*{_slack(headline(b, context))}*"}}]
+    wrong = wrong_in_cluster(b)
+    for f in wrong[:5]:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": (
+            f"{':red_circle:' if f['severity'] == 'broken' else ':warning:'} *{_slack(f['title'])}*\n"
+            f"why: {_slack(f['cause'])}\nnext: {_slack(f['next_step'])}")[:2900]}})
+    if len(wrong) > 5:
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn",
+                                                        "text": f"+{len(wrong) - 5} more in the cluster itself"}]})
     for c in b["casualties"][:10]:
         lines = [f"{':red_circle:' if c['still_dying'] else ':large_orange_circle:'} *{_slack(c['ref'])}*  "
                  f"{_slack(c['headline'])}" + (f", last {_clock(c.get('last'), now)}" if c.get("last") else "")
@@ -832,10 +849,13 @@ def collect(clients: kit.Kube, window: float, namespace: list[str] | None = None
         from concurrent.futures import ThreadPoolExecutor
 
         now = now or NOW()
-        with ThreadPoolExecutor(1) as pool:
+        pool = ThreadPoolExecutor(1)
+        try:
             checked = pool.submit(cluster_check, clients, namespace, now)
             b, g = collect(clients, window, namespace, all_namespaces, system, now)
             b["cluster"] = checked.result()
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)  # a brief that failed must not wait for the checks
         return b, g
     now = now or NOW()
     start = now - window

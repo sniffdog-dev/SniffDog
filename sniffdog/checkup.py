@@ -53,9 +53,6 @@ def snapshot(clients, prom=None, now: float | None = None) -> Snapshot:
     snap = Snapshot(now=now or time.time())
     api = clients.api
 
-    def version() -> None:
-        snap.version = str(kube.get_json(api, "/version", timeout=TIMEOUT).get("gitVersion") or "")
-
     def health() -> None:
         _, body = kube.request(api, "GET", "/readyz", params=[("verbose", "")], timeout=TIMEOUT)
         for line in body.decode("utf-8", "replace").splitlines():
@@ -67,9 +64,14 @@ def snapshot(clients, prom=None, now: float | None = None) -> Snapshot:
         if got := prom.query(METRICS[name]):
             snap.metrics[name] = got
 
+    try:  # first, alone: a cluster that is gone is noticed after one timeout, not after all of them
+        snap.version = str(kube.get_json(api, "/version", timeout=10).get("gitVersion") or "")
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "status", None) is None:
+            raise
     with ThreadPoolExecutor(READERS) as pool:
         lists = {key: pool.submit(_list, api, path) for key, (path, _) in RESOURCES.items()}
-        extra = [pool.submit(version), pool.submit(health)]
+        extra = [pool.submit(health)]
         extra += [pool.submit(metric, m) for m in METRICS] if prom is not None else []
     failed: Exception | None = None
     for key, got in lists.items():
@@ -84,7 +86,7 @@ def snapshot(clients, prom=None, now: float | None = None) -> Snapshot:
     if failed is not None and not snap.objects:
         raise failed
     for e in extra:
-        e.exception()  # the version, health and metrics are extras: checks work without them
+        e.exception()  # health and metrics are extras: checks work without them
     return snap
 
 
@@ -114,6 +116,12 @@ def render(console, report: dict, *, everything: bool = False) -> None:
     blind = sum(n["why"] == NO_METRICS for n in report["not_checked"])
     unchecked = (f" · not checked: {', '.join(skipped)}" if skipped else "") + (
         f" · {blind} more need Prometheus" if blind else "")
+    if not ran:
+        console.print(f"\n  [change]the cluster itself could not be checked{unchecked}[/]")
+        return
+    if not found and skipped:
+        console.print(f"\n  [muted]the cluster itself: {ran} checks found nothing wrong in what could be read{unchecked}[/]")
+        return
     if not found:
         console.print(f"\n  [ok]✓[/] [muted]the cluster itself: {ran} checks found nothing wrong{unchecked}[/]")
         return
