@@ -1,0 +1,104 @@
+"""How Sniffdog looks in a terminal: colour says how things are, words say only what matters.
+
+Shared by `sniffdog`, `sniffdog brief` and the other views, so that they read as one thing. Every colour comes with a sign,
+for terminals and eyes without it.
+"""
+
+from __future__ import annotations
+
+from rich.box import ROUNDED
+from rich.padding import Padding
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+RED, AMBER, GREEN, INK = "#f87171", "#fbbf24", "#34d399", "#e2e8f0"
+TONE = {"broken": (RED, "#3b1219", "●"), "at_risk": (AMBER, "#38270a", "▲"), "died": (AMBER, "#38270a", "●"),
+        "ok": (GREEN, "#0c2a20", "✓"), "unknown": ("#94a3b8", "#1e293b", "?")}
+SHORT = {"control_plane": "Control plane", "nodes": "Nodes", "dns": "DNS", "network": "Network", "scheduling": "Scheduling",
+         "storage": "Storage", "access": "Access", "rollouts": "Rollouts", "jobs": "Jobs"}
+WIDE = 96  # wider than this, lines get hard to read
+
+
+def pill(text: str, tone: str) -> Text:
+    """A coloured block. Its sign carries the meaning too, for terminals and eyes without the colour."""
+    fg, bg, sign = TONE[tone]
+    return Text(f" {sign} {text} ", style=f"bold {fg} on {bg}")
+
+
+def areas(cluster: dict) -> dict[str, str]:
+    """Each part of the cluster and how it is: the worst thing found in it, "unknown" where nothing could be checked."""
+    out = {}
+    for area in SHORT:
+        worst = {f["severity"] for f in cluster.get("findings") or [] if f["area"] == area}
+        out[area] = ("broken" if "broken" in worst else "at_risk" if "at_risk" in worst
+                     else "ok" if (cluster.get("checked") or {}).get(area) else "unknown")
+    return out
+
+
+def _width(con) -> int:
+    return min(con.width - 2, WIDE)
+
+
+def strip(con, b: dict) -> None:
+    """The whole cluster at a glance."""
+    row, used = Text("  "), 0
+    blocks = [pill(SHORT[a], tone) for a, tone in areas(b.get("cluster") or {}).items()]
+    blocks.append(pill("Workloads", "broken" if b.get("still_dying") else "died" if b.get("casualties") else "ok"))
+    for p in blocks:
+        if used and used + len(p) + 1 > _width(con) - 2:
+            con.print(row)
+            con.print()
+            row, used = Text("  "), 0
+        row.append_text(p).append(" ")
+        used += len(p) + 1
+    con.print(row)
+
+
+def card(con, t: dict, everything: bool = False) -> None:
+    """The one thing that matters."""
+    fg, _, sign = TONE[t["severity"]]
+    body = Table.grid(padding=(0, 2), expand=True)
+    body.add_column(style="dim", no_wrap=True, width=4)
+    body.add_column(ratio=1)
+    rows = []
+    if t["why"]:
+        rows.append(("why", Text(t["why"])))
+    if t["also"]:
+        more = f"  +{len(t['also']) - 1} more" if len(t["also"]) > 1 and not everything else ""
+        rows.append(("so", Text.assemble("\n".join(t["also"] if everything else t["also"][:1]), (more, "dim"))))
+    if t["next"] or t["command"]:
+        what = Text(t["next"], style="bold")
+        if t["command"]:
+            what.append("\n" if t["next"] else "").append(f"$ {t['command']}", style=f"not bold {GREEN}")
+        rows.append(("next", what))
+    for i, (label, text) in enumerate(rows):
+        if i:
+            body.add_row("", "")
+        body.add_row(label, text)
+    con.print(Padding(Panel(body, title=Text(f" {sign} {t['title']} ", style=f"bold {fg}"), title_align="left",
+                            border_style=fg, box=ROUNDED, padding=(1, 2), width=_width(con)), (0, 0, 0, 1)))
+
+
+def line(con, t: dict) -> None:
+    fg, _, sign = TONE[t["severity"]]
+    con.print(Text.assemble(("   " + sign + " ", f"bold {fg}"), (t["title"], "")), overflow="ellipsis", no_wrap=True)
+
+
+def keys(con, *pairs: tuple[str, str]) -> list[Text]:
+    """What can be pressed, as many to a row as fit."""
+    rows, used = [Text("  ")], 0
+    for k, what in pairs:
+        chip = Text.assemble((f" {k} ", f"bold #04130d on {GREEN}"), (f" {what}   ", "dim"))
+        if used and used + len(chip) > con.width - 4:
+            rows.append(Text("  "))
+            used = 0
+        rows[-1].append_text(chip)
+        used += len(chip)
+    return rows
+
+
+def of_finding(f: dict) -> dict:
+    """A cluster finding in the shape card() and line() draw."""
+    return {"title": f["title"], "why": f["cause"], "next": f["next_step"], "command": f["command"], "severity": f["severity"],
+            "also": [a["title"] for a in f["also"]]}

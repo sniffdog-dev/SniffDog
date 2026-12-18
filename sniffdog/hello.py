@@ -1,0 +1,222 @@
+"""`sniffdog`, and nothing else typed: it looks at your cluster, says the one thing that matters, and asks what next.
+
+The first run and every day after it are the same: no form and no setup before something useful is on the screen. It only
+reads, it needs no model for the finding, and it asks before anything changes. Day after day it starts with what is
+different since you last looked.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from typing import Callable
+
+from rich.markup import escape
+from rich.text import Text
+
+from . import kit
+from .looks import AMBER, GREEN, card, keys, line, strip
+
+WINDOW = 24 * 3600.0
+OTHERS = 3  # findings named under the first one
+
+
+# ── the one thing that matters ───────────────────────────────────────────────
+
+def things(b: dict) -> list[dict]:
+    """Everything found, most urgent first, in one shape: {"id", "title", "why", "next", "command", "severity"}."""
+    out = []
+    for f in (b.get("cluster") or {}).get("findings") or []:
+        if f["severity"] != "notice":
+            out.append({"id": f"{f['check']}|{f['ref']}", "title": f["title"], "why": f["cause"], "next": f["next_step"],
+                        "command": f["command"], "severity": f["severity"], "also": [a["title"] for a in f["also"]]})
+    for c in b.get("casualties") or []:
+        why = c.get("message") or ", ".join((c.get("change") or {}).get("words") or [])
+        out.append({"id": f"died|{c['ref']}|{c['cause']}", "title": f"{c['ref']}: {c['headline']}", "why": why,
+                    "next": c.get("next_note") or "", "command": c.get("next_step") or "",
+                    "severity": "broken" if c["still_dying"] else "died", "also": []})
+    for h in b.get("heading") or []:
+        out.append({"id": f"heading|{h['ref']}|{h['kind']}", "title": f"{h['ref']} is heading for trouble ({h['kind']})",
+                    "why": "", "next": h.get("next_note") or "", "command": h.get("next_step") or "", "severity": "at_risk",
+                    "also": []})
+    order = ("broken", "at_risk", "died")
+    return sorted(out, key=lambda t: order.index(t["severity"]))
+
+
+# ── since you last looked ────────────────────────────────────────────────────
+
+def _seen_file():
+    from .backends import HOME
+
+    return HOME / "seen.json"
+
+
+def since_last(context: str, found: list[dict], now: float) -> tuple[float | None, int, int]:
+    """(when this cluster was last looked at here or None, how many things are new, how many are gone); remembers this look.
+    Only fingerprints are kept, so the file says nothing about the cluster."""
+    def mark(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+    path, key = _seen_file(), mark(context)
+    try:
+        kept = json.loads(path.read_text(encoding="utf-8"))
+        kept = kept if isinstance(kept, dict) else {}
+    except (OSError, ValueError):
+        kept = {}
+    last, ids = kept.get(key) or {}, {mark(t["id"]) for t in found}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({**kept, key: {"at": now, "ids": sorted(ids)}}), encoding="utf-8")
+    except OSError:
+        pass  # a read-only home: the look still counts
+    before = set(last.get("ids") or [])
+    return last.get("at"), len(ids - before), len(before - ids)
+
+
+def _since_words(at: float, new: int, gone: int, now: float) -> str:
+    from .tui import ago
+
+    what = ", ".join(([f"{new} new"] if new else []) + ([f"{gone} gone"] if gone else [])) or "nothing has changed"
+    return f"since you last looked ({ago(at, now)}): {what}"
+
+
+# ── looking ──────────────────────────────────────────────────────────────────
+
+def look(con) -> dict | None:
+    """{"b", "context", "now"} of the current cluster, saying what is being read; None when there is none to read."""
+    from backend.harness import kube
+
+    from . import brief_cli
+
+    now, context = time.time(), kube.current_context()
+    where = f" [bold]{escape(context)}[/]" if context else " your cluster"
+    try:
+        with con.status(f"  looking at{where} [muted]· read-only, Secrets are never read[/]", spinner="dots"):
+            clients = kit.kube(quiet=True)
+            b, _ = brief_cli.collect(clients, WINDOW, now=now, cluster=True)
+    except Exception as exc:  # noqa: BLE001 - said in one sentence, with the way on
+        problem, fix = kube.explain(exc, context=context)
+        con.print(f"\n  [bad]✗[/] {escape(problem)} [muted]{escape(fix)}[/]")
+        return None
+    return {"b": b, "context": clients.context or context, "now": now}
+
+
+def tell(con, seen: dict) -> list[dict]:
+    """What was looked at, what is different, and the first thing. Returns everything found."""
+    b, found = seen["b"], things(seen["b"])
+    cluster = b.get("cluster") or {}
+    ran = sum((cluster.get("checked") or {}).values())
+    skipped = [n for n in cluster.get("not_checked") or [] if n["why"] != "needs Prometheus"]
+    at, new, gone = since_last(seen["context"], found, seen["now"])
+    head = Text.assemble(("  ◆ ", f"bold {GREEN}"), (seen["context"] or "your cluster", "bold"),
+                         (f"   {b['totals']['workloads']} workloads · {ran} checks", "dim"),
+                         (f" · {len(skipped)} could not be made" if skipped else "", AMBER))
+    con.print()
+    con.print(head)
+    if at:
+        con.print(f"    [muted]{_since_words(at, new, gone, seen['now'])}[/]")
+    con.print()
+    strip(con, b)
+    con.print()
+    if found:
+        card(con, found[0])
+        for t in found[1:1 + OTHERS]:
+            line(con, t)
+        if len(found) > 1 + OTHERS:
+            con.print(f"   [muted]  and {len(found) - 1 - OTHERS} more[/]")
+    elif ran and not skipped:
+        con.print(f"  [bold {GREEN}]✓ Nothing is wrong.[/]  [muted]Nothing died in the last 24 hours either.[/]")
+    else:
+        con.print("  [bold]Nothing wrong was found in what could be read.[/]\n  [muted]sniffdog brief --all says what could not be.[/]")
+    return found
+
+
+# ── what next ────────────────────────────────────────────────────────────────
+
+def question(t: dict) -> str:
+    """What the agent is asked when someone presses Enter on a finding."""
+    return (f"Sniffdog found this in my cluster: {t['title']}. {('Likely cause: ' + t['why']) if t['why'] else ''}\n"
+            "Check it yourself, explain it to me in a few plain sentences, and say what you would do. If a fix can be tested "
+            "on a copy first, plan that.")
+
+
+QUIET = "Nothing is broken in my cluster. Set up the practice incident so I can see you find, test and fix something."
+
+
+def choices(con, found: list[dict]) -> None:
+    rows = [("⏎", "explain it and plan a fix" if found else "practise: watch it fix something broken on purpose")]
+    if len(found) > 1:
+        rows.append(("2", "open the others"))
+    con.print()
+    for row in keys(con, *rows, ("h", "home"), ("q", "quit")):
+        con.print(row)
+    con.print()
+
+
+def prompt(context: str) -> Callable[[str], str]:
+    """The box to type in."""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.formatted_text import HTML
+    from prompt_toolkit.styles import Style
+
+    box = PromptSession(show_frame=True, style=Style.from_dict({"frame.border": "#475569", "placeholder": "#64748b"}),
+                        placeholder=HTML("<placeholder>Ask anything about your cluster, in your own words</placeholder>"))
+    return lambda text: box.prompt(text)
+
+
+def talk(con, found: list[dict], read: Callable[[str], str], chat: Callable[[str], None], home: Callable[[], None]) -> None:
+    choices(con, found)
+    while True:
+        try:
+            said = read("› ").strip()
+        except (EOFError, KeyboardInterrupt):
+            con.print()
+            return
+        if said.lower() in ("q", "quit", "exit"):
+            return
+        if said.lower() in ("h", "home"):
+            return home()
+        if said == "2" and len(found) > 1:
+            for t in found[1:]:
+                card(con, t)
+            found = found[:1]  # shown: Enter still means the first one
+            choices(con, found)
+            continue
+        return chat(said or (question(found[0]) if found else QUIET))
+
+
+def notice(con) -> None:
+    """Said once, before the first count is sent."""
+    from . import telemetry
+
+    me = telemetry.identity()
+    if not telemetry.stats_enabled() or me.get("notice_shown") or telemetry.registered() or telemetry.declined():
+        return
+    con.print("  [muted]Sniffdog counts sessions, fixes and verdicts, never cluster names, logs or code. Off: "
+              "SNIFFDOG_TELEMETRY=off[/]")
+    telemetry._save({**telemetry.identity(), "notice_shown": True})
+
+
+def run(read: Callable[[str], str] | None = None) -> None:
+    from . import cli, connect, connect_cli, telemetry, tui
+
+    con, first = kit.console(), not connect.ran_before()
+    if first:
+        con.print(f"\n  [bold #04130d on {GREEN}] sniffdog [/]  finds what broke, and tests the fix before you ship it")
+        notice(con)
+    seen = look(con)
+    if seen is None and first:  # nothing to read with what kubectl uses: now a question is worth asking
+        connect_cli.run(first_run=True)
+        connect.apply_saved()
+        kit.forget()
+        seen = look(con)
+    if seen is None:
+        con.print("  [muted]sniffdog connect chooses another cluster · sniffdog doctor checks every connection[/]\n")
+        return
+    connect.save(ran_at=time.time())
+    found = tell(con, seen)
+    telemetry.event("hello", first=first, found=len(found))
+    talk(con, found, read or prompt(seen["context"]), lambda text: cli.chat(model=None, resume=None, first=text), tui.run)
+    if first:
+        cli._register_first_run()  # offered once, after there was something to judge it by

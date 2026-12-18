@@ -99,17 +99,12 @@ def _default(ctx: typer.Context,
         _recover_interrupted_tests()
         _send_team_records()
     if ctx.invoked_subcommand is None:
-        from . import tui
+        from . import hello, tui
 
         if tui.wanted():
-            _register_first_run()  # the one-time, optional email offer, in the plain terminal before the screen opens
-            if not connect.ran_before():  # first launch: find the cluster, model and team, then open the screen
-                from . import connect_cli
-
-                connect_cli.run(first_run=True)
-            tui.run()  # the home screen; `sniffdog chat` opens the chat directly
+            hello.run()  # looks at the cluster, says the first thing that matters, and asks what next
         else:
-            chat(model=None, resume=None)
+            chat(model=None, resume=None, first=None)
 
 
 # commands that must start instantly or own stdout (the MCP server speaks JSON on it)
@@ -419,8 +414,17 @@ def _in_background(fn):
 
 
 @app.command(rich_help_panel="Start here")
+def home():
+    """The home screen: what died, changes on a timer, fixes, inbox, timeline and team, kept fresh."""
+    from . import tui
+
+    tui.run()
+
+
+@app.command(rich_help_panel="Start here")
 def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. anthropic:claude-sonnet-5-5"),
-         resume: Optional[str] = typer.Option(None, help="continue an earlier session id")):
+         resume: Optional[str] = typer.Option(None, help="continue an earlier session id"),
+         first: Optional[str] = typer.Option(None, hidden=True)):  # asked as the first question
     """The on-call agent: investigates read-only, plans verifiable fixes, and asks before changing anything."""
     import asyncio
     import html
@@ -435,7 +439,8 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
     def configured() -> list[str]:
         return [model] if model else llm.effective_chain(os.environ, llm.LLMConfig.load())
 
-    _register_first_run()
+    if first is None:  # otherwise `sniffdog` offers it, after the conversation
+        _register_first_run()
     specs = configured()
     if not specs:
         if not _can_prompt():
@@ -542,10 +547,14 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
                 return engine["agent"], engine["turn"]
 
             ui.banner()
-            interrupts = 0
+            interrupts, opening = 0, first
             while True:
                 try:
-                    text = (await read("› ")).strip()
+                    if opening:
+                        text, opening = opening, None
+                        console.print(f"[accent]›[/] {escape(text.splitlines()[0])}")
+                    else:
+                        text = (await read("› ")).strip()
                     interrupts = 0
                 except EOFError:
                     console.print(f"[dim]bye. resume with: sniffdog chat --resume {thread}[/]")

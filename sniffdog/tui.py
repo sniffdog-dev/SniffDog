@@ -1,4 +1,4 @@
-"""The home screen: `sniffdog` with no arguments, on a terminal.
+"""The home screen: `sniffdog home`, or h after `sniffdog`.
 
 Everything an on-call person looks at, on one screen, kept fresh; and the next thing to do one key away instead
 of a command to remember:
@@ -385,7 +385,7 @@ class Home(App[None]):
         try:
             kit.forget()
             clients = kit.kube(quiet=True)
-            b, _ = brief_cli.collect(clients, BRIEF_WINDOW, None, False, False, now)
+            b, _ = brief_cli.collect(clients, BRIEF_WINDOW, None, False, False, now, cluster=True)
             result = {"ok": True, "b": b, "context": clients.context, "now": now}
         except Exception as exc:  # noqa: BLE001 - shown on the screen, never a crash
             from backend.harness import kube
@@ -502,10 +502,11 @@ class Home(App[None]):
                                       (" tries again", GREY)))
         else:
             b = r["b"]
-            mark, colour = (("●", RED) if b.get("still_dying") else ("●", AMBER) if b.get("casualties")
+            broken = brief_cli.broken_in_cluster(b)
+            mark, colour = (("●", RED) if b.get("still_dying") or broken else ("●", AMBER) if b.get("casualties")
                             else ("▲", AMBER) if b.get("heading") else ("✓", GREEN))
-            head.set_class(bool(b.get("still_dying")), "dying")
-            head.set_class(not b.get("still_dying") and bool(b.get("casualties")), "died")
+            head.set_class(bool(b.get("still_dying") or broken), "dying")
+            head.set_class(not b.get("still_dying") and not broken and bool(b.get("casualties")), "died")
             head.update(Text.assemble((f"{mark} ", f"bold {colour}"), (brief_cli.headline(b, r["context"]),
                                                                         f"bold {colour if colour != GREEN else '#f1f5f9'}")))
         self._fill_now()
@@ -534,9 +535,15 @@ class Home(App[None]):
         pane.update(Text.assemble(*parts))
 
     def _now_rows(self) -> list[tuple[str, tuple, Any]]:
+        from .brief_cli import wrong_in_cluster
+
         now = time.time()
         rows: list[tuple[str, tuple, Any]] = []
         b = (self.brief or {}).get("b") if (self.brief or {}).get("ok") else None
+        for i, f in enumerate(wrong_in_cluster(b or {})):
+            colour = RED if f["severity"] == "broken" else AMBER
+            rows.append((f"f{i}", (Text("●" if f["severity"] == "broken" else "▲", style=f"bold {colour}"),
+                                   Text(f["ref"], style="bold #f1f5f9"), Text(f["title"], style=colour), ""), f))
         for i, c in enumerate((b or {}).get("casualties") or []):
             dot = Text("●", style=f"bold {RED}" if c["still_dying"] else f"bold {AMBER}")
             rows.append((f"c{i}", (dot, Text(c["ref"], style="bold #f1f5f9"),
@@ -719,6 +726,12 @@ class Home(App[None]):
             hint = "\n\n[dim]enter runs the next step (you see it first) · a asks the agent about it[/]" \
                 if item.get("next_step") else "\n\n[dim]a asks the agent about it[/]"
             pane.update(text + Text.from_markup(hint))
+        elif key.startswith("f"):
+            from .checkup import render
+
+            one = {"findings": [item], "checked": {}, "not_checked": []}
+            pane.update(rich_text(lambda con: render(con, one, everything=True, alone=True), width)
+                        + Text.from_markup("\n\n[dim]enter or a asks the agent about it[/]"))
         elif key.startswith("h"):
             pane.update(rich_text(lambda con: brief_cli.render_heading(con, [item], now), width)
                         + Text.from_markup("\n\n[dim]enter runs the next step (you see it first)[/]"))
@@ -829,6 +842,8 @@ class Home(App[None]):
         if tid == "now-table":
             if key.startswith("t"):
                 self.action_keep()
+            elif key.startswith("f"):  # its next step is advice for a person, not a command to run
+                self.action_ask()
             elif item.get("next_step"):
                 self._next_step(item)
             else:
@@ -966,6 +981,8 @@ class Home(App[None]):
         key, item = self._selected("now-table") if self._tab() == "now" else (None, None)
         if item and key and key.startswith("c"):
             about = f"why did {item['ref']} {'keep dying' if item.get('still_dying') else 'die'}?"
+        elif item and key and key.startswith("f"):
+            about = f"{item['title']}: what should I do?"
 
         def ask(v: dict | None) -> None:
             if v and v.get("q"):

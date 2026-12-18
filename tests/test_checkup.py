@@ -144,7 +144,7 @@ def test_one_namespace_keeps_its_own_findings_and_the_clusters():
 def test_what_follows_is_shown_under_the_cause():
     also = [{"check": "x", "ref": "r", "title": f"Service {i} has no pods", "severity": "broken"} for i in range(4)]
     out = _shown(_report(also=also))
-    assert "Service 0 has no pods" in out and "Service 3" not in out and "2 more that follow from it" in out
+    assert "Service 0 has no pods" in out and "Service 3" not in out and "+3 more" in out
     assert "Service 3 has no pods" in _shown(_report(also=also), everything=True)
 
 

@@ -16,6 +16,8 @@ from backend.harness import kube
 from backend.harness.casualties import is_system
 from backend.harness.checks.base import AREAS, METRICS, NO_METRICS, RESOURCES, Report, Snapshot, run
 
+from . import looks
+
 PAGE = 500
 TIMEOUT = 15.0
 READERS = 8  # requests at once: quick on a big cluster, still gentle on its API server
@@ -105,10 +107,7 @@ def only_for(report: Report, namespaces: list[str] | None) -> Report:
     return replace(report, findings=[f for f in report.findings if matters(f.namespaces)])
 
 
-_MARKS = {"broken": "[bad]●[/]", "at_risk": "[change]▲[/]", "notice": "[muted]·[/]"}
-
-
-def render(console, report: dict, *, everything: bool = False) -> None:
+def render(console, report: dict, *, everything: bool = False, alone: bool = False) -> None:
     """What is wrong in the cluster, worst first: one thing, why, and the next step."""
     found, ran = report["findings"], sum(report["checked"].values())
     shown = found if everything else [f for f in found if f["severity"] != "notice"][:SHOWN]
@@ -116,7 +115,7 @@ def render(console, report: dict, *, everything: bool = False) -> None:
     blind = sum(n["why"] == NO_METRICS for n in report["not_checked"])
     unchecked = (f" · not checked: {', '.join(skipped)}" if skipped else "") + (
         f" · {blind} more need Prometheus" if blind else "")
-    if not ran:
+    if not ran and not alone:
         console.print(f"\n  [change]the cluster itself could not be checked{unchecked}[/]")
         return
     if not found and skipped:
@@ -125,19 +124,17 @@ def render(console, report: dict, *, everything: bool = False) -> None:
     if not found:
         console.print(f"\n  [ok]✓[/] [muted]the cluster itself: {ran} checks found nothing wrong{unchecked}[/]")
         return
-    console.print(f"\n  [muted]the cluster itself[/] [muted]({ran} checks{unchecked})[/]")
-    for f in shown:
-        console.print(f"    {_MARKS[f['severity']]} [bold]{escape(f['title'])}[/]")
-        console.print(f"      [muted]why:[/]  {escape(f['cause'])}")
-        if everything:
-            for fact in f["evidence"]:
-                console.print(f"            [muted]{escape(fact)}[/]")
-        for a in f["also"] if everything else f["also"][:2]:
-            console.print(f"      [muted]so:   {escape(a['title'])}[/]")
-        if len(f["also"]) > 2 and not everything:
-            console.print(f"      [muted]so:   {len(f['also']) - 2} more that follow from it[/]")
-        console.print(f"      [muted]next:[/] {escape(f['next_step'])}")
-        if f["command"]:
-            console.print(f"            [accent]{escape(f['command'])}[/]")
+    if not alone:  # one finding by itself, on the home screen
+        console.print(f"\n  [muted]the cluster itself[/] [muted]({ran} checks{unchecked})[/]")
+    for i, f in enumerate(shown):
+        if f["severity"] == "notice":
+            console.print(f"   [muted]· {escape(f['title'])}[/]")
+        elif i == 0 or everything:
+            looks.card(console, looks.of_finding(f), everything)
+            for fact in f["evidence"] if everything else []:
+                console.print(f"       [muted]{escape(fact)}[/]")
+        else:
+            looks.line(console, looks.of_finding(f))
+            console.print(f"     [muted]{escape(f['next_step'])}[/]")
     if len(found) > len(shown):
         console.print(f"    [muted]{len(found) - len(shown)} more: sniffdog brief --all[/]")
