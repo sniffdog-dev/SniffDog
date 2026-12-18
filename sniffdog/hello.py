@@ -32,7 +32,13 @@ def things(b: dict) -> list[dict]:
         if f["severity"] != "notice":
             out.append({"id": f"{f['check']}|{f['ref']}", "title": f["title"], "why": f["cause"], "next": f["next_step"],
                         "command": f["command"], "severity": f["severity"], "also": [a["title"] for a in f["also"]]})
+    told = {f["ref"]: t for f, t in zip([f for f in (b.get("cluster") or {}).get("findings") or []
+                                         if f["severity"] != "notice"], out)}
     for c in b.get("casualties") or []:
+        ns, _, name = c["ref"].partition("/")
+        if same := told.get(f"{ns}/deployment/{name}"):  # the check and the brief saw the same thing: tell it once
+            same["also"].insert(0, c["headline"])
+            continue
         why = c.get("message") or ", ".join((c.get("change") or {}).get("words") or [])
         out.append({"id": f"died|{c['ref']}|{c['cause']}", "title": f"{c['ref']}: {c['headline']}", "why": why,
                     "next": c.get("next_note") or "", "command": c.get("next_step") or "",
@@ -142,7 +148,8 @@ def tell(con, seen: dict) -> list[dict]:
 
 def question(t: dict) -> str:
     """What the agent is asked when someone presses Enter on a finding."""
-    return (f"Sniffdog found this in my cluster: {t['title']}. {('Likely cause: ' + t['why']) if t['why'] else ''}\n"
+    return (f"Explain this and plan a fix: {t['title']}\n"
+            f"Sniffdog's checks found it. {('Likely cause: ' + t['why']) if t['why'] else ''} {'; '.join(t['also'])}\n"
             "Check it yourself, explain it to me in a few plain sentences, and say what you would do. If a fix can be tested "
             "on a copy first, plan that.")
 

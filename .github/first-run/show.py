@@ -116,6 +116,7 @@ def session() -> None:
             type_(child, "y")
             pump(child, 0.4)
             child.send("\r")
+            wait(child, ["approved"], 30)  # its own answer, so that the same question isn't seen twice
             tested, shipped = True, shipped or ship
         elif got == 1:
             pump(child, 6)

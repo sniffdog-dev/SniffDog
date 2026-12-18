@@ -6,6 +6,7 @@ presentation; nothing decides what runs.
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
 
+from . import typing_ahead
 from .looks import AMBER, GREEN, RED, WIDE, keys
 
 # What approving a canary does to the cluster, said before the person approves it.
@@ -117,6 +119,10 @@ def call_line(name: str, args: dict) -> str:
         line = f"notes about {a.get('query', '')}"
     elif name == "backtest":
         line = f"backtest {ns}/{a.get('deployment', '?')} at a {a.get('memory_limit', '?')} memory limit"
+    elif name == "was_it_me":
+        line = f"did the last rollout of {ns}/{a.get('deployment', '?')} cause this"
+    elif name == "check_cluster":
+        line = "check the cluster" + (f": {str(a['area']).replace('_', ' ')}" if a.get("area") else "")
     elif name == "task":
         line = "investigate " + re.sub(r"\s+", " ", str(a.get("description", "")))
     else:
@@ -125,8 +131,42 @@ def call_line(name: str, args: dict) -> str:
     return line if len(line) <= 110 else line[:109] + "…"
 
 
+def _data(text: str):
+    try:
+        return json.loads(text)
+    except ValueError:  # not data, or cut off
+        return None
+
+
+def _in_words(name: str, text: str) -> str:
+    """What a tool's data says, for a person: its sentence if it has one, else what it found."""
+    data = _data(text)
+    if isinstance(data, list):
+        return f"{len(data)} found" if data else "none"
+    d = data if isinstance(data, dict) else {}
+    if "casualties" in d:
+        dead = d["casualties"]
+        return (f"{dead[0].get('ref')}: {dead[0].get('headline')}" + (f" (+{len(dead) - 1} more)" if len(dead) > 1 else "")
+                if dead else "nothing died")
+    if "proposals" in d:
+        kinds = [str(p.get("fix_class") or "fix").replace("_", " ") for p in d["proposals"]]
+        return (f"{len(kinds)} possible fix{'es' if len(kinds) > 1 else ''}: {', '.join(kinds[:4])}" if kinds
+                else "no fix in the runbooks for this")
+    if "findings" in d:
+        found = d["findings"]
+        return (str(found[0].get("title")) + (f" (+{len(found) - 1} more)" if len(found) > 1 else "") if found
+                else "nothing wrong found")
+    for key in ("sentence", "summary", "detail", "status"):
+        if m := re.search(rf'"{key}":\s*"((?:[^"\\]|\\.)+)"', text):
+            return re.sub(r"\s+", " ", m.group(1).replace('\\"', '"').replace("\\n", " "))
+    return "done"
+
+
 def problem_of(text: str) -> str | None:
     """The human part of a tool's error (None when the result is not an error)."""
+    if text.lstrip().startswith("{"):
+        said = _data(text)
+        return str(said["error"]) if isinstance(said, dict) and said.get("error") else None
     if not text.startswith("ERROR:"):
         return None
     body = text[len("ERROR:"):].strip()
@@ -146,6 +186,9 @@ def summarize_result(name: str, text: str, width: int = 100) -> str:
     lines = [ln for ln in text.strip().splitlines() if ln.strip()]
     if not lines:
         return "no output"
+    if lines[0][0] in "{[" and (lines[0].strip() in ("{", "[") or _data(text) is not None) and name != "promql_query":
+        said = _in_words(name, text)
+        return said if len(said) <= width else said[: width - 1] + "…"
     if lines[0] == "FINDINGS:":  # cluster reads lead with findings: show the first, count the rest
         found = [ln[2:] for ln in lines[1:] if ln.startswith("- ")]
         if found:
@@ -284,9 +327,11 @@ class ChatUI:
         return lines[-rows:]
 
     def _spinner_text(self) -> Text:
-        text = Text(f"{self.activity()}…", style="muted")
+        clock = ""
         if self._began is not None and (gone := int(time.monotonic() - self._began)) >= 3:  # long enough to wonder
-            text.append(f" {gone // 60}m {gone % 60:02d}s" if gone >= 60 else f" {gone}s").append(" · ctrl-c stops")
+            clock = (f" {gone // 60}m {gone % 60:02d}s" if gone >= 60 else f" {gone}s") + " · ctrl-c stops"
+        room = max(12, self.console.width - 4 - len(clock))  # one line: a spinner that wraps jumps about
+        text = Text(self.activity().rstrip("…")[:room - 1] + "…" + clock, style="muted")
         for line in self.preview() if not self._pending else []:
             text.append("\n  " + line, style="not dim")
         return text
@@ -305,7 +350,8 @@ class ChatUI:
         self._status = self.console.status(_Now(self._spinner_text), spinner="dots", spinner_style=ACCENT)
         self._status.start()
         try:
-            yield self
+            with typing_ahead.unseen():
+                yield self
         finally:
             self._status.stop()
             self._status = None
@@ -420,6 +466,7 @@ class ChatUI:
         self._quiet(show)
         if self._status is not None:
             self._status.stop()
+        typing_ahead.forget()
         try:
             answer = (await ask("approve? › ")).strip()
         except (KeyboardInterrupt, EOFError):  # nothing is approved by leaving

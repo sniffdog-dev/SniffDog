@@ -7,6 +7,7 @@ for terminals and eyes without it.
 from __future__ import annotations
 
 from rich.box import ROUNDED
+from rich.console import Group
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.table import Table
@@ -81,7 +82,10 @@ def body(t: dict, everything: bool = False) -> Table:
 def card(con, t: dict, everything: bool = False) -> None:
     """The one thing that matters."""
     fg, _, sign = TONE[t["severity"]]
-    con.print(Padding(Panel(body(t, everything), title=Text(f" {sign} {t['title']} ", style=f"bold {fg}"), title_align="left",
+    title, inside = Text(f" {sign} {t['title']} ", style=f"bold {fg}"), body(t, everything)
+    if len(title) > _width(con) - 6:  # a border cuts a long title off: it goes inside, where it wraps
+        title, inside = None, Group(Text(f"{sign} {t['title']}", style=f"bold {fg}"), "", inside)
+    con.print(Padding(Panel(inside, title=title, title_align="left",
                             border_style=fg, box=ROUNDED, padding=(1, 2), width=_width(con)), (0, 0, 0, 1)))
 
 

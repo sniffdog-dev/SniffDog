@@ -1011,3 +1011,21 @@ def test_a_workload_whose_pods_are_all_stuck_terminating_covers_those_pods():
     p = pod("db-0", owner=("StatefulSet", "db"), deleting=1400, ready=False)
     (f,) = found(r.workload_no_available_replicas, snap(deployments=[], replicasets=[], statefulsets=[db], pods=[p]))
     assert f.covers == {"shop/pod/db-0"}
+
+
+def test_a_first_release_that_runs_out_of_memory_is_not_told_to_roll_back():
+    """Seen on a real cluster: every pod OOMKilled in the first version there ever was. There is nothing to go back to."""
+    last = {"reason": "OOMKilled", "exitCode": 137, "startedAt": at(500), "finishedAt": at(400)}
+    pods = [pod(f"web-new-{c}", restarts=3, last=last, age=1500) for c in "ab"]
+    (f,) = found(r.restart_wave_after_rollout, snap(deployments=[deploy()], replicasets=[rs("web-new", age=1700)], pods=pods))
+    assert "run out of memory" in f.title and "ReplicaSet" not in f.title
+    assert "release" not in f.cause and "roll back" not in f.next_step and "memory" in f.next_step
+
+
+def test_running_out_of_memory_after_a_new_release_still_names_the_release():
+    last = {"reason": "OOMKilled", "exitCode": 137, "startedAt": at(500), "finishedAt": at(400)}
+    pods = [pod(f"web-new-{c}", restarts=3, last=last, age=1500) for c in "ab"]
+    s = snap(deployments=[deploy()], pods=pods, replicasets=[
+        rs("web-new", age=1700), rs("web-old", revision="1", replicas=0, age=7000, image="shop/web:1.4")])
+    (f,) = found(r.restart_wave_after_rollout, s)
+    assert "run out of memory" in f.title and "release" in f.cause and "roll back" in f.next_step

@@ -720,7 +720,7 @@ class Home(App[None]):
             pane.update("")
             return
         now = (self.brief or {}).get("now") or time.time()
-        width = max(40, (pane.parent.size.width if pane.parent else 0) - 3) if pane.parent and pane.parent.size.width             else 60  # the brief's own words, wrapped to this pane
+        width = max(36, (pane.parent.size.width if pane.parent else 0) - 6) if pane.parent and pane.parent.size.width             else 60  # the brief's own words, wrapped to this pane
         if key.startswith("c"):
             text = rich_text(lambda con: brief_cli.render_casualty(con, item, now), width)
             hint = "\n\n[dim]enter runs the next step (you see it first) · a asks the agent about it[/]" \
@@ -729,7 +729,7 @@ class Home(App[None]):
         elif key.startswith("f"):
             from . import looks
 
-            pane.update(rich_text(lambda con: looks.page(con, looks.of_finding(item), item["evidence"]), width - 3)
+            pane.update(rich_text(lambda con: looks.page(con, looks.of_finding(item), item["evidence"]), width)
                         + Text.from_markup("\n\n[dim]enter or a asks the agent about it[/]"))
         elif key.startswith("h"):
             pane.update(rich_text(lambda con: brief_cli.render_heading(con, [item], now), width)

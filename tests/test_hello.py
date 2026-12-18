@@ -185,3 +185,11 @@ def test_the_home_screen_shows_the_cluster_and_never_runs_advice(monkeypatch):
 
     asyncio.run(go())
     assert asked == ["Cluster DNS is down"] and ran == []
+
+
+def test_one_problem_is_told_once(desk):
+    """The cluster check and the brief may both see the same Deployment: one card, with both facts."""
+    b = brief([finding("2 of 2 pods of Deployment shop/web run out of memory", "at_risk", ref="shop/deployment/web")], [DEATH])
+    (t,) = hello.things(b)
+    assert t["also"] == ["OOMKilled 3 times"]
+    assert len(hello.things(brief([finding(ref="shop/deployment/other")], [DEATH]))) == 2

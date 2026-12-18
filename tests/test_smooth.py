@@ -123,3 +123,92 @@ def test_the_look_says_how_far_it_is(monkeypatch):
     checkup.snapshot(NS(api=None), reading=lambda done, total: seen.append((done, total)))
     total = len(checkup.RESOURCES)
     assert sorted(seen) == [(i, total) for i in range(1, total + 1)]
+
+
+# ── what a real session showed (the first recording of the new screens) ──────
+
+def test_keys_pressed_before_the_question_was_shown_do_not_answer_it(monkeypatch):
+    from sniffdog import typing_ahead
+
+    order = []
+    out = io.StringIO()
+    chat = ui.ChatUI(Console(file=out, width=100, theme=ui.THEME), thread="s", handle="a", mode="local")
+    monkeypatch.setattr(typing_ahead, "forget", lambda: order.append(("forget", "Ship it" in out.getvalue())))
+
+    async def ask(_):
+        order.append("ask")
+        return "y"
+
+    asyncio.run(chat.approve({"name": "ship_change", "description": "Ship it"}, ask))
+    assert order == [("forget", True), "ask"]
+
+
+def test_forgetting_drops_what_was_typed_and_never_fails(monkeypatch):
+    import sys
+
+    from sniffdog import typing_ahead
+
+    if sys.platform == "win32":
+        import msvcrt
+
+        waiting = list("y\r")
+        monkeypatch.setattr(msvcrt, "kbhit", lambda: bool(waiting))
+        monkeypatch.setattr(msvcrt, "getwch", lambda: waiting.pop(0))
+        monkeypatch.setattr("sys.stdin", NS(isatty=lambda: True, fileno=lambda: 0))
+        typing_ahead.forget()
+        assert waiting == []
+    monkeypatch.setattr("sys.stdin", NS(isatty=lambda: False))
+    typing_ahead.forget()
+    with typing_ahead.unseen():
+        pass
+
+
+@pytest.mark.parametrize("name,text,said", [
+    ("propose_change", '{\n "submission_id": "sub_1",\n "sentence": "Ready to test on a copy."\n}', "Ready to test on a copy."),
+    ("what_died", '{"headline": "Last 3 hours", "casualties": [{"ref": "shop/web", "headline": "OOMKilled 6 times"}, {}]}',
+     "shop/web: OOMKilled 6 times (+1 more)"),
+    ("what_died", '{"headline": "Last 3 hours", "casualties": []}', "nothing died"),
+    ("plan_fixes", '{"recalled": [], "proposals": [{"fix_class": "memory_limit"}, {"fix_class": "restart"}]}',
+     "2 possible fixes: memory limit, restart"),
+    ("plan_fixes", '{"proposals": []}', "no fix in the runbooks for this"),
+    ("check_cluster", '{"findings": [{"title": "DNS is down"}]}', "DNS is down"),
+    ("list_incidents", "[]", "none"), ("list_fixes", '[{"id": 1}, {"id": 2}]', "2 found"),
+    ("test_change", '{\n "deep": {"sentence": "Proven: memory fell 67%."},\n "cut off', "Proven: memory fell 67%."),
+    ("other", '{\n "a": 1,\n "b": 2\n}', "done")])
+def test_a_result_is_said_in_words_and_never_as_a_bracket(name, text, said):
+    assert ui.summarize_result(name, text) == said
+
+
+def test_a_tool_that_answers_with_an_error_did_not_go_well():
+    assert ui.problem_of('{"error": "no incident am-1"}') == "no incident am-1"
+    assert ui.problem_of('{"error": null, "sentence": "x"}') is None
+
+
+def test_every_tool_reads_as_something_a_person_would_do():
+    assert ui.call_line("was_it_me", {"namespace": "shop", "deployment": "web", "hours": 3}) == \
+        "did the last rollout of shop/web cause this"
+    assert ui.call_line("check_cluster", {}) == "check the cluster"
+    assert ui.call_line("check_cluster", {"area": "control_plane"}) == "check the cluster: control plane"
+
+
+def test_the_spinner_stays_on_one_line():
+    chat = ui.ChatUI(Console(file=io.StringIO(), width=60, theme=ui.THEME), thread="s", handle="a", mode="local")
+    chat.turn_started()
+    chat._began -= 75
+    chat.tool("promql_query", {"query": "max by (pod) (container_memory_working_set_bytes{namespace='shop'})"}, "a")
+    said = chat._spinner_text().plain
+    assert len(said) <= 57 and "……" not in said and said.endswith("1m 15s · ctrl-c stops")
+
+
+def test_a_long_title_is_wrapped_and_not_cut():
+    from sniffdog import looks
+
+    out = io.StringIO()
+    title = "2 of 2 pods of Deployment shop/checkout keep running out of memory since a new ReplicaSet appeared"
+    looks.card(Console(file=out, width=60, theme=ui.THEME), {"title": title, "why": "w", "also": [], "next": "", "command": "",
+                                                            "severity": "broken"})
+    assert title in " ".join(out.getvalue().replace("│", " ").split())
+
+
+def test_the_agent_offers_the_next_step_instead_of_a_command():
+    assert "offer to do the next step yourself" in " ".join(agent.SYSTEM_PROMPT.split())

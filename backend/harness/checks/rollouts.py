@@ -990,6 +990,8 @@ def restart_wave_after_rollout(snap: Snapshot):
             cs = ((spec(x or {}).get("template") or {}).get("spec") or {}).get("containers") or [{}]
             return cs[0].get("image") or ""
 
+        starved = sum(lt.get("reason") == "OOMKilled" for _, _, lt in hot) * 2 > len(hot)
+        ago = int((snap.now - born) // 60)
         changed = f" The image changed from {image(old)} to {image(rs)}." if old and image(old) != image(rs) else ""
         crash = sum(
             1
@@ -1008,13 +1010,22 @@ def restart_wave_after_rollout(snap: Snapshot):
                     "rollouts",
                     "broken" if crash * 2 >= len(pods) else "at_risk",
                     r,
-                    f"{len(hot)} of {len(pods)} pods of Deployment {short(r)} keep restarting since a new "
-                    "ReplicaSet appeared "
-                    f"{int((snap.now - born) // 60)} min ago",
-                    f"Every replica of the new ReplicaSet restarts, which points to the new version rather than to "
-                    f"one pod:"
-                    f" likely the release.{changed}",
-                    "Read the previous container's log; if it is the release, roll back.",
+                    f"{len(hot)} of {len(pods)} pods of Deployment {short(r)} "
+                    + ("run out of memory and restart" if starved else "keep restarting")
+                    + (f" since the release {ago} min ago" if old else f" since it was created {ago} min ago"),
+                    ("They were killed at their memory limit. " if starved else "")
+                    + (
+                        "Every replica of the new version restarts, which points to the version rather than to one pod: "
+                        f"likely the release.{changed}"
+                        if old
+                        else "It happens to every replica, so it is how this workload is set up or built, not one bad pod."
+                    ),
+                    (
+                        "Find what uses the memory: the previous container's log often says. Then lower that use or raise the limit"
+                        if starved
+                        else "Read the previous container's log"
+                    )
+                    + ("; if it is the release, roll back." if old else "."),
                     f"kubectl -n {namespace(d)} logs {name(hot[0][0])} --previous",
                     [
                         (
