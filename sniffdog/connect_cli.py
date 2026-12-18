@@ -162,15 +162,18 @@ def choose_cluster(con, f: C.Found, ask: bool) -> str:
 def _fetch_cloud(con, cc: C.CloudCluster) -> str:
     con.print(f"  [muted]running[/] {escape(' '.join(cc.command))}")
     exe = shutil.which(cc.command[0]) or cc.command[0]
+    from backend.harness import kube
+
+    files = list(dict.fromkeys([_default_file(), kube.default_file()]))  # it may write to the one in use or to the default
+    before = {f: kube.file_context(f) for f in files}
     r = subprocess.run([exe, *cc.command[1:]], capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         con.print(f"  [bad]✗[/] {escape((r.stderr or r.stdout).strip()[-300:])}")
         return ""
-    from backend.harness import kube
-
-    file = _default_file()  # the cloud CLI wrote to the kubeconfig in use, and made the new cluster its current context
-    name = kube.file_context(file)
-    if problem := (C.choose(name, file) if name else ""):
+    file = next((f for f in files if kube.file_context(f) not in ("", before[f])), "")
+    if not file:
+        return f"added {cc.cloud}/{escape(cc.name)} to your kubeconfig; to use it, run `sniffdog connect` again and choose it"
+    if problem := C.choose(kube.file_context(file), file):
         return f"added {cc.cloud}/{escape(cc.name)} to your kubeconfig; {escape(problem)}"
     st = kube.cluster_status()
     if st.ok:

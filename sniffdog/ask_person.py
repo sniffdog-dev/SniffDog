@@ -185,7 +185,10 @@ def spawn(sid: str) -> tuple[subprocess.Popen, bool]:
     cmd = [sys.executable, "-c", "import sys; from sniffdog.ask_person import run_approved; "
                                  "sys.exit(run_approved(sys.argv[1]))", sid]
     # the person approved it, so it runs as them: not with the agent's team key this server may be using
-    env = {k: v for k, v in os.environ.items() if k not in AGENT_IDENTITY}
+    from . import connect
+
+    connect.stay_on_this_cluster()  # the cluster this server works with and the person was shown, not one chosen elsewhere since
+    env = {k: v for k, v in connect.for_a_child().items() if k not in AGENT_IDENTITY}
     with open(path, "w", encoding="utf-8") as log:
         kw: dict = {"stdout": log, "stderr": log, "stdin": subprocess.DEVNULL, "env": {**env, "PYTHONIOENCODING": "utf-8"}}
         if sys.platform != "win32":

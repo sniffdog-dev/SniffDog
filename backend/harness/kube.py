@@ -18,7 +18,22 @@ from dataclasses import dataclass
 
 def _kubeconfig() -> str | None:
     """$KUBECONFIG as it is now, else the default file. The client library decides both only once, when it is imported."""
-    return os.getenv("KUBECONFIG") or os.path.join(os.path.expanduser("~"), ".kube", "config")
+    return os.getenv("KUBECONFIG") or default_file()
+
+
+def default_file() -> str:
+    return os.path.join(os.path.expanduser("~"), ".kube", "config")
+
+
+def contexts_in(path: str) -> list[str]:
+    """The names of the contexts in one kubeconfig file; empty when it can't be read."""
+    import yaml
+
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as fh:
+            return [str(c.get("name")) for c in (yaml.safe_load(fh) or {}).get("contexts") or []]
+    except (OSError, AttributeError, yaml.YAMLError):
+        return []
 
 
 @dataclass(frozen=True)
@@ -151,6 +166,11 @@ def explain(exc: BaseException, context: str = "", server: str = "") -> tuple[st
     name, text = type(exc).__name__, str(exc)
     status = getattr(exc, "status", None)
     if name == "ConfigException":
+        gone = [p for p in os.getenv("KUBECONFIG", "").split(os.pathsep) if p and not os.path.isfile(os.path.expanduser(p))]
+        if gone:
+            return (f"No kubeconfig found at {gone[0]}, so no cluster is connected.",
+                    "It may have been moved or deleted. Run `sniffdog connect` to choose a cluster again, or correct KUBECONFIG if "
+                    "you set it yourself (`kubectl get nodes` should then list its nodes).")
         if "current-context" not in text and any(m in text for m in (
                 "No configuration found", "does not exist", "Invalid kube-config file")):
             return ("No kubeconfig found, so no cluster is connected.",

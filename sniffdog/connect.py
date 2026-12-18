@@ -69,7 +69,7 @@ def ran_before() -> bool:
 CONTEXT, FILE = "SNIFFDOG_KUBE_CONTEXT", "KUBECONFIG"
 # variables Sniffdog set itself, here or in the Sniffdog that started this one; one the person set is never changed
 _OURS: dict[str, str] = {n: os.environ[n] for n in os.getenv("SNIFFDOG_PINNED", "").split(",") if n and n in os.environ}
-CLUSTER_CHOICE = ("kube_context", "kubeconfig", "prometheus_url")
+CLUSTER_CHOICE = ("chosen_at", "kube_context", "kubeconfig", "prometheus_url")
 
 
 def for_a_child() -> dict[str, str]:
@@ -83,12 +83,16 @@ def _theirs(name: str) -> str:
     return "" if value == _OURS.get(name) else value
 
 
-def _in_their_file(file: str) -> bool:
-    """Does the person's own KUBECONFIG (one file or several) include this one?"""
-    def same(p: str) -> str:
+def _same(a: str, b: str) -> bool:
+    def full(p: str) -> str:
         return os.path.normcase(os.path.abspath(os.path.expanduser(p)))
 
-    return same(file) in [same(p) for p in _theirs(FILE).split(os.pathsep) if p]
+    return bool(a and b) and full(a) == full(b)
+
+
+def _in_their_file(file: str) -> bool:
+    """Does the person's own KUBECONFIG (one file or several) include this one?"""
+    return any(_same(file, p) for p in _theirs(FILE).split(os.pathsep))
 
 
 def choose(context: str, file: str) -> str:
@@ -99,7 +103,7 @@ def choose(context: str, file: str) -> str:
     if _theirs(FILE) and not _in_their_file(file):
         return f"not changed: {FILE} is set in this terminal to a file without this cluster, and what you set there wins"
     file = os.path.abspath(file)
-    save(kube_context=context, kubeconfig=file)
+    save(kube_context=context, kubeconfig=file, chosen_at=time.time())
     use(CONTEXT, context)
     if not _theirs(FILE):
         use(FILE, file)  # with the file: two files may use one name for two clusters
@@ -120,23 +124,39 @@ def start_over() -> None:
 
 
 def stay_on_this_cluster(context: str = "") -> None:
-    """Keep this session on one cluster: the kubectl context may be switched in another terminal while a change waits."""
+    """Keep this session on one cluster: the kubectl context may be switched, or another cluster chosen, in another terminal
+    while a change waits. The file is kept with the name: two files may use one name for two clusters."""
     from backend.harness import kube
 
-    if not os.getenv("SNIFFDOG_KUBE_CONTEXT") and (context := context or kube.current_context()):
-        use("SNIFFDOG_KUBE_CONTEXT", context)
+    if not os.getenv(CONTEXT) and (context := context or kube.current_context()):
+        use(CONTEXT, context)
+    if not os.getenv(FILE) and Path(kube.default_file()).is_file():
+        use(FILE, kube.default_file())
+
+
+def _first_with(context: str, files: list[str]) -> str:
+    """The first of several kubeconfig files that has this context: the one Kubernetes would use."""
+    from backend.harness import kube
+
+    return next((f for f in files if context in kube.contexts_in(f)), "")
 
 
 def apply_saved() -> None:
-    """Called before every command: what `connect` chose, unless the person set the variable themselves."""
+    """Called before every command: what `connect` chose, unless the person set the variable themselves. A context is only
+    ever applied together with the file it was chosen from."""
     s = saved()
-    file = s.get("kubeconfig") or ""
-    if file and (not Path(file).is_file() or (_theirs(FILE) and not _in_their_file(file))):
-        s = {**s, "kube_context": ""}  # a name from a file that isn't used here may mean another cluster
-    elif file and not os.getenv(FILE):
-        use("KUBECONFIG", s["kubeconfig"])
-    if s.get("kube_context") and not os.getenv("SNIFFDOG_KUBE_CONTEXT"):
-        use("SNIFFDOG_KUBE_CONTEXT", s["kube_context"])
+    context, file = s.get("kube_context") or "", s.get("kubeconfig") or ""
+    if not os.getenv(CONTEXT):  # otherwise the cluster is settled: by the person, or by the Sniffdog that started this one
+        theirs = [f for f in _theirs(FILE).split(os.pathsep) if f]
+        if not file:  # saved by a version that did not note the file
+            if context:
+                use(CONTEXT, context)
+        elif not theirs:  # also when the file is gone: that is said (kube.explain), never answered with another cluster
+            use(FILE, file)
+            if context:
+                use(CONTEXT, context)
+        elif context and _in_their_file(file) and (len(theirs) == 1 or _same(_first_with(context, theirs), file)):
+            use(CONTEXT, context)
     if s.get("prometheus_url") and not os.getenv("SNIFFDOG_PROMETHEUS_URL"):
         use("SNIFFDOG_PROMETHEUS_URL", s["prometheus_url"])
 

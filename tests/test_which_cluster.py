@@ -14,7 +14,7 @@ import pytest
 from backend.harness import kube
 from sniffdog import connect, connect_cli, tui
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(connect.__file__).resolve().parents[1]  # the Sniffdog being tested, for the child processes too
 ASK = "from backend.harness import kube; print(kube.api_client().configuration.host)"
 START = "from sniffdog import connect; connect.apply_saved(); connect.stay_on_this_cluster(); " + ASK
 
@@ -147,3 +147,89 @@ def test_a_cluster_added_by_a_cloud_cli_is_the_one_used(machine, monkeypatch):
     connect_cli._fetch_cloud(con, NS(command=["aws"], cloud="aws", name="eks"))
     assert kube.api_client().configuration.host == "https://new-eks"
     monkeypatch.undo()
+
+
+# ── a name and its file always go together ───────────────────────────────────
+
+def test_another_terminals_choice_does_not_mix_with_this_sessions(machine):
+    """This session shows "b" of the default file; another terminal picks the other file's "b". One name, two clusters."""
+    connect.choose("b", machine.default)
+    machine.ask(f"from sniffdog import connect; connect.choose('b', {machine.other!r})", machine.shell)
+    got = machine.everywhere()
+    assert got["home"] == got["chat"] == "default-b" and got["next time"] == "other-b"
+
+
+def test_a_context_the_person_names_is_not_looked_up_in_a_saved_file(machine):
+    connect.save(kube_context="c", kubeconfig=machine.other)
+    assert machine.ask(START, {**machine.shell, "SNIFFDOG_KUBE_CONTEXT": "b"}) == "default-b"
+
+
+def test_when_the_chosen_file_is_gone_nothing_else_is_used_and_it_says_so(machine):
+    connect.save(kube_context="c", kubeconfig=machine.other)
+    os.remove(machine.other)
+    said = machine.ask("from sniffdog import connect; connect.apply_saved(); connect.stay_on_this_cluster()\n"
+                       "from backend.harness import kube\n"
+                       "try:\n  print(kube.api_client().configuration.host)\n"
+                       "except Exception as e:\n  print(*kube.explain(e))", machine.shell)
+    assert "other.yaml" in said and "sniffdog connect" in said and "default" not in said
+
+
+def test_a_choice_already_saved_elsewhere_is_still_taken_over(machine):
+    connect.stay_on_this_cluster()
+    machine.ask(f"from sniffdog import connect; connect.choose('b', {machine.default!r})", machine.shell)
+    machine.choose("b", machine.default)  # the same choice again, now from the home screen
+    all_on(machine, "default-b")
+
+
+def test_an_approved_test_runs_on_the_cluster_the_server_works_with(machine, monkeypatch, tmp_path):
+    from sniffdog import ask_person
+
+    seen = {}
+
+    def popen(cmd, env=None, **k):
+        seen.update(env)
+        return NS(_handle=0, pid=1)
+
+    real = subprocess.Popen
+    monkeypatch.setattr(ask_person.subprocess, "Popen", popen)
+    monkeypatch.setattr(ask_person, "_free_of_the_client", lambda h: True)
+    monkeypatch.setattr(ask_person, "_log_path", lambda sid: tmp_path / "logs" / f"{sid}.log")
+    connect.save(kube_context="c", kubeconfig=machine.other)  # chosen in a terminal after this server started on "a"
+    ask_person.spawn("sub_0123456789ab")
+    monkeypatch.setattr(ask_person.subprocess, "Popen", real)
+    assert machine.ask(START, seen) == "default-a"
+
+
+@pytest.mark.parametrize("writes_to", ["other", "default"])
+def test_a_cloud_cli_may_write_to_either_file(machine, monkeypatch, writes_to):
+    connect.choose("c", machine.other)
+
+    def cloud(cmd, **k):
+        if writes_to == "other":
+            kubeconfig(Path(machine.other), "aks", b="other-b", c="other-c", aks="new-aks")
+        else:
+            kubeconfig(Path(machine.default), "aks", a="default-a", b="default-b", aks="new-aks")
+        return NS(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(connect_cli.subprocess, "run", cloud)
+    monkeypatch.setattr(kube, "cluster_status", lambda *a, **k: kube.ClusterStatus(True, version="v1"))
+    connect_cli._fetch_cloud(NS(print=lambda *a, **k: None), NS(command=["az"], cloud="aks", name="aks"))
+    monkeypatch.setattr(connect_cli.subprocess, "run", subprocess.Popen)
+    assert kube.api_client().configuration.host == "https://new-aks"
+
+
+def test_a_cloud_cli_that_changes_no_context_moves_nobody(machine, monkeypatch):
+    connect.choose("c", machine.other)
+    monkeypatch.setattr(connect_cli.subprocess, "run", lambda *a, **k: NS(returncode=0, stdout="", stderr=""))
+    said = connect_cli._fetch_cloud(NS(print=lambda *a, **k: None), NS(command=["az"], cloud="aks", name="aks"))
+    assert "sniffdog connect" in said and kube.api_client().configuration.host == "https://other-c"
+
+
+def test_with_several_files_the_saved_name_is_used_only_for_the_saved_cluster(machine, tmp_path):
+    zero = kubeconfig(tmp_path / "zero.yaml", "b", b="zero-b")
+    connect.save(kube_context="b", kubeconfig=machine.other)
+    both = {**machine.shell, "KUBECONFIG": os.pathsep.join([zero, machine.other])}
+    assert machine.ask("from sniffdog import connect; connect.apply_saved(); import os; print(os.getenv('SNIFFDOG_KUBE_CONTEXT'))",
+                       both) == "None"
+    first = {**machine.shell, "KUBECONFIG": os.pathsep.join([machine.other, zero])}
+    assert machine.ask(START, first) == "other-b"

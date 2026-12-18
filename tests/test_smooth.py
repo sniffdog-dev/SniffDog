@@ -223,7 +223,7 @@ def test_starting_does_not_load_what_only_some_commands_need():
 
     heavy = ("httpx", "pydantic", "kubernetes", "langchain_core", "textual", "prompt_toolkit", "markdown_it")
     code = f"import sys, sniffdog.cli; print([m for m in {heavy!r} if m in sys.modules])"
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=Path(__file__).parents[1])
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=Path(cli.__file__).parents[1])
     assert out.stdout.strip() == "[]", out.stdout + out.stderr[-500:]
 
 
@@ -357,7 +357,7 @@ def test_in_a_real_terminal(tmp_path):
     from pathlib import Path
 
     (tmp_path / "chat.py").write_text(IN_A_TERMINAL, encoding="utf-8")
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1]), "TERM": "xterm", "PROMPT_TOOLKIT_NO_CPR": "1"}
+    env = {**os.environ, "PYTHONPATH": str(Path(cli.__file__).parents[1]), "TERM": "xterm", "PROMPT_TOOLKIT_NO_CPR": "1"}
     pid, fd = pty.fork()
     if pid == 0:
         os.execve(sys.executable, [sys.executable, str(tmp_path / "chat.py"), str(tmp_path)], env)
