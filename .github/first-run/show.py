@@ -82,12 +82,7 @@ def session() -> None:
     import pexpect
 
     if os.environ.get("FROM") == "release":
-        shell("curl -fsSL https://sniffdog.dev/install.sh | sh")
-        child = start("curl -fsSL https://sniffdog.dev/install.sh | sh")
-        wait(child, [pexpect.EOF], 300)
         os.environ["PATH"] = f"{Path.home()}/.local/bin:{Path.home()}/.sniffdog/bin:" + os.environ["PATH"]
-        time.sleep(1.5)
-        sys.stdout.write("\033[2J\033[H")
 
     shell("sniffdog")
     child = start("sniffdog")

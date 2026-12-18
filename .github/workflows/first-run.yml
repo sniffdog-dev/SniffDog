@@ -59,6 +59,7 @@ jobs:
         env: {TERM: xterm-256color, COLORTERM: truecolor, PROMPT_TOOLKIT_NO_CPR: "1"}
         run: |
           mkdir -p "$OUT"
+          [ "$FROM" != release ] || curl -fsSL https://sniffdog.dev/install.sh | sh  # the live installer, before the recording
           script -qec "stty cols 104 rows 34; asciinema rec --quiet --overwrite --cols 104 --rows 34 -c 'python .github/first-run/show.py' '$OUT/full.cast'" /dev/null
           test ! -f "$OUT/failed.txt"
       - name: what it ended with
