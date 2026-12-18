@@ -65,6 +65,7 @@ class Snapshot:
     version: str = ""  # the API server's, e.g. "v1.33.2"
     health: dict[str, str] = field(default_factory=dict)  # /readyz?verbose, per check: "ok" or what it said
 
+    memo: dict = field(default_factory=dict, repr=False, compare=False)  # work that several checks share
     _events: tuple | None = field(default=None, repr=False, compare=False)  # (the list it was made from, index)
 
     def events_by_name(self) -> dict[str, list[tuple[float, dict]]]:

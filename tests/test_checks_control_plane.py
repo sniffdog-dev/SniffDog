@@ -260,7 +260,8 @@ def test_slow_webhook_is_named_with_its_timeout():
     [f] = found(cp.admission_webhook_slow, s)
     assert f.severity == "at_risk" and "slow.example.io" in f.title and "10s" in " ".join(f.evidence)
     s.metrics["webhook_p99"] = [vec(9.8, name="slow.example.io")]
-    assert found(cp.admission_webhook_slow, s)[0].severity == "broken"  # failurePolicy Fail and nearly at the timeout
+    [f] = found(cp.admission_webhook_slow, s)  # nearly at the timeout: still only slow, p99 does not say "rejected"
+    assert f.severity == "at_risk" and "rejected" not in f.cause
     s.metrics["webhook_p99"] = [vec(0.4, name="slow.example.io")]
     assert found(cp.admission_webhook_slow, s) == [] and found(cp.admission_webhook_slow, snap()) == []
 
@@ -661,7 +662,9 @@ def test_crash_looping_apiserver_and_oom_etcd():
         and "kube-apiserver" in f.title
         and "CrashLoopBackOff" in " ".join(f.evidence + [f.title])
     )
-    oom = static_pod("etcd", restarts=5, finished_ago=100, exit_code=137, exit_reason="OOMKilled")
+    oom = static_pod(
+        "etcd", restarts=5, finished_ago=100, exit_code=137, exit_reason="OOMKilled", ready=False, ready_since=60
+    )
     [f] = found(cp.control_plane_pod_restarting, snap(pods=[oom]))
     assert "OOMKilled" in f.title + f.cause and "memory" in f.cause
 
@@ -761,3 +764,176 @@ def test_an_ordinary_busy_cluster_has_no_event_storm():
     assert found(cp.event_storm, snap(events=slow_loop)) == []
     assert found(cp.event_storm, snap(events=[{}, {"involvedObject": None, "count": None}])) == []
     assert found(cp.event_storm, snap()) == []
+
+
+# ── review fixes ─────────────────────────────────────────────────────────────
+
+
+def node(name_, ready="True"):
+    return {
+        "metadata": {"name": name_},
+        "status": {"conditions": [{"type": "Ready", "status": ready, "lastTransitionTime": iso(7200)}]},
+    }
+
+
+def test_ready_control_plane_pods_are_not_a_loop_because_of_a_lifetime_restart_count():
+    """minikube started four times, kubeadm after reboots: every control-plane pod has restarts, ended minutes ago,
+    and is Ready now. Nothing repeats, so nothing is wrong."""
+    pods = [
+        static_pod(c, "minikube", restarts=4, finished_ago=120, exit_code=255, exit_reason="Unknown")
+        for c in ("etcd", "kube-apiserver", "kube-scheduler", "kube-controller-manager")
+    ]
+    assert found(cp.control_plane_pod_restarting, snap(pods=pods, nodes=[node("minikube")])) == []
+
+
+def test_restarts_that_repeat_are_a_loop_when_not_ready_or_when_the_kubelet_keeps_killing_it():
+    unready = static_pod("etcd", "cp1", restarts=4, finished_ago=120, ready=False, ready_since=60)
+    [f] = found(cp.control_plane_pod_restarting, snap(pods=[unready]))
+    assert f.severity == "broken" and "etcd" in f.title
+    ready_but_killed = static_pod("etcd", "cp1", restarts=4, finished_ago=120)
+    one_event = [pod_event(ready_but_killed, "Killing", "Container etcd failed liveness probe, will be restarted")]
+    one_event[0]["count"] = 1
+    assert found(cp.control_plane_pod_restarting, snap(pods=[ready_but_killed], events=one_event)) == []
+    many = [pod_event(ready_but_killed, "Killing", "Container etcd failed liveness probe, will be restarted")]
+    assert len(found(cp.control_plane_pod_restarting, snap(pods=[ready_but_killed], events=many))) == 1
+
+
+def test_control_plane_pods_of_a_node_that_is_down_are_the_nodes_areas_business():
+    down = [static_pod(c, "cp3", ready=False, ready_since=7200) for c in ("etcd", "kube-apiserver")]
+    nodes = [node("cp1"), node("cp3", "Unknown")]
+    assert found(cp.control_plane_pod_restarting, snap(pods=down, nodes=nodes)) == []
+    [f] = found(cp.control_plane_pod_restarting, snap(pods=down, nodes=[node("cp1"), node("cp3")]))
+    assert f.severity == "broken"
+
+
+def cert_manager_hook(**kw):
+    return hook(
+        "webhook.cert-manager.io",
+        "cert-manager",
+        "cert-manager-webhook",
+        timeout=30,
+        groups=["cert-manager.io", "acme.cert-manager.io"],
+        resources=["*/*"],
+        **kw,
+    )
+
+
+def test_a_webhook_on_its_own_api_groups_is_not_described_as_everything():
+    s = webhook_snap(
+        vwc=[config("cert-manager-webhook", [cert_manager_hook()])],
+        services=[svc("cert-manager", "cert-manager-webhook", {"app": "webhook"})],
+        slices=[eslice("cert-manager", "cert-manager-webhook", [False])],
+        nss=namespaces("default", "kube-system", "cert-manager"),
+    )
+    [f] = found(cp.admission_webhook_unreachable, s)
+    text = " ".join([f.title, f.cause, f.next_step, *f.evidence])
+    assert f.severity == "broken" and "cert-manager.io" in text and "acme.cert-manager.io" in text
+    assert "all resources in cert-manager.io" in text and "of all resources in every" not in text
+    assert "extension-apiserver-authentication" not in text and "own namespace" not in text.lower()
+    assert "deadlock" not in text.lower() and "delete" not in f.next_step.lower()
+
+
+def test_resource_names_only_count_in_their_own_group():
+    apps_pods = webhook_snap(
+        vwc=[config("c", [hook(groups=["apps"], resources=["pods"])])],
+        services=[svc("gatekeeper-system", "gatekeeper-webhook-service", {"a": "b"})],
+        slices=[eslice("gatekeeper-system", "gatekeeper-webhook-service", [False])],
+    )
+    [f] = found(cp.admission_webhook_unreachable, apps_pods)
+    assert "deadlock" not in f.cause.lower() and "own namespace" not in f.cause.lower()
+    core_pods = webhook_snap(
+        vwc=[config("c", [hook(groups=[""], resources=["pods"])])],
+        services=[svc("gatekeeper-system", "gatekeeper-webhook-service", {"a": "b"})],
+        slices=[eslice("gatekeeper-system", "gatekeeper-webhook-service", [False])],
+    )
+    [f] = found(cp.admission_webhook_unreachable, core_pods)
+    assert "deadlock" in f.cause.lower() and "own namespace" in f.cause.lower()
+
+
+def test_no_self_deadlock_claim_when_the_webhook_has_an_object_selector_or_match_conditions():
+    for extra in (
+        {"objectSelector": {"matchLabels": {"policy": "on"}}},
+        {"matchConditions": [{"name": "x", "expression": "true"}]},
+    ):
+        s = webhook_snap(
+            vwc=[config("c", [hook(extra=extra)])],
+            services=[svc("gatekeeper-system", "gatekeeper-webhook-service", {"a": "b"})],
+            slices=[eslice("gatekeeper-system", "gatekeeper-webhook-service", [False])],
+        )
+        [f] = found(cp.admission_webhook_unreachable, s)
+        assert "deadlock" not in f.cause.lower() and "own namespace" not in f.cause.lower()
+        assert any("objectSelector" in e or "matchConditions" in e for e in f.evidence)
+
+
+def test_etcd_at_80_percent_is_not_about_to_go_read_only():
+    [f] = found(cp.etcd_space_low, snap(metrics={"etcd_db_used": [vec(0.82)]}))
+    assert "about to" not in f.title and "82%" in f.title and "read-only" in f.cause
+
+
+def test_the_apiservice_command_only_selects_endpointslices_by_the_service_name_label():
+    api = apiservice("v1beta1.metrics.k8s.io")
+    [f] = found(cp.apiservice_unavailable, snap(apiservices=[api]))
+    assert "pods,endpointslices" not in f.command and "kubernetes.io/service-name" in f.command
+    assert f.command.split()[3:5] == ["get", "endpointslices"]
+    s = snap(apiservices=[api], services=[svc("kube-system", "metrics-server", {"k8s-app": "metrics-server"})])
+    [f] = found(cp.apiservice_unavailable, s)
+    assert f.command == "kubectl -n kube-system get pods -l k8s-app=metrics-server"
+
+
+def test_a_count_from_weeks_ago_is_not_an_event_storm_of_the_last_hour():
+    old_loop = storm_event("web-0", 1, 20000, span=10 * DAY)
+    assert found(cp.event_storm, snap(events=[old_loop])) == []
+    # the same count, spread over the last half hour, is one; and the title says it is an estimate for the hour
+    [f] = found(cp.event_storm, snap(events=[storm_event("web-0", 1, 4000, span=1800)]))
+    assert "4000 in the last hour" in f.title
+    [f] = found(cp.event_storm, snap(events=[storm_event("web-0", 1, 20000, span=7200)]))
+    assert "about 1000" in f.title and "in the last hour" in f.title
+
+
+def test_findings_say_whose_they_are_and_what_they_cover():
+    etcd = static_pod("etcd", "cp1", restarts=9, waiting="CrashLoopBackOff", finished_ago=30)
+    api = static_pod("kube-apiserver", "cp1", restarts=9, waiting="CrashLoopBackOff", finished_ago=30)
+    [f] = found(cp.control_plane_pod_restarting, snap(pods=[etcd, api]))
+    assert f.covers == {"kube-system/pod/etcd-cp1", "kube-system/pod/kube-apiserver-cp1"} and f.namespaces == []
+    assert (
+        cp.control_plane_pod_restarting.__name__ in base_checks()
+        and base_checks()["control_plane_pod_restarting"].rank == 10
+    )
+    ns = terminating("team-a", [], ago=3600)
+    [f] = found(cp.namespace_stuck_terminating, snap(namespaces=[ns]))
+    assert f.namespaces == ["team-a"]
+    [f] = found(cp.event_storm, snap(events=[storm_event("web-0", 1, 4000, span=1800)]))
+    assert f.namespaces == ["prod"] and f.covers == {"prod/pod/web-0"}
+
+
+def base_checks():
+    from backend.harness.checks import base
+
+    return {c.name: c for c in base._CHECKS.values() if c.fn.__module__ == cp.__name__}
+
+
+def test_an_apiservice_whose_pods_cannot_pull_follows_from_the_pull_finding():
+    """metrics-server's image is refused: one cause. The APIService finding covers the pods behind its Service and
+    ranks below the image-pull finding, so the report holds one broken finding that lists the APIService under it."""
+    from backend.harness.checks import base
+
+    ms = pod("kube-system", "metrics-server-1", {"k8s-app": "metrics-server"}, ready=False, phase="Pending")
+    ms["spec"] = {"containers": [{"name": "c", "image": "registry.corp/ms:1"}]}
+    ms["status"]["containerStatuses"] = [
+        {
+            "name": "c",
+            "state": {"waiting": {"reason": "ImagePullBackOff", "message": "unauthorized: authentication required"}},
+        }
+    ]
+    s = snap(
+        pods=[ms],
+        services=[svc("kube-system", "metrics-server", {"k8s-app": "metrics-server"})],
+        apiservices=[apiservice("v1beta1.metrics.k8s.io")],
+        serviceaccounts=[],
+        events=[],
+    )
+    [api] = found(cp.apiservice_unavailable, s)
+    assert api.covers == {"kube-system/pod/metrics-server-1"} and base_checks()["apiservice_unavailable"].rank == 60
+    report = base.run(s, only=["access", "control_plane"])
+    assert [f.check for f in report.findings] == ["image_pull_denied"]
+    assert [a["check"] for a in report.findings[0].also] == ["apiservice_unavailable"]

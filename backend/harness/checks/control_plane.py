@@ -11,6 +11,7 @@ When the API server or etcd is down there is nothing to read: these checks work 
 
 from __future__ import annotations
 
+import re
 
 from ..casualties import ts
 from .base import (
@@ -38,21 +39,16 @@ WEBHOOK_KINDS = (
     ("validatingwebhookconfigurations", "validatingwebhookconfiguration"),
     ("mutatingwebhookconfigurations", "mutatingwebhookconfiguration"),
 )
+# the API group each built-in resource lives in: a rule on "pods" in group "apps" is not a rule on Pods
+BUILTIN_GROUP = {
+    "pods": "", "configmaps": "", "services": "", "serviceaccounts": "", "endpoints": "", "secrets": "",
+    "namespaces": "", "nodes": "", "persistentvolumeclaims": "",
+    "leases": "coordination.k8s.io", "endpointslices": "discovery.k8s.io",
+    "deployments": "apps", "replicasets": "apps", "daemonsets": "apps", "statefulsets": "apps", "jobs": "batch",
+}  # fmt: skip
 # what kube-system and the controllers depend on writing: a webhook on these in kube-system can stall recovery
-SYSTEM_RESOURCES = {
-    "pods",
-    "configmaps",
-    "leases",
-    "endpoints",
-    "endpointslices",
-    "services",
-    "serviceaccounts",
-    "deployments",
-    "replicasets",
-    "daemonsets",
-    "statefulsets",
-    "secrets",
-}
+SYSTEM_RESOURCES = {"pods", "configmaps", "leases", "endpoints", "endpointslices", "services", "serviceaccounts",
+                    "deployments", "replicasets", "daemonsets", "statefulsets", "secrets"}  # fmt: skip
 BROAD_RESOURCES = SYSTEM_RESOURCES | {"jobs", "namespaces", "nodes", "persistentvolumeclaims"}
 WRITE_OPS = ("CREATE", "UPDATE", "DELETE", "CONNECT")
 
@@ -104,26 +100,51 @@ def _namespace_labels(snap: Snapshot, *extra: str) -> dict[str, dict]:
     return out
 
 
-def _rule_sets(hook: dict) -> tuple[set[str], set[str]]:
-    """(operations, resources) a webhook's rules ask for; "*" is expanded for operations and kept for resources."""
+def _rule_sets(hook: dict) -> tuple[set[str], list[tuple[str, str]]]:
+    """(operations, (apiGroup, resource) pairs) a webhook's rules ask for; "*" is expanded for operations."""
     ops: set[str] = set()
-    res: set[str] = set()
+    pairs: list[tuple[str, str]] = []
     for r in hook.get("rules") or []:
         for o in r.get("operations") or []:
             ops |= set(WRITE_OPS) if o == "*" else {o}
-        res |= {x for x in r.get("resources") or [] if x}
-    return ops, res
+        for g in r.get("apiGroups") or ["*"]:
+            for x in r.get("resources") or []:
+                if x and (g, x) not in pairs:
+                    pairs.append((g, x))
+    return ops, pairs
 
 
-def _everything(res: set[str]) -> bool:
-    return "*" in res or "*/*" in res
+def _everything(pairs) -> bool:
+    return any(g == "*" and r in ("*", "*/*") for g, r in pairs)
+
+
+def _hits(pairs, resource: str) -> bool:
+    """Whether the rules include a built-in resource, in its real API group."""
+    group = BUILTIN_GROUP.get(resource, "")
+    return any(g in ("*", group) and r in ("*", "*/*", resource) for g, r in pairs)
+
+
+def _describe(pairs) -> str:
+    if _everything(pairs):
+        return "all resources"
+    whole = list(dict.fromkeys(g or "core" for g, r in pairs if r in ("*", "*/*")))
+    named = [r if g in ("*", "") else f"{r}.{g}" for g, r in pairs if r not in ("*", "*/*")]
+    named = list(dict.fromkeys(named))
+    parts = ([f"all resources in {', '.join(whole)}"] if whole else []) + named[:6]
+    return ", ".join(parts) + (f" and {len(named) - 6} more" if len(named) > 6 else "")
+
+
+def _pods_behind(snap: Snapshot, svc: dict) -> list[dict]:
+    selector = spec(svc).get("selector")
+    if not selector:
+        return []
+    return [p for p in snap.get("pods") if namespace(p) == namespace(svc) and selects(selector, meta(p).get("labels"))]
 
 
 def _service_pods(snap: Snapshot, svc: dict) -> str:
-    selector = spec(svc).get("selector")
-    if not selector:
+    if not spec(svc).get("selector"):
         return ""
-    pods = [p for p in snap.get("pods") if namespace(p) == namespace(svc) and selects(selector, meta(p).get("labels"))]
+    pods = _pods_behind(snap, svc)
     return (
         f"{sum(1 for p in pods if ready(p))} of {len(pods)} pods behind it are ready"
         if pods
@@ -208,15 +229,16 @@ def _bad_webhooks(snap: Snapshot) -> list[dict]:
         words, matched = _where(snap, scope, g["ns"])
         if not matched:
             continue  # its namespaceSelector matches no namespace here: it blocks nothing
-        ops, res = set(), set()
+        ops: set[str] = set()
+        pairs: list[tuple[str, str]] = []
         for h in scope:
             o, r = _rule_sets(h)
             ops |= o
-            res |= r
-        if not ops and not res:
+            pairs += [x for x in r if x not in pairs]
+        if not ops and not pairs:
             continue
         out.append(
-            {**g, "fail": bool(fail), "scope": scope, "where": words, "matched": matched, "ops": ops, "res": res}
+            {**g, "fail": bool(fail), "scope": scope, "where": words, "matched": matched, "ops": ops, "pairs": pairs}
         )
     return out
 
@@ -226,12 +248,8 @@ def admission_webhook_unreachable(snap: Snapshot):
     """A webhook whose Service is gone or has nobody behind it: with failurePolicy Fail every matching write fails."""
     for g in _bad_webhooks(snap):
         ops = ", ".join(o for o in WRITE_OPS if o in g["ops"]) or "requests"
-        res = g["res"]
-        what = (
-            "all resources"
-            if _everything(res)
-            else ", ".join(sorted(res)[:6]) + (f" and {len(res) - 6} more" if len(res) > 6 else "")
-        )
+        pairs = g["pairs"]
+        what = _describe(pairs)
         hooks = g["scope"]
         names = [h.get("name") or "?" for h in hooks]
         label = names[0] + (f" and {len(names) - 1} more" if len(names) > 1 else "")
@@ -242,9 +260,12 @@ def admission_webhook_unreachable(snap: Snapshot):
         pods = _service_pods(
             snap, next((s for s in snap.get("services") if namespace(s) == g["ns"] and name(s) == g["svc"]), {})
         )
-        broad = _everything(res) or bool(res & BROAD_RESOURCES)
-        own_ns = g["ns"] in g["matched"] and (_everything(res) or "pods" in res) and "CREATE" in g["ops"]
-        system = "kube-system" in g["matched"] and (_everything(res) or bool(res & SYSTEM_RESOURCES))
+        everything = _everything(pairs)
+        broad = everything or any(_hits(pairs, r) for r in BROAD_RESOURCES)
+        narrowed = any(h.get("objectSelector") or h.get("matchConditions") for h in hooks)
+        # a selector may exclude exactly what it needs: then we cannot say it deadlocks itself
+        own_ns = not narrowed and g["ns"] in g["matched"] and _hits(pairs, "pods") and "CREATE" in g["ops"]
+        system = not narrowed and "kube-system" in g["matched"] and any(_hits(pairs, r) for r in SYSTEM_RESOURCES)
         if g["fail"]:
             severity = "broken"
             title = f"Admission webhook {label} blocks writes: its Service {svc} {g['problem']}"
@@ -279,18 +300,20 @@ def admission_webhook_unreachable(snap: Snapshot):
             evidence.append("webhooks: " + ", ".join(names[:4]))
         if any(h.get("objectSelector") or h.get("matchConditions") for h in hooks):
             evidence.append("only objects matching its objectSelector or matchConditions are affected")
+        command = f"kubectl -n {g['ns']} get endpointslices -l kubernetes.io/service-name={g['svc']}"
         if g["problem"] == "does not exist":
             step = (
                 f"Recreate Service {svc}, or delete {g['kind']} {g['cfg']} if the software behind it was removed; "
                 "webhook configurations are exempt from webhooks, so deleting it works even when writes fail."
             )
             command = f"kubectl get {g['kind']} {g['cfg']} -o yaml"
-        else:
+        elif everything or system or own_ns or broad:
             step = (
                 f"Bring the pods behind {svc} back; if writes are already failing and they cannot start, delete "
                 f"or disable {g['kind']} {g['cfg']} first (webhook configurations are exempt from webhooks)."
             )
-            command = f"kubectl -n {g['ns']} get endpointslices -l kubernetes.io/service-name={g['svc']}"
+        else:
+            step = f"Bring the pods behind {svc} back; writes to {what} wait on it until then."
         yield Finding(
             "admission_webhook_unreachable",
             AREA,
@@ -323,19 +346,20 @@ def admission_webhook_slow(snap: Snapshot):
         return
     slow.sort(key=lambda x: -x[1] / x[2])
     hook, v, timeout, policy = slow[0]
-    broken = any(p == "Fail" and v2 >= 0.9 * t for _, v2, t, p in slow)
+    near = any(v2 >= 0.9 * t for _, v2, t, _p in slow)
     more = f" and {len(slow) - 1} more" if len(slow) > 1 else ""
     yield Finding(
         "admission_webhook_slow",
         AREA,
-        "broken" if broken else "at_risk",
+        "at_risk",
         f"webhook/{hook}",
         f"Admission webhook {hook}{more} is slow: p99 {_dur(v)} of a {_dur(timeout)} timeout",
-        "Every write it matches waits for it. "
+        "Every write it matches waits for it, and 1 in 100 of them takes this long or longer. "
         + (
-            "Near the timeout, with failurePolicy Fail, some writes are being " "rejected."
-            if broken
-            else "Close to the timeout, a busy moment " "turns these into failed or retried writes."
+            "That is close to the timeout, so a slower moment pushes requests over it and failurePolicy decides "
+            "what happens to them."
+            if near
+            else "Under load that grows, and slow webhooks slow every controller that writes."
         ),
         "Look at the webhook's own pods (CPU, its backend calls); raise nothing until you know why it is slow.",
         "",
@@ -369,7 +393,7 @@ def _hpa_wants(hpa: dict) -> set[str]:
     return out
 
 
-@check(AREA, needs=("apiservices",))
+@check(AREA, needs=("apiservices",), rank=60)
 def apiservice_unavailable(snap: Snapshot):
     """An aggregated API (metrics-server and others) that the API server cannot reach."""
     groups: dict[tuple[str, str], list[dict]] = {}
@@ -392,6 +416,15 @@ def apiservice_unavailable(snap: Snapshot):
         if not stops:
             stops.append(f"everything served under {', '.join(sorted(apis))}")
         wanting = sum(1 for h in snap.get("horizontalpodautoscalers") if _hpa_wants(h) & apis)
+        service = next((x for x in snap.get("services") if namespace(x) == ns and name(x) == svc), {})
+        behind = _pods_behind(snap, service)
+        covers = {f"{ns}/pod/{name(p)}" for p in behind if not ready(p)}
+        selector = spec(service).get("selector") or {}
+        command = (
+            f"kubectl -n {ns} get pods -l " + ",".join(f"{k}={v}" for k, v in selector.items())
+            if selector and all(isinstance(v, str) and re.fullmatch(r"[\w.\-/]+", v) for v in selector.values())
+            else f"kubectl -n {ns} get endpointslices -l kubernetes.io/service-name={svc}"
+        )
         conds = [condition(a, "Available") for a in items]
         reason = conds[0].get("reason") or ""
         why = APISERVICE_CAUSES.get(reason)
@@ -420,7 +453,7 @@ def apiservice_unavailable(snap: Snapshot):
             title,
             cause,
             f"Get {svc} in {ns} serving again: check its pods and logs, and that the API server can reach them.",
-            f"kubectl -n {ns} get pods,endpointslices -l kubernetes.io/service-name={svc}",
+            command,
             [
                 _cut(
                     f"{name(a)}: {condition(a, 'Available').get('reason')}: "
@@ -429,6 +462,7 @@ def apiservice_unavailable(snap: Snapshot):
                 for a in items[:5]
             ],
             affects=wanting,
+            covers=covers,
         )
 
 
@@ -576,14 +610,13 @@ def etcd_space_low(snap: Snapshot):
     yield Finding(
         "etcd_space_low",
         AREA,
-        "broken" if v >= 0.99 else "at_risk",
+        "broken" if v >= 1.0 else "at_risk",
         "etcd/space",
-        f"etcd is {_pct(v)} full"
-        + (": the cluster is about to go read-only" if v < 0.99 else ": it is out of space and refuses writes"),
+        f"etcd's database is {_pct(v)} of its size limit" if v < 1.0 else "etcd is out of space and refuses writes",
         "At 100% of its quota etcd raises an alarm and goes read-only: nothing in the cluster can be created or "
-        "changed "
-        "until space is freed. Usually one resource type has far too many objects, or old revisions were never "
-        "compacted." + (f" The largest is {top[0][0]}." if top else ""),
+        "changed until space is freed (the size counts free pages too, so a defragmentation can win some back). "
+        "Usually one resource type has far too many objects, or old revisions were never compacted."
+        + (f" The largest is {top[0][0]}." if top else ""),
         "Find what fills it (object counts per resource), delete the excess, then compact and defragment etcd.",
         "",
         evidence,
@@ -644,23 +677,45 @@ def _probe_words(pod: dict, container: str) -> str:
     )
 
 
+def _killed_by_probe(snap: Snapshot, pod: dict) -> list[dict]:
+    """Liveness-probe kills of this pod in the last 30 minutes."""
+    return [
+        e
+        for e in events_about(
+            snap, kind="Pod", name=name(pod), namespace=namespace(pod), reasons=("Unhealthy", "Killing"), within=1800
+        )
+        if "liveness" in (e.get("message") or "").lower()
+    ]
+
+
 def _trouble(snap: Snapshot, pod: dict) -> dict | None:
-    """What is wrong with one control-plane pod: a restart loop now, or not ready for a while."""
+    """What is wrong with one control-plane pod: a restart loop now, or not ready for a while.
+
+    A restart count alone says nothing: minikube and rebooted kubeadm nodes have them on healthy pods. It is a loop when
+    the kubelet is backing off (CrashLoopBackOff), or the pod is not Ready after restarting minutes ago, or the kubelet
+    is seen killing it again and again for failing its liveness probe."""
     for cs in status(pod).get("containerStatuses") or []:
         waiting = (cs.get("state") or {}).get("waiting") or {}
         last = (cs.get("lastState") or {}).get("terminated") or {}
         finished = ts(last.get("finishedAt"))
         restarts = cs.get("restartCount") or 0
         recent = finished is not None and snap.now - finished <= 1800
-        if waiting.get("reason") == "CrashLoopBackOff" or (restarts >= 3 and recent):
-            return {
-                "kind": "loop",
-                "container": cs.get("name") or "",
-                "restarts": restarts,
-                "last": last,
-                "finished": finished,
-                "waiting": waiting.get("reason") or "",
-            }
+        if waiting.get("reason") != "CrashLoopBackOff":
+            if restarts < 3 or not recent:
+                continue
+            state = condition(pod, "Ready").get("status")
+            if state == "True" and sum(e.get("count") or 1 for e in _killed_by_probe(snap, pod)) < 2:
+                continue  # healthy now, and nothing says the kubelet keeps killing it
+            if state not in ("True", "False"):
+                continue  # no Ready condition yet: unknown, not a loop
+        return {
+            "kind": "loop",
+            "container": cs.get("name") or "",
+            "restarts": restarts,
+            "last": last,
+            "finished": finished,
+            "waiting": waiting.get("reason") or "",
+        }
     rdy = condition(pod, "Ready")
     if rdy.get("status") == "False" and not meta(pod).get("deletionTimestamp"):
         since = ts(rdy.get("lastTransitionTime"))
@@ -669,13 +724,21 @@ def _trouble(snap: Snapshot, pod: dict) -> dict | None:
     return None
 
 
-@check(AREA, needs=("pods",))
+@check(AREA, needs=("pods",), rank=10)
 def control_plane_pod_restarting(snap: Snapshot):
     """etcd, the API server, the scheduler or the controller manager restarting in a loop or not ready. Only
     self-managed clusters show these pods; on a managed control plane there is nothing to see here."""
     by_node: dict[str, list[tuple[str, dict, dict]]] = {}
+    down = {
+        name(n) for n in snap.get("nodes") if condition(n, "Ready").get("status") in ("False", "Unknown")
+    }  # their pods are the nodes area's findings, not a control-plane fault
+    node_pods: dict[str, list[tuple[str, dict, dict]]] = {}
     for p in snap.get("pods"):
         comp = _component(p)
+        if comp:
+            node_pods.setdefault(spec(p).get("nodeName") or name(p), []).append((comp, p, {}))
+        if comp and spec(p).get("nodeName") in down:
+            continue
         trouble = _trouble(snap, p) if comp else None
         if trouble:
             by_node.setdefault(spec(p).get("nodeName") or name(p), []).append((comp, p, trouble))
@@ -699,13 +762,14 @@ def control_plane_pod_restarting(snap: Snapshot):
                 f"Read its log and probe: kubectl -n kube-system describe pod {pod_name}.",
                 f"kubectl -n kube-system describe pod {pod_name}",
                 ([f"also not ready: {', '.join(extra)}"] if extra else []),
+                covers={f"kube-system/pod/{name(x)}" for _, x, _ in items},
             )
             continue
         last, restarts = t["last"], t["restarts"]
         events = events_about(
             snap, kind="Pod", name=pod_name, namespace="kube-system", reasons=("Unhealthy", "Killing")
         )
-        liveness = [e for e in events if "liveness" in (e.get("message") or "").lower()]
+        liveness = [e for e in events if "liveness" in (e.get("message") or "").lower()]  # newest first
         probe = _probe_words(pod, t["container"])
         evidence.append(
             f"restartCount {restarts}"
@@ -728,6 +792,14 @@ def control_plane_pod_restarting(snap: Snapshot):
                 evidence.append(f"etcd fsync p99 {_dur(max(fsync))}")
         if extra:
             evidence.append(f"also restarting: {', '.join(extra)}")
+        for c, x, _ in node_pods.get(node, []):  # healthy again, but it went down with it
+            if all(x is not y for _, y, _ in items):
+                for cs in status(x).get("containerStatuses") or []:
+                    end = ts(((cs.get("lastState") or {}).get("terminated") or {}).get("finishedAt"))
+                    if end is not None and snap.now - end <= 1800 and (cs.get("restartCount") or 0) >= 3:
+                        evidence.append(
+                            f"{c} restarted {_span(snap.now - end)} ago ({cs.get('restartCount')} restarts)"
+                        )
         if last.get("reason") == "OOMKilled":
             title = f"{comp} on {node} keeps getting OOMKilled ({restarts} restarts)"
             cause = (
@@ -765,6 +837,7 @@ def control_plane_pod_restarting(snap: Snapshot):
             step,
             f"kubectl -n kube-system logs {pod_name} --previous" + (f" -c {t['container']}" if t["container"] else ""),
             evidence[:5],
+            covers={f"kube-system/pod/{name(x)}" for _, x, _ in items},
         )
 
 
@@ -849,6 +922,7 @@ def namespace_stuck_terminating(snap: Snapshot):
             f"kubectl get namespace {names[0]} -o yaml",
             evidence[:5],
             affects=len(names) - 1,
+            namespaces=names,
         )
 
 
@@ -858,7 +932,7 @@ def namespace_stuck_terminating(snap: Snapshot):
 @check(AREA, needs=("events",))
 def event_storm(snap: Snapshot):
     """One object writing most of the cluster's events, fast: each distinct event is an object in etcd."""
-    total = 0
+    total = 0.0
     per: dict[tuple, dict] = {}
     for e in snap.get("events"):
         at = event_time(e)
@@ -868,17 +942,23 @@ def event_storm(snap: Snapshot):
         about = e.get("involvedObject") or e.get("regarding") or {}
         key = (about.get("kind") or "", about.get("namespace") or "", about.get("name") or "")
         first = ts(e.get("firstTimestamp")) or ts(e.get("eventTime")) or at or snap.now - 3600
-        d = per.setdefault(key, {"n": 0, "first": snap.now, "reasons": {}, "msg": {}})
+        scaled = bool(at and at - first > 3600)
+        if scaled:  # the count is for the event's whole life: take the share that falls in one hour
+            n = n * 3600 / (at - first)
+            first = at - 3600
+        d = per.setdefault(key, {"n": 0.0, "first": snap.now, "reasons": {}, "msg": {}, "scaled": False})
         d["n"] += n
+        d["scaled"] = d["scaled"] or scaled
         d["first"] = min(d["first"], first)
-        d["reasons"][e.get("reason") or "?"] = d["reasons"].get(e.get("reason") or "?", 0) + n
-        d["msg"].setdefault(e.get("reason") or "?", e.get("message") or e.get("note") or "")
+        reason = e.get("reason") or "?"
+        d["reasons"][reason] = d["reasons"].get(reason, 0) + n
+        d["msg"].setdefault(reason, e.get("message") or e.get("note") or "")
         total += n
     if not per or not total:
         return
     key = max(per, key=lambda k: per[k]["n"])
     d = per[key]
-    rate = d["n"] / max(60.0, snap.now - d["first"])
+    rate = d["n"] / min(3600.0, max(60.0, snap.now - d["first"]))
     if not key[2] or d["n"] < 1000 or d["n"] / total < 0.5 or rate < 0.5:
         return
     kind, ns, obj = key
@@ -889,7 +969,8 @@ def event_storm(snap: Snapshot):
         AREA,
         "at_risk" if d["n"] >= 10_000 else "notice",
         ref,
-        f"{ref} wrote {d['n'] / total * 100:.0f}% of the cluster's events ({d['n']} in the last hour)",
+        f"{ref} wrote {d['n'] / total * 100:.0f}% of the cluster's events "
+        f"({'about ' if d['scaled'] else ''}{d['n']:.0f} in the last hour)",
         f"Something keeps retrying a failing operation on it ({reason}); the events cost the API server and etcd "
         "writes, and hide other events.",
         "Fix or stop whatever fails on that object.",
@@ -898,5 +979,7 @@ def event_storm(snap: Snapshot):
             if ns
             else f"kubectl get events -A --field-selector involvedObject.name={obj}"
         ),
-        [_cut(f"{r}: {d['msg'][r]} (x{c})") for r, c in sorted(d["reasons"].items(), key=lambda kv: -kv[1])[:3]],
+        [_cut(f"{r}: {d['msg'][r]} (x{c:.0f})") for r, c in sorted(d["reasons"].items(), key=lambda kv: -kv[1])[:3]],
+        namespaces=[ns] if ns else [],
+        covers={f"{ns}/pod/{obj}"} if kind == "Pod" and ns else set(),
     )

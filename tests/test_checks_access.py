@@ -49,6 +49,19 @@ MhXq5dbQzoYuUNwf0pcdLw==
 -----END CERTIFICATE-----
 """
 
+PEM_WEEK = """-----BEGIN CERTIFICATE-----
+MIIBiTCCAS+gAwIBAgIUT/1EG5WGe1RpsZ0gaclMRNzQ64EwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPc25pZmZkb2ctdGVzdC1kMB4XDTI2MTIxODAwMDAwMFoXDTI2
+MTIyNTAwMDAwMFowGjEYMBYGA1UEAwwPc25pZmZkb2ctdGVzdC1kMFkwEwYHKoZI
+zj0CAQYIKoZIzj0DAQcDQgAE4PZ2wR57wjSzBmDaD2p29eHjw4FSqH5JaqZFnP0k
+/FeuD0AGApdjc66J1xxWFpZd1ZDtGn+4U7BmeWEfzB+on6NTMFEwHQYDVR0OBBYE
+FPz2DwiSpX2RxHtjMqszxhe7bLX1MB8GA1UdIwQYMBaAFPz2DwiSpX2RxHtjMqsz
+xhe7bLX1MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAKBo6NnC
+Nur5ymuJ3R8/5axef7kymMucDVcum+CNIfLUAiAVYLSw3Xd3kd316IJ7LV4AXI1a
+938saUK2reL12agWPg==
+-----END CERTIFICATE-----
+"""  # valid 2026-12-18 to 2026-12-25: seven days, like Knative's webhook certificates
+
 
 def iso(seconds_ago: float) -> str:
     return datetime.fromtimestamp(NOW - seconds_ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -446,7 +459,8 @@ def test_pending_kubelet_serving_requests_name_what_breaks():
     [f] = found(access.csr_pending, s)
     assert (
         f.severity == "broken"
-        and "2 kubelet serving" in f.title
+        and "2 nodes" in f.title
+        and "serving certificate" in f.title
         and "node-1" in text_of(f)
         and "node-3" not in text_of(f)
     )
@@ -645,7 +659,7 @@ def test_a_bundle_with_one_valid_ca_is_a_rotation_not_a_problem():
 # ── x509 errors ──────────────────────────────────────────────────────────────
 
 
-def x509_event(message, kind="Pod", obj="p", ns="prod", ago=300, reason="Failed"):
+def x509_event(message, kind="Pod", obj="p", ns="prod", ago=300, reason="Failed", count=None):
     return {
         "metadata": {"namespace": ns, "name": f"{obj}.x"},
         "type": "Warning",
@@ -653,6 +667,7 @@ def x509_event(message, kind="Pod", obj="p", ns="prod", ago=300, reason="Failed"
         "message": message,
         "involvedObject": {"kind": kind, "name": obj, "namespace": ns},
         "lastTimestamp": iso(ago),
+        **({"count": count} if count else {}),
     }
 
 
@@ -667,7 +682,7 @@ def test_expired_certificate_in_an_event_is_not_clock_skew():
     [f] = found(
         access.x509_errors, snap(events=[x509_event(EXPIRED, kind="ReplicaSet", obj="web-1", reason="FailedCreate")])
     )
-    assert f.severity == "broken" and "expired" in f.title and "validate.example.io" in text_of(f)
+    assert f.severity == "at_risk" and "expired" in f.title and "validate.example.io" in text_of(f)
     assert "clock" not in f.cause.lower()
 
 
@@ -799,3 +814,196 @@ def test_every_access_check_survives_empty_and_null_snapshots():
     for s in (snap(), snap(**nulls)):
         for fn in mine:
             assert list(fn(s)) == [], fn.__name__
+
+
+# ── review fixes ─────────────────────────────────────────────────────────────
+
+NO_ROUTE = (
+    'failed to pull and unpack image "docker.io/library/redis:7": failed to resolve reference '
+    '"docker.io/library/redis:7": failed to authorize: failed to fetch anonymous token: Get '
+    '"https://auth.docker.io/token?scope=repository": dial tcp 3.2.1.1:443: i/o timeout'
+)
+
+
+def test_a_registry_nobody_can_reach_is_not_a_missing_pull_secret():
+    for text in (
+        NO_ROUTE,
+        'Get "https://registry.corp/v2/": dial tcp: lookup registry.corp on 10.0.0.2:53: no such host',
+        'Get "https://registry.corp/v2/": dial tcp 10.1.1.1:443: connect: connection refused',
+        'Get "https://registry.corp/v2/": net/http: TLS handshake timeout',
+    ):
+        s = snap(
+            pods=[pull_pod("shop", "red-1-x", "redis:7", text, reason="ErrImagePull")],
+            serviceaccounts=[sa("shop", "default")],
+        )
+        assert found(access.image_pull_denied, s) == [] and found(access.image_pull_rate_limited, s) == []
+        [f] = found(access.image_registry_unreachable, s)
+        assert f.severity == "broken" and "can't be reached" in f.title and "credentials" in f.cause
+        assert f.covers == {"shop/pod/red-1-x"} and f.namespaces == ["shop"]
+
+
+def test_a_403_from_a_cloud_registry_points_at_the_node_identity_not_a_pull_secret():
+    cases = {
+        "123456789012.dkr.ecr.eu-west-1.amazonaws.com/app:1": "IAM role",
+        "europe-docker.pkg.dev/proj/repo/app:1": "service account",
+        "acme.azurecr.io/app:1": "AcrPull",
+    }
+    for image, word in cases.items():
+        msg = f'failed to resolve reference "{image}": unexpected status from HEAD request: 403 Forbidden'
+        s = snap(
+            pods=[pull_pod("shop", "app-1-x", image, msg, reason="ErrImagePull")],
+            serviceaccounts=[sa("shop", "default")],
+        )
+        [f] = found(access.image_pull_denied, s)
+        assert word in f.cause and "pull secret is missing" not in f.cause, image
+        assert word in f.next_step or "node" in f.next_step
+
+
+def test_unreadable_service_accounts_are_unknown_not_none():
+    img = "registry.example.com/team/app:1.2"
+    s = snap(pods=[pull_pod("prod", "app-7d-aaa", img, REGISTRY_401, reason="ErrImagePull")])
+    [f] = found(access.image_pull_denied, s)
+    assert "no imagePullSecrets of their own" in f.cause and "not read" in f.cause and "none either" not in f.cause
+    s.objects["serviceaccounts"] = [sa("prod", "default")]
+    [f] = found(access.image_pull_denied, s)
+    assert "none either" in f.cause
+
+
+def test_a_certificate_that_renews_by_design_is_not_expiring():
+    """Knative issues webhook certificates for 7 days and renews them in the last 24 hours."""
+    fresh = snap(
+        validatingwebhookconfigurations=[vwc("kn", b64(PEM_WEEK))], mutatingwebhookconfigurations=[], apiservices=[]
+    )
+    assert found(access.ca_bundle_expiring, fresh) == []  # 6.5 days left
+    day_left = snap(now=ts("2026-12-24T04:00:00Z"), validatingwebhookconfigurations=[vwc("kn", b64(PEM_WEEK))])
+    assert found(access.ca_bundle_expiring, day_left) == []  # 20 hours: where Knative renews
+    late_resync = snap(now=ts("2026-12-24T09:30:00Z"), validatingwebhookconfigurations=[vwc("kn", b64(PEM_WEEK))])
+    assert found(access.ca_bundle_expiring, late_resync) == []  # 14.5 hours: its resync period is 10 hours
+    [f] = found(
+        access.ca_bundle_expiring,
+        snap(now=ts("2026-12-24T18:00:00Z"), validatingwebhookconfigurations=[vwc("kn", b64(PEM_WEEK))]),
+    )
+    assert f.severity == "at_risk"  # 6 hours left and still not renewed
+    assert (
+        found(
+            access.ca_bundle_expiring,
+            snap(now=ts("2026-12-10T12:00:00Z"), validatingwebhookconfigurations=[vwc("a", b64(PEM_2027))]),
+        )[0].severity
+        == "notice"
+    )
+
+
+def test_a_pending_request_that_a_later_one_replaced_is_not_pending():
+    user = "system:node:n1"
+    s = snap(
+        certificatesigningrequests=[
+            csr("csr-a", SERVING, user, age=40000),
+            csr("csr-b", SERVING, user, age=30000),
+            csr(
+                "csr-c",
+                SERVING,
+                user,
+                age=20000,
+                certificate="LS0t",
+                conditions=[{"type": "Approved", "status": "True"}],
+            ),
+        ]
+    )
+    assert found(access.csr_pending, s) == []
+    still = snap(
+        certificatesigningrequests=[
+            csr("csr-a", SERVING, user, age=40000),
+            csr("csr-b", SERVING, user, age=30000),
+            csr("csr-d", SERVING, "system:node:n2", age=4000),
+        ]
+    )
+    [f] = found(access.csr_pending, still)
+    assert "2 nodes" in f.title and "n1" in text_of(f) and "n2" in text_of(f)
+    assert len([e for e in f.evidence if "n1" in e]) == 1  # a node once, however many times it asked
+
+
+def test_a_certificate_that_started_reissuing_seconds_ago_is_not_stuck():
+    def recently(age_of_object, since):
+        c = cert("shop", "web", age=age_of_object)
+        c["status"]["conditions"][0]["lastTransitionTime"] = iso(since)
+        return c
+
+    assert found(access.certificate_not_ready, snap(certificates=[recently(5 * DAY, 20)])) == []
+    [f] = found(access.certificate_not_ready, snap(certificates=[recently(5 * DAY, 2 * 3600)]))
+    assert "1 certificate" in f.title and "2 h" in " ".join(f.evidence + [f.cause])
+
+
+def test_one_old_x509_event_is_at_risk_and_a_repeating_recent_one_is_broken():
+    [f] = found(access.x509_errors, snap(events=[x509_event(EXPIRED, ago=1500)]))
+    assert f.severity == "at_risk"
+    [f] = found(access.x509_errors, snap(events=[x509_event(EXPIRED, ago=120, count=1)]))
+    assert f.severity == "at_risk"
+    [f] = found(access.x509_errors, snap(events=[x509_event(EXPIRED, ago=120, count=9)]))
+    assert f.severity == "broken"
+    [f] = found(access.x509_errors, snap(events=[x509_event(EXPIRED, ago=1500, count=9)]))
+    assert f.severity == "at_risk"
+
+
+def checks_here():
+    return {c.name: c for c in base._CHECKS.values() if c.fn.__module__ == access.__name__}
+
+
+def test_ranks_namespaces_and_covers():
+    ranks = {n: c.rank for n, c in checks_here().items()}
+    assert ranks["image_pull_denied"] == ranks["image_pull_rate_limited"] == ranks["image_registry_unreachable"] == 20
+    assert ranks["service_account_missing"] == 20 and ranks["pods_forbidden_at_creation"] == 25
+    assert ranks["csr_pending"] == ranks["x509_errors"] == 50
+    img = "registry.example.com/team/app:1.2"
+    pods = [pull_pod(f"ns{i % 2}", f"app-{i}-x", img, REGISTRY_401, reason="ErrImagePull") for i in range(7)]
+    [f] = found(access.image_pull_denied, snap(pods=pods, serviceaccounts=[sa("ns0", "default")]))
+    assert len(f.covers) == 7 and "ns1/pod/app-1-x" in f.covers and f.namespaces == ["ns0", "ns1"]
+    assert len(f.evidence) <= 5
+    s = snap(
+        serviceaccounts=[sa("prod", "default")],
+        pods=[sa_pod("prod", "web-1", "gone")],
+        deployments=[workload("Deployment", "prod", "web", "gone")],
+    )
+    [f] = found(access.service_account_missing, s)
+    assert f.covers == {"prod/pod/web-1", "prod/deployment/web"} and f.namespaces == ["prod"]
+    [f] = found(
+        access.pods_forbidden_at_creation,
+        snap(events=[failed_create("prod", "web-1", PSA)], replicasets=[rs("prod", "web-1", "web")]),
+    )
+    assert f.covers == {"prod/deployment/web"} and f.namespaces == ["prod"]
+    [f] = found(access.certificate_not_ready, snap(certificates=[cert("shop", "web", issuing="x")]))
+    assert f.namespaces == ["shop"]
+    [f] = found(access.x509_errors, snap(events=[x509_event(EXPIRED, kind="Pod", obj="p", count=9)]))
+    assert f.covers == {"prod/pod/p"} and f.namespaces == ["prod"]
+
+
+def test_a_missing_service_account_explains_the_refused_pods():
+    """One cause, one finding: the forbidden-creation finding covers the same workload and follows from the
+    ServiceAccount finding."""
+    s = snap(
+        serviceaccounts=[sa("shop", "default")],
+        pods=[],
+        deployments=[workload("Deployment", "shop", "web", "gone", want=1, have=0)],
+        replicasets=[rs("shop", "web-1", "web", want=1)],
+        events=[failed_create("shop", "web-1", NO_SA.replace("prod/web-sa", "shop/gone").replace("web-sa", "gone"))],
+    )
+    report = base.run(s, only=["access"])
+    assert [f.check for f in report.findings] == ["service_account_missing"]
+    assert [a["check"] for a in report.findings[0].also] == ["pods_forbidden_at_creation"]
+
+
+def test_a_pull_error_is_computed_once_for_all_three_pull_checks():
+    img = "registry.example.com/team/app:1.2"
+    s = snap(pods=[pull_pod("prod", "app-7d-aaa", img, REGISTRY_401, reason="ErrImagePull")])
+    first = access._pull_groups(s)
+    assert access._pull_groups(s) is first
+    s.objects["pods"] = []  # replaced lists are a different state: not served from the cache
+    assert access._pull_groups(s) == {} and access._pull_groups(snap(pods=[])) == {}
+
+
+def test_shared_work_is_kept_on_the_snapshot_and_dies_with_it():
+    """The MCP server runs for days and answers several requests at once: no module may hold on to a cluster."""
+    from backend.harness.checks import access
+
+    a, b = Snapshot(objects={"pods": []}), Snapshot(objects={"pods": []})
+    assert access._pull_groups(a) is access._pull_groups(a) and access._pull_groups(a) is not access._pull_groups(b)
+    assert not hasattr(access, "_PULL_CACHE")
