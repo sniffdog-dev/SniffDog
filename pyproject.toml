@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sniffdog"
-version = "0.2.7"
+version = "0.2.8"
 description = "Know whether a fix worked: an on-call agent for Kubernetes."
 readme = "README.md"
 license = {text = "Apache-2.0"}
