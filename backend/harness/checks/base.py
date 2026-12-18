@@ -1,0 +1,268 @@
+"""The pieces every check is built from: the snapshot it reads, the finding it returns, and the runner."""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import pkgutil
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, field
+from typing import Literal
+
+from ..casualties import ts
+
+logger = logging.getLogger(__name__)
+
+AREAS = {"control_plane": "Control plane", "nodes": "Nodes", "dns": "Cluster DNS", "network": "Networking",
+         "scheduling": "Scheduling", "storage": "Storage", "access": "Certificates and access", "rollouts": "Rollouts",
+         "jobs": "Jobs and autoscaling"}
+SEVERITIES = ("broken", "at_risk", "notice")  # failing now; will fail, or fails under load; worth knowing
+
+# What a snapshot can hold: key -> (API path, group is optional: absent on many clusters)
+RESOURCES: dict[str, tuple[str, bool]] = {
+    "pods": ("/api/v1/pods", False), "events": ("/api/v1/events", False), "nodes": ("/api/v1/nodes", False),
+    "services": ("/api/v1/services", False), "configmaps": ("/api/v1/namespaces/kube-system/configmaps", False),
+    "namespaces": ("/api/v1/namespaces", False), "persistentvolumeclaims": ("/api/v1/persistentvolumeclaims", False),
+    "persistentvolumes": ("/api/v1/persistentvolumes", False), "resourcequotas": ("/api/v1/resourcequotas", False),
+    "serviceaccounts": ("/api/v1/serviceaccounts", False),
+    "deployments": ("/apis/apps/v1/deployments", False), "replicasets": ("/apis/apps/v1/replicasets", False),
+    "statefulsets": ("/apis/apps/v1/statefulsets", False), "daemonsets": ("/apis/apps/v1/daemonsets", False),
+    "jobs": ("/apis/batch/v1/jobs", False), "cronjobs": ("/apis/batch/v1/cronjobs", False),
+    "endpointslices": ("/apis/discovery.k8s.io/v1/endpointslices", False),
+    "ingresses": ("/apis/networking.k8s.io/v1/ingresses", False),
+    "ingressclasses": ("/apis/networking.k8s.io/v1/ingressclasses", False),
+    "networkpolicies": ("/apis/networking.k8s.io/v1/networkpolicies", False),
+    "poddisruptionbudgets": ("/apis/policy/v1/poddisruptionbudgets", False),
+    "horizontalpodautoscalers": ("/apis/autoscaling/v2/horizontalpodautoscalers", False),
+    "storageclasses": ("/apis/storage.k8s.io/v1/storageclasses", False),
+    "volumeattachments": ("/apis/storage.k8s.io/v1/volumeattachments", False),
+    "csidrivers": ("/apis/storage.k8s.io/v1/csidrivers", False),
+    "priorityclasses": ("/apis/scheduling.k8s.io/v1/priorityclasses", False),
+    "validatingwebhookconfigurations":
+        ("/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations", False),
+    "mutatingwebhookconfigurations": ("/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations", False),
+    "apiservices": ("/apis/apiregistration.k8s.io/v1/apiservices", False),
+    "leases": ("/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases", False),
+    "certificatesigningrequests": ("/apis/certificates.k8s.io/v1/certificatesigningrequests", False),
+    "certificates": ("/apis/cert-manager.io/v1/certificates", True),
+    "gateways": ("/apis/gateway.networking.k8s.io/v1/gateways", True),
+    "httproutes": ("/apis/gateway.networking.k8s.io/v1/httproutes", True),
+    "nodepools": ("/apis/karpenter.sh/v1/nodepools", True), "nodeclaims": ("/apis/karpenter.sh/v1/nodeclaims", True),
+}
+
+
+@dataclass
+class Snapshot:
+    """What the cluster said at one moment. Objects are API JSON (camelCase dicts); Secrets are never read."""
+
+    objects: dict[str, list[dict]] = field(default_factory=dict)  # key of RESOURCES -> items; absent: not read
+    missing: dict[str, str] = field(default_factory=dict)  # key -> why it could not be read
+    metrics: dict[str, list[dict]] = field(default_factory=dict)  # METRICS name -> Prometheus vector; absent: not read
+    now: float = field(default_factory=time.time)
+    version: str = ""  # the API server's, e.g. "v1.33.2"
+    health: dict[str, str] = field(default_factory=dict)  # /readyz?verbose, per check: "ok" or what it said
+
+    def get(self, key: str) -> list[dict]:
+        return self.objects.get(key) or []
+
+
+# Prometheus instant queries a check may read from ``metrics``. Every one is optional: nothing may depend on it alone.
+METRICS: dict[str, str] = {
+    "node_conntrack": "max by (instance, node) (node_nf_conntrack_entries / node_nf_conntrack_entries_limit)",
+    "node_memory_available": "min by (instance, node) (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)",
+    "node_disk_available": 'min by (instance, node) (node_filesystem_avail_bytes{mountpoint="/"} / '
+                           'node_filesystem_size_bytes{mountpoint="/"})',
+    "node_inodes_free": 'min by (instance, node) (node_filesystem_files_free{mountpoint="/"} / '
+                        'node_filesystem_files{mountpoint="/"})',
+    "volume_free": "min by (namespace, persistentvolumeclaim) "
+                   "(kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes)",
+    "volume_inodes_free": "min by (namespace, persistentvolumeclaim) "
+                          "(kubelet_volume_stats_inodes_free / kubelet_volume_stats_inodes)",
+    "dns_servfail": 'sum(rate(coredns_dns_responses_total{rcode="SERVFAIL"}[5m])) / '
+                    "sum(rate(coredns_dns_responses_total[5m]))",
+    "dns_p99": "histogram_quantile(0.99, sum by (le) (rate(coredns_dns_request_duration_seconds_bucket[5m])))",
+    "api_errors": 'sum(rate(apiserver_request_total{code=~"5.."}[5m])) / sum(rate(apiserver_request_total[5m]))',
+    "api_p99": 'histogram_quantile(0.99, sum by (le, verb) (rate(apiserver_request_duration_seconds_bucket'
+               '{verb!~"WATCH|CONNECT",subresource!="proxy"}[5m])))',
+    "etcd_fsync_p99": "histogram_quantile(0.99, sum by (le) (rate(etcd_disk_wal_fsync_duration_seconds_bucket[5m])))",
+    "etcd_db_used": "max(etcd_mvcc_db_total_size_in_bytes / etcd_server_quota_backend_bytes)",
+    "webhook_p99": "histogram_quantile(0.99, sum by (le, name) "
+                   "(rate(apiserver_admission_webhook_admission_duration_seconds_bucket[5m])))",
+    "pod_memory_of_limit": 'max by (namespace, pod, container) (container_memory_working_set_bytes{container!=""}) / '
+                           'max by (namespace, pod, container) (kube_pod_container_resource_limits{resource="memory"})',
+    "pod_throttled": 'sum by (namespace, pod) (rate(container_cpu_cfs_throttled_periods_total{container!=""}[15m])) / '
+                     'sum by (namespace, pod) (rate(container_cpu_cfs_periods_total{container!=""}[15m]))',
+}
+
+
+@dataclass
+class Finding:
+    check: str  # the check's name, e.g. "dns_pods_down"
+    area: str  # a key of AREAS
+    severity: Literal["broken", "at_risk", "notice"]
+    ref: str  # what it is about: "kube-system/deployment/coredns", "node/ip-10-0-1-7"
+    title: str  # one plain sentence a tired person understands: "Cluster DNS is down: both CoreDNS pods were OOMKilled"
+    cause: str  # why, as far as the evidence goes; says "likely" when it is inferred
+    next_step: str  # one sentence: what to do
+    command: str = ""  # a read-only or clearly safe command to run next, or ""
+    evidence: list[str] = field(default_factory=list)  # short facts it rests on, as the cluster said them
+    since: float | None = None  # when it started, if known
+    affects: int = 0  # how many other objects depend on it, if known
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class Report:
+    findings: list[Finding]
+    checked: dict[str, int]  # area -> checks that ran
+    not_checked: list[dict]  # {"check", "area", "why"}
+
+    def to_dict(self) -> dict:
+        return {"findings": [f.to_dict() for f in self.findings], "checked": self.checked,
+                "not_checked": self.not_checked}
+
+
+@dataclass(frozen=True)
+class _Check:
+    name: str
+    area: str
+    needs: tuple[str, ...]
+    fn: Callable[[Snapshot], Iterable[Finding]]
+
+
+_CHECKS: dict[str, _Check] = {}
+
+
+def check(area: str, *, needs: tuple[str, ...] = ()):
+    """Register a check. ``needs``: the RESOURCES keys it cannot work without; without them it is "not checked"."""
+    if area not in AREAS or (unknown := [n for n in needs if n not in RESOURCES]):
+        raise ValueError(f"unknown area or resource: {area}, {locals().get('unknown')}")
+
+    def register(fn):
+        if fn.__name__ in _CHECKS and _CHECKS[fn.__name__].fn.__module__ != fn.__module__:
+            raise ValueError(f"two checks are called {fn.__name__}")
+        _CHECKS[fn.__name__] = _Check(fn.__name__, area, tuple(needs), fn)
+        return fn
+
+    return register
+
+
+def all_checks() -> dict[str, _Check]:
+    import backend.harness.checks as package
+
+    for m in pkgutil.iter_modules(package.__path__):
+        if m.name != "base":
+            importlib.import_module(f"{package.__name__}.{m.name}")
+    return _CHECKS
+
+
+def run(snap: Snapshot, only: Iterable[str] | None = None) -> Report:
+    """Every check over one snapshot. A check that fails is reported as not checked and costs no other check."""
+    wanted = set(only) if only is not None else None
+    found: list[Finding] = []
+    checked: dict[str, int] = {}
+    skipped: list[dict] = []
+    for c in all_checks().values():
+        if wanted is not None and c.area not in wanted:
+            continue
+        unread = [n for n in c.needs if n not in snap.objects]
+        if unread:
+            skipped.append({"check": c.name, "area": c.area,
+                            "why": "; ".join(f"{n}: {snap.missing.get(n, 'not read')}" for n in unread)})
+            continue
+        try:
+            found += list(c.fn(snap))
+            checked[c.area] = checked.get(c.area, 0) + 1
+        except Exception as exc:  # noqa: BLE001 - one broken check must not hide what the others found
+            logger.exception("check %s failed", c.name)
+            skipped.append({"check": c.name, "area": c.area, "why": f"the check failed: {type(exc).__name__}"})
+    order = list(AREAS)
+    found.sort(key=lambda f: (SEVERITIES.index(f.severity), order.index(f.area), -f.affects, f.ref))
+    return Report(found, checked, skipped)
+
+
+# ── reading API objects ──────────────────────────────────────────────────────
+
+def meta(o: dict) -> dict:
+    return o.get("metadata") or {}
+
+
+def name(o: dict) -> str:
+    return meta(o).get("name") or ""
+
+
+def namespace(o: dict) -> str:
+    return meta(o).get("namespace") or ""
+
+
+def spec(o: dict) -> dict:
+    return o.get("spec") or {}
+
+
+def status(o: dict) -> dict:
+    return o.get("status") or {}
+
+
+def condition(o: dict, kind: str) -> dict:
+    """One status condition, or {}."""
+    return next((c for c in status(o).get("conditions") or [] if c.get("type") == kind), {})
+
+
+def selects(selector: dict | None, labels: dict | None) -> bool:
+    """Whether a label selector (matchLabels and matchExpressions, or a Service's plain map) matches labels. An empty
+    LabelSelector matches everything; a Service without a selector (None) matches nothing."""
+    if selector is None:
+        return False
+    labels = labels or {}
+    if "matchLabels" not in selector and "matchExpressions" not in selector:
+        return all(labels.get(k) == v for k, v in selector.items())
+    if any(labels.get(k) != v for k, v in (selector.get("matchLabels") or {}).items()):
+        return False
+    for e in selector.get("matchExpressions") or []:
+        have, values, op = labels.get(e.get("key")), e.get("values") or [], e.get("operator")
+        if ((op == "In" and have not in values) or (op == "NotIn" and have in values)
+                or (op == "Exists" and have is None) or (op == "DoesNotExist" and have is not None)):
+            return False
+    return True
+
+
+def ready(pod: dict) -> bool:
+    return condition(pod, "Ready").get("status") == "True" and not meta(pod).get("deletionTimestamp")
+
+
+def events_about(snap: Snapshot, *, kind: str = "", name: str = "", namespace: str | None = None,
+                 reasons: Iterable[str] = (), within: float = 3600) -> list[dict]:
+    """Recent events on an object, newest first. They are gone after about an hour: their absence proves nothing."""
+    wanted = set(reasons)
+    out = []
+    for e in snap.get("events"):
+        about = e.get("involvedObject") or e.get("regarding") or {}
+        at = event_time(e)
+        if ((kind and about.get("kind") != kind) or (name and about.get("name") != name)
+                or (namespace is not None and (about.get("namespace") or "") != namespace)
+                or (wanted and e.get("reason") not in wanted) or (at and at < snap.now - within)):
+            continue
+        out.append(e)
+    return sorted(out, key=event_time, reverse=True)
+
+
+def event_time(e: dict) -> float:
+    series = e.get("series") or {}
+    return (ts(series.get("lastObservedTime")) or ts(e.get("lastTimestamp")) or ts(e.get("eventTime"))
+            or ts(meta(e).get("creationTimestamp")) or 0.0)
+
+
+def samples(snap: Snapshot, metric: str) -> list[tuple[dict, float]]:
+    """(labels, value) of one METRICS query; [] when there is no Prometheus or it has no such series."""
+    out = []
+    for r in snap.metrics.get(metric) or []:
+        try:
+            v = float(r["value"][1])
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if v == v and abs(v) != float("inf"):
+            out.append((r.get("metric") or {}, v))
+    return out
