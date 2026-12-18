@@ -87,7 +87,8 @@ FAULTS: dict[str, tuple[str, list[dict]]] = {
     "f-storage": ("storage", [claim("f-storage", "no-such-class"), deployment("f-storage", spec={
         "volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": "data"}}]})]),
     "f-config": ("storage", [deployment("f-config", spec={
-        "volumes": [{"name": "c", "configMap": {"name": "not-there"}}]})]),
+        "volumes": [{"name": "c", "configMap": {"name": "not-there"}}]},
+        volumeMounts=[{"name": "c", "mountPath": "/etc/app"}])]),  # the kubelet ignores a volume nothing mounts
     "f-image": ("rollouts", [deployment("f-image", image="registry.k8s.io/pause:no-such-tag")]),
     "f-crash": ("rollouts", [deployment("f-crash", image="busybox:1.36", command=["sh", "-c", "exit 3"])]),
     "f-quota": ("scheduling", [
