@@ -41,9 +41,6 @@ NETWORK_DS = re.compile(
 )
 NETWORK_NS = {"kube-system", "kube-flannel", "calico-system", "flannel", "cilium", "weave", "antrea", "kube-router"}
 ENFORCES = re.compile(r"(rke2-)?(calico-node|cilium|canal|weave-net|antrea-agent|kube-router|ovnkube-node|azure-npm)")
-OWN_POLICY_CRDS = re.compile(
-    r"(rke2-)?(calico-node|cilium|canal|antrea-agent|ovnkube-node)"
-)  # also allow by their own CRDs
 SIDECARS = {"istio-proxy", "istio-init", "linkerd-proxy", "linkerd-init", "queue-proxy"}
 SIDE_PORT = re.compile(
     r"metric|prom|stat|health|debug|admin|pprof|jmx|probe", re.I
