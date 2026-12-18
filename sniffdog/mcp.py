@@ -23,7 +23,8 @@ Sniffdog proves Kubernetes fixes before production: it runs the fix on a copy of
 copy, under the same live traffic, and measures the difference. Use it whenever you look into or fix a live workload.
 
 Order of work:
-1. what_died (what crashed and why), what_changed (what was done before it broke).
+1. what_died (what crashed and why), check_cluster (DNS, nodes, network and the rest),
+what_changed (what was done before it broke).
 2. check_workload: the workload's settings and metrics, whether a fix can be tested, which metrics you may claim, and
 what was already tried. Don't propose again what was not proven or made things worse.
    "Was it my deploy?": was_it_me. Before touching a memory limit: backtest.
@@ -219,6 +220,17 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         from . import look as L
 
         return await look(L.what_died, hours, namespace)
+
+    @mcp.tool(annotations=read)
+    async def check_cluster(area: str = "", namespace: str = "") -> dict:
+        """What is wrong in the cluster itself and why (read-only): DNS, nodes, scheduling, networking, the control
+        plane, storage, certificates and access, rollouts, jobs and autoscaling. Each finding has its evidence, the likely
+        cause and one next step. Use it when pods are Pending, names don't resolve, traffic doesn't arrive, volumes
+        don't mount, or several workloads fail at once. area: dns, nodes, scheduling, network, control_plane, storage,
+        access, rollouts or jobs; leave it out for all. not_checked lists what could not be read: never call that fine."""
+        from . import look as L
+
+        return await look(L.check_cluster, area, namespace)
 
     @mcp.tool(annotations=read)
     async def what_changed(hours: float = 12, namespace: str = "") -> dict:

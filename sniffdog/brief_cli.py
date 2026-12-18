@@ -278,12 +278,20 @@ def _clock(t: float | None, now: float) -> str:
     return local.strftime("%a %H:%M")
 
 
+def broken_in_cluster(b: dict) -> int:
+    return sum(f["severity"] == "broken" for f in (b.get("cluster") or {}).get("findings") or [])
+
+
 def headline(b: dict, context: str) -> str:
     n, dying = len(b["casualties"]), b["still_dying"]
     where = f" on {context}" if context else ""
     soon = len(b.get("heading") or [])
     ahead = "" if not soon else (" 1 thing is heading for trouble." if soon == 1
                                  else f" {soon} things are heading for trouble.")
+    if broken := broken_in_cluster(b):
+        wrong = "1 thing is" if broken == 1 else f"{broken} things are"
+        died = "nothing died" if not n else "1 thing died" if n == 1 else f"{n} things died"
+        return f"{wrong} broken in the cluster itself{where}. {b['window']['words']}: {died}.{ahead}"
     if not n:
         t = b["totals"]
         if soon:
@@ -403,7 +411,8 @@ def render_learned(console, lessons: list[dict]) -> None:
 
 
 def render(console, b: dict, context: str, now: float, *, timers: list[dict] | None = None,
-           story: list[dict] | None = None, full_story: bool = False, live: bool = False) -> None:
+           story: list[dict] | None = None, full_story: bool = False, live: bool = False,
+           everything: bool = False) -> None:
     """The brief, in the order a person reads it: the headline, changes still on an undo timer, what died and
     why, what else was noticed, what happened, and what is missing."""
     plain = _plain_blocks(console)
@@ -412,7 +421,14 @@ def render(console, b: dict, context: str, now: float, *, timers: list[dict] | N
     render_needs(console, timers)
     render_timers(console, timers or [])
     render_heading(console, b.get("heading") or [], now, plain)
-    if not b["casualties"] and not b.get("heading") and b["window"]["seconds"] >= 6 * 3600:
+    if (cluster := b.get("cluster")) and not cluster.get("error"):
+        from .checkup import render as render_cluster
+
+        render_cluster(console, cluster, everything=everything)
+    elif cluster:
+        console.print(f"\n  [muted]the cluster itself could not be checked: {escape(cluster['error'])}[/]")
+    if (not b["casualties"] and not b.get("heading") and b["window"]["seconds"] >= 6 * 3600
+            and not any(f["severity"] != "notice" for f in (cluster or {}).get("findings") or [])):
         console.print("  [ok]A quiet night.[/]")
     for c in b["casualties"]:
         console.print()
@@ -798,9 +814,29 @@ def heading_next(h) -> tuple[str, str]:
             "finds the limit it needs on live traffic, before it runs out")
 
 
+def cluster_check(clients: kit.Kube, namespace: list[str] | None, now: float) -> dict:
+    """What is wrong in the cluster itself (DNS, nodes, networking...). A fault here must not cost the brief."""
+    from . import checkup
+
+    try:
+        return checkup.check(clients, _prometheus(clients), now, namespace).to_dict()
+    except Exception as exc:  # noqa: BLE001
+        return {"findings": [], "checked": {}, "not_checked": [], "error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
 def collect(clients: kit.Kube, window: float, namespace: list[str] | None = None, all_namespaces: bool = False,
-            system: bool = False, now: float | None = None) -> tuple[dict, "Gathered"]:
-    """The brief as data: what the terminal, --json, --html, Slack, the timeline and the chat agent all show."""
+            system: bool = False, now: float | None = None, cluster: bool = False) -> tuple[dict, "Gathered"]:
+    """The brief as data: what the terminal, --json, --html, Slack, the timeline and the chat agent all show.
+    ``cluster``: also check the cluster itself, at the same time."""
+    if cluster:
+        from concurrent.futures import ThreadPoolExecutor
+
+        now = now or NOW()
+        with ThreadPoolExecutor(1) as pool:
+            checked = pool.submit(cluster_check, clients, namespace, now)
+            b, g = collect(clients, window, namespace, all_namespaces, system, now)
+            b["cluster"] = checked.result()
+        return b, g
     now = now or NOW()
     start = now - window
     names, scope, notes = choose_namespaces(clients, namespace, all_namespaces, system)
@@ -948,6 +984,7 @@ def brief(
     namespace: Optional[list[str]] = typer.Option(None, "--namespace", "-n", help="only these namespaces (repeatable)"),
     all_namespaces: bool = typer.Option(False, "--all-namespaces", "-A", help="every namespace, system ones included"),
     system: bool = typer.Option(False, "--system", help="include kube-system and other system namespaces"),
+    everything: bool = typer.Option(False, "--all", help="everything the cluster checks found, with the evidence"),
     timeline: bool = typer.Option(False, "--timeline", help="show everything that happened, in order, not just the "
                                                             "last few events"),
     live: bool = typer.Option(False, "--live", help="stay open and record each death as it happens (its last logs "
@@ -1001,7 +1038,7 @@ def brief(
             if not as_json else None
         if status:
             status.start()
-        b, g = collect(clients, window, namespace, all_namespaces, system, now)
+        b, g = collect(clients, window, namespace, all_namespaces, system, now, cluster=True)
     except typer.Exit:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -1069,7 +1106,8 @@ def brief(
     if as_json:
         typer.echo(json.dumps(b, indent=2, default=str))
     else:
-        render(console, b, clients.context, now, timers=timers, story=story, full_story=timeline, live=live)
+        render(console, b, clients.context, now, timers=timers, story=story, full_story=timeline, live=live,
+               everything=everything)
     if html_file:
         html_file.write_text(to_html(b, clients.context, now), encoding="utf-8")
         if not as_json:

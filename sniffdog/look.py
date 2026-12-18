@@ -37,6 +37,24 @@ def what_died(hours: float = 24, namespace: str = "") -> dict:
         "missing": b["missing"]}
 
 
+def check_cluster(area: str = "", namespace: str = "") -> dict:
+    from backend.harness.checks.base import AREAS
+
+    from . import kit
+    from .brief_cli import _prometheus
+    from .checkup import check
+
+    if area and area not in AREAS:
+        raise ValueError(f"no area {area!r}: use one of {', '.join(AREAS)}, or none for all")
+    clients = kit.kube(quiet=True)
+    found = check(clients, _prometheus(clients), namespaces=[namespace] if namespace else None).to_dict()
+    if area:
+        found["findings"] = [f for f in found["findings"] if f["area"] == area]
+        found["checked"] = {k: n for k, n in found["checked"].items() if k == area}
+        found["not_checked"] = [n for n in found["not_checked"] if n["area"] == area]
+    return found
+
+
 def what_changed(hours: float = 12, namespace: str = "") -> list[dict]:
     from .timeline_cli import events
 

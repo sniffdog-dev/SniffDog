@@ -263,6 +263,19 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
 
         return _dump(await asyncio.to_thread(look.what_died, hours, namespace))
 
+    async def check_cluster(area: str = "", namespace: str = "") -> str:
+        """What is wrong in the cluster itself and why (read-only): DNS, nodes, scheduling, networking, the control
+        plane, storage, certificates and access, rollouts, jobs and autoscaling. Each finding has its evidence, the likely
+        cause and one next step. Use it when pods are Pending, names don't resolve, traffic doesn't arrive, volumes
+        don't mount, or several workloads fail at once. area: dns, nodes, scheduling, network, control_plane, storage,
+        access, rollouts or jobs; leave it out for all. not_checked lists what could not be read: never call that fine."""
+        if hasattr(s.cluster, "what_died"):  # a replayed incident has only what was recorded
+            return "this recording has no cluster check"
+
+        from . import look
+
+        return _dump(await asyncio.to_thread(look.check_cluster, area, namespace))
+
     async def what_changed(hours: float = 12, namespace: str = "") -> str:
         """What happened in order (read-only): deaths the black box recorded, and every change made with
         `sniffdog try` (armed, kept, undone), tune and sandbox. Answers "what did we change before it broke?"."""
@@ -319,7 +332,7 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
             ", ".join(sorted(have)) or "none yet")
 
     read_only = [_soft(t) for t in (k8s_get, k8s_describe, k8s_logs, k8s_events, promql_query, what_died,
-                                    what_changed, was_it_me, backtest, sleep_thieves, listen, replay, load_skill)]
+                                    check_cluster, what_changed, was_it_me, backtest, sleep_thieves, listen, replay, load_skill)]
     everything = read_only + [_soft(t) for t in (list_incidents, report_incident, plan_fixes, list_fixes, show_fix, dry_run_fix,
                                                  run_canary, propose_change, test_change, ship_change, practice,
                                                  comment_on_fix, referee_scorecard)]
