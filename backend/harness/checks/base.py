@@ -168,11 +168,11 @@ class NotChecked(Exception):
 
 
 def check(area: str, *, needs: tuple[str, ...] = (), metrics: tuple[str, ...] = (), rank: int = 50):
-    """Register a check. ``needs``: the RESOURCES keys (or "health") it cannot work without. ``metrics``: for a check that lives on
+    """Register a check. ``needs``: the RESOURCES keys (or "health", "version") it cannot work without. ``metrics``: for a check that lives on
     metrics alone, the METRICS it reads, of which one is enough. Without them it is "not checked", never fine. ``rank``: how close to the root cause it looks
     (10 a machine, 20 a missing or refused thing, 30 no room, 50 the rest, 70 a rollout, 80 a Service, 90 a budget): a
     finding folds into a lower-ranked one that covers everything it covers."""
-    unknown = [n for n in needs if n not in RESOURCES and n != "health"] + [m for m in metrics if m not in METRICS]
+    unknown = [n for n in needs if n not in RESOURCES and n not in ("health", "version")] + [m for m in metrics if m not in METRICS]
     if area not in AREAS or unknown:
         raise ValueError(f"unknown area, resource or metric: {area}, {unknown}")
 
@@ -223,7 +223,7 @@ def run(snap: Snapshot, only: Iterable[str] | None = None) -> Report:
     for c in all_checks().values():
         if wanted is not None and c.area not in wanted:
             continue
-        unread = [n for n in c.needs if (not snap.health if n == "health" else n not in snap.objects)]
+        unread = [n for n in c.needs if (not getattr(snap, n) if n in ("health", "version") else n not in snap.objects)]
         if unread:
             skipped.append({"check": c.name, "area": c.area,
                             "why": "; ".join(f"{n}: {snap.missing.get(n, 'not read')}" for n in unread)})

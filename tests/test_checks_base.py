@@ -212,3 +212,9 @@ def test_looking_up_events_for_every_pod_is_quick():
 
 def test_streaming_requests_do_not_count_as_a_slow_api():
     assert 'subresource!~"proxy|log|exec|attach|portforward"' in base.METRICS["api_p99"]
+
+
+def test_version_skew_is_not_checked_without_a_version():
+    assert "version" in base.all_checks()["node_version_skew"].needs
+    r = run(Snapshot(objects={k: [] for k in base.RESOURCES}), only=["nodes"])
+    assert {"check": "node_version_skew", "area": "nodes", "why": "version: not read"} in r.not_checked

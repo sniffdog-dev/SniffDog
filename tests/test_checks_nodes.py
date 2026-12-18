@@ -39,19 +39,23 @@ def node(name="n1", *, ready="True", reason="KubeletReady", message="kubelet is 
 
 
 def pod(name, node_name="n1", ns="default", phase="Running", owner=None, age=DAY, restarts=0, killed=None,
-        requests=None, limits=None, job=None, reason=None, message=None, started=True, ready=True):
+        requests=None, limits=None, job=None, reason=None, message=None, started=True, ready=True,
+        killed_ago=20 * MIN, bound=None, evicted_ago=10 * MIN, exit_code=137):
     res = {k: v for k, v in (("requests", requests), ("limits", limits)) if v}
     c = {"name": "main", "resources": res}
     cs = {"name": "main", "restartCount": restarts, "ready": ready}
     if killed:
-        cs["lastState"] = {"terminated": {"reason": killed, "exitCode": 137}}
+        cs["lastState"] = {"terminated": {"reason": killed, "exitCode": exit_code, "finishedAt": at(killed_ago)}}
     refs = []
     if owner:
         refs.append({"kind": owner[0], "name": owner[1], "controller": True})
     if job:
         refs.append({"kind": "Job", "name": job, "controller": True})
     st = {"phase": phase, "containerStatuses": [cs],
-          "conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}
+          "conditions": [{"type": "Ready", "status": "True" if ready else "False",
+                          "lastTransitionTime": at(evicted_ago if reason else age)},
+                         {"type": "PodScheduled", "status": "True",
+                          "lastTransitionTime": at(age if bound is None else bound)}]}
     if started:
         st["startTime"] = at(age - 5)
     if reason:
@@ -312,8 +316,8 @@ def test_image_garbage_collection_failing_is_at_risk():
     assert f.severity == "at_risk" and "freed 0 bytes" in " ".join(f.evidence)
 
 
-@pytest.mark.parametrize("free,want", [(0.5, None), (0.2, None), (0.09, "at_risk"), (0.04, "broken")])
-def test_disk_and_inode_metrics(free, want):
+@pytest.mark.parametrize("free,want", [(0.5, None), (0.2, None), (0.09, "at_risk"), (0.04, "at_risk")])
+def test_disk_and_inode_metrics_alone_say_almost_never_broken(free, want):
     for metric in ("node_disk_available", "node_inodes_free"):
         got = findings(snap(node_list=[node("n1")], metrics={metric: [vec("node", "n1", free)]}), "node_disk_full")
         assert [f.severity for f in got] == ([want] if want else [])
@@ -465,40 +469,58 @@ def test_leases_that_are_fresh_missing_or_on_nodes_already_down_are_silent():
     assert findings(snap(node_list=[node("n1")]), "node_stale_lease") == []  # leases not read: unknown
 
 
-# ── a Job that kills nodes ───────────────────────────────────────────────────
+# ── a Job on dead nodes: named only when it left evidence ────────────────────
+
+EVICT_MEM = ("The node was low on resource: memory. Threshold quantity: 100Mi, available: 80Mi. Container loader was "
+             "using 6Gi, request is 100Mi, has larger consumption of memory.")
+LOST = dict(ready="Unknown", reason="NodeStatusUnknown", message="Kubelet stopped posting node status.", since=6 * MIN)
+
 
 def test_outage_universe_a_runaway_job_walks_through_the_nodes():
     """Universe: a reindex Job ate every node's memory, the node died, the Job controller made a pod on the next one.
-    The API shows the Job's pods on several dead nodes while they are still down; once the nodes heal it shows
-    nothing."""
-    dead = dict(ready="Unknown", reason="NodeStatusUnknown", message="Kubelet stopped posting node status.",
-                since=6 * MIN, flags={"MemoryPressure": "True"})
+    The nodes stay the finding. The Job is named as a likely cause only because its pods were OOM-killed or evicted on
+    two of the failing nodes; once the nodes heal the API shows nothing, and the Job manifest mistake never shows."""
+    dead = dict(LOST, flags={"MemoryPressure": "True"})
     s = snap(node_list=[node("n1", **dead), node("n2", **dead), node("n3", **dead)],
-             pods=[pod("reindex-8x4", "n1", job="reindex", phase="Running", ready=False),
-                   pod("reindex-b7q", "n2", job="reindex", phase="Running", ready=False),
-                   pod("reindex-k2p", "n3", job="reindex", phase="Running", ready=False)],
-             jobs=[{"metadata": {"name": "reindex", "namespace": "default"}, "spec": {"backoffLimit": 6},
-                    "status": {"active": 1, "failed": 2}}])
+             pods=[pod("reindex-8x4", "n1", job="reindex", ready=False, killed="OOMKilled"),
+                   pod("reindex-b7q", "n2", job="reindex", phase="Failed", reason="Evicted", message=EVICT_MEM),
+                   pod("reindex-k2p", "n3", job="reindex", ready=False)],
+             jobs=[{"metadata": {"name": "reindex", "namespace": "default"}, "status": {"active": 1, "failed": 2}}])
     got = findings(s)
-    [f] = [f for f in got if f.check == "node_job_killing_nodes"]
-    assert f.severity == "broken" and f.ref == "default/job/reindex" and "reindex" in f.title
-    assert "no memory limit" in f.cause and "3 nodes" in f.title
-    assert not any(g.check == "node_not_ready" for g in got)  # explained by the Job: one root cause, one finding
-    assert "restartpolicy" not in f.cause.lower()  # the manifest mistake itself is invisible in what survived
+    assert not any(g.check == "node_job_killing_nodes" for g in got)
+    [f] = [g for g in got if g.check == "node_not_ready"]
+    assert f.severity == "broken" and "likely caused by Job default/reindex" in f.cause
+    assert "suspend" not in f.next_step.lower() and "restartpolicy" not in f.cause.lower()
 
 
-def test_a_job_on_one_bad_node_or_a_finished_job_is_not_a_node_killer():
-    bad = dict(ready="Unknown", reason="NodeStatusUnknown", message="Kubelet stopped posting node status.",
-               since=6 * MIN)
-    one = snap(node_list=[node("n1", **bad), node("n2")],
-               pods=[pod("j-1", "n1", job="j"), pod("j-2", "n2", job="j")],
-               jobs=[{"metadata": {"name": "j", "namespace": "default"}, "status": {"active": 1}}])
-    assert findings(one, "node_job_killing_nodes") == []
-    done = snap(node_list=[node("n1", **bad), node("n2", **bad)],
-                pods=[pod("j-1", "n1", job="j", phase="Succeeded"), pod("j-2", "n2", job="j", phase="Succeeded")],
-                jobs=[{"metadata": {"name": "j", "namespace": "default"},
-                       "status": {"succeeded": 2, "conditions": [{"type": "Complete", "status": "True"}]}}])
-    assert findings(done, "node_job_killing_nodes") == []
+def test_a_zone_outage_is_not_blamed_on_a_healthy_job_running_there():
+    zone = [node(f"a{i}", zone="a", **dict(LOST, since=10 * MIN)) for i in range(6)]
+    zone += [node(f"b{i}", zone="b") for i in range(6)]
+    pods = [pod(f"etl-{i}", f"a{i}", job="etl", ready=False) for i in range(6)]
+    pods += [pod(f"etl-b{i}", f"b{i}", job="etl") for i in range(6)]
+    jobs = [{"metadata": {"name": "etl", "namespace": "default"}, "status": {"active": 12}}]
+    got = findings(snap(node_list=zone, pods=pods, jobs=jobs))
+    [f] = [g for g in got if g.check == "node_not_ready"]
+    assert "6 of 12" in f.title and "zone a" in f.cause
+    assert "job" not in (f.cause + f.next_step + " ".join(f.evidence)).lower()
+
+
+def test_a_job_with_oom_kills_on_only_one_failing_node_is_not_named():
+    s = snap(node_list=[node("n1", **LOST), node("n2", **LOST), node("n3")],
+             pods=[pod("j-1", "n1", job="j", killed="OOMKilled"), pod("j-2", "n2", job="j"), pod("j-3", "n3", job="j")])
+    [f] = findings(s, "node_not_ready")
+    assert "Job" not in f.cause
+
+
+def test_old_oom_kills_do_not_name_a_job():
+    s = snap(node_list=[node("n1", **LOST), node("n2", **LOST)],
+             pods=[pod("j-1", "n1", job="j", killed="OOMKilled", killed_ago=20 * DAY),
+                   pod("j-2", "n2", job="j", killed="OOMKilled", killed_ago=20 * DAY)])
+    assert "Job" not in findings(s, "node_not_ready")[0].cause
+
+
+def test_node_job_killing_nodes_is_gone():
+    assert "node_job_killing_nodes" not in base._CHECKS
 
 
 # ── a kubelet that does not act on its pods ──────────────────────────────────
@@ -521,3 +543,122 @@ def test_pods_that_are_new_or_on_a_node_already_down_do_not_blame_the_kubelet():
              + [pod(f"b{i}", "n2", age=9 * MIN, started=False, phase="Pending") for i in range(4)]
              + [pod("lone", "n1", age=9 * MIN, started=False, phase="Pending")])
     assert findings(s, "node_kubelet_not_acting") == []
+
+
+# ── review fixes ─────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("taint", ["ToBeDeletedByClusterAutoscaler", "karpenter.sh/disrupted",
+                                   "karpenter.sh/unregistered", "karpenter.sh/rebooting"])
+def test_a_node_being_removed_on_purpose_gets_fifteen_minutes(taint):
+    gone = [{"key": taint, "effect": "NoSchedule"}]
+    assert findings(snap(node_list=[node("n1", **dict(LOST, since=3 * MIN), taints=gone)]), "node_not_ready") == []
+    assert findings(snap(node_list=[node("n1", **dict(LOST, since=14 * MIN), taints=gone)]), "node_not_ready") == []
+    stuck = findings(snap(node_list=[node("n1", **dict(LOST, since=40 * MIN), taints=gone)]), "node_not_ready")
+    assert [f.severity for f in stuck] == ["broken"]  # a removal that never finished is a real problem
+
+
+def test_a_node_the_cloud_shut_down_is_a_notice_not_a_broken_node():
+    off = [{"key": "node.cloudprovider.kubernetes.io/shutdown", "effect": "NoSchedule"}]
+    s = snap(node_list=[node("aks-1", **dict(LOST, since=DAY), taints=off), node("aks-2")],
+             pods=[pod("a", "aks-1", phase="Unknown", ready=False)])
+    [f] = findings(s, "node_not_ready")
+    assert f.severity == "notice" and "stopped" in f.title.lower() and f.ref == "node/aks-1"
+    mixed = snap(node_list=[node("aks-1", **dict(LOST, since=DAY), taints=off), node("dead", **LOST)])
+    assert sorted(f.severity for f in findings(mixed, "node_not_ready")) == ["broken", "notice"]
+
+
+def test_a_memory_gauge_alone_is_almost_out_not_ran_out():
+    s = snap(node_list=[node("n1")], metrics={"node_memory_available": [vec("node", "n1", 0.03)]})
+    [f] = findings(s, "node_out_of_memory")
+    text = f.title + f.cause
+    assert "almost out of memory" in f.title and "killed" not in text and "ran out" not in text
+    ev = snap(node_list=[node("n1")],
+              events=[event("SystemOOM", "n1", "System OOM encountered, victim process: a, pid: 1")])
+    assert "ran out of memory" in findings(ev, "node_out_of_memory")[0].title
+
+
+def test_only_a_recent_oomkilled_container_is_accused_and_counted_once():
+    liveness = pod("java-1", "n1", restarts=40, killed="Error", exit_code=137)  # SIGKILL by liveness, not memory
+    liveness_old = pod("java-2", "n1", restarts=40, killed="OOMKilled", killed_ago=20 * DAY)
+    culprit = pod("agent-x", "n1", restarts=9, killed="OOMKilled", killed_ago=10 * MIN, owner=("DaemonSet", "agent"))
+    s = snap(node_list=[node("n1")], pods=[liveness, liveness_old, culprit],
+             events=[event("SystemOOM", "n1", "System OOM encountered, victim process: x, pid: 1")])
+    [f] = findings(s, "node_out_of_memory")
+    text = f.cause + " ".join(f.evidence)
+    assert "agent-x" in text and "java-1" not in text and "java-2" not in text
+    assert "killed by the kernel 1 time" in text and "9 times" not in text
+
+
+def test_old_evicted_leftovers_do_not_name_a_consumer():
+    old = pod("loader-1", "n1", "etl", phase="Failed", reason="Evicted", message=EVICT_MEM, evicted_ago=20 * DAY)
+    s = snap(node_list=[node("n1", flags={"MemoryPressure": "True"})], pods=[old])
+    [f] = findings(s, "node_out_of_memory")
+    assert "etl/loader-1" not in f.cause + " ".join(f.evidence)
+
+
+def test_a_disk_gauge_without_disk_pressure_is_never_broken_and_an_exact_zero_is_ignored():
+    for free in (0.04, 0.09):
+        [f] = findings(snap(node_list=[node("n1")], metrics={"node_disk_available": [vec("node", "n1", free)]}),
+                       "node_disk_full")
+        assert f.severity == "at_risk"
+    zero = snap(node_list=[node("n1")], metrics={"node_disk_available": [vec("node", "n1", 0)]})
+    assert findings(zero, "node_disk_full") == []  # a read-only image root is always 100% used
+    both = snap(node_list=[node("n1", flags={"DiskPressure": "True"})],
+                metrics={"node_disk_available": [vec("node", "n1", 0)]})
+    assert findings(both, "node_disk_full")[0].severity == "broken"
+
+
+def test_node_problem_detector_names_that_upstream_writes():
+    conds = [cond("KubeletUnhealthy", "True", "KubeletUnhealthy", "kubelet is not responding"),
+             cond("ContainerRuntimeUnhealthy", "True", "ContainerdUnhealthy", "containerd failed the health check"),
+             cond("XfsShutdown", "True", "XfsHasShutdown", "XFS filesystem shut down"),
+             cond("CperHardwareErrorFatal", "True", "CperHardwareErrorFatal", "fatal hardware error"),
+             cond("FrequentUnregisterNetDevice", "True", "UnregisterNetDevice", "net device unregistered often")]
+    got = {f.ref: f for f in findings(snap(node_list=[node(f"n{i}", extra=[c]) for i, c in enumerate(conds)]),
+                                      "node_host_problem")}
+    assert len(got) == 5 and got["node/n1"].title.lower().count("runtime") and got["node/n0"].severity == "broken"
+    assert got["node/n4"].severity == "at_risk"
+    healthy = [cond("KubeletUnhealthy", "False", "KubeletIsHealthy", "ok"),
+               cond("ContainerRuntimeUnhealthy", "False", "ContainerRuntimeIsHealthy", "ok")]
+    assert findings(snap(node_list=[node("n1", extra=healthy)]), "node_host_problem") == []
+
+
+def test_checks_that_read_only_events_need_them():
+    assert "events" in base._CHECKS["node_reboots"].needs
+
+
+def test_pods_bound_a_second_ago_after_waiting_are_not_the_kubelets_fault():
+    s = snap(node_list=[node("n1")],
+             pods=[pod(f"b-{i}", "n1", age=10 * MIN, bound=1, started=False, phase="Pending") for i in range(3)])
+    assert findings(s, "node_kubelet_not_acting") == []
+    late = snap(node_list=[node("n1")],
+                pods=[pod(f"b-{i}", "n1", age=10 * MIN, bound=7 * MIN, started=False, phase="Pending")
+                      for i in range(3)])
+    assert len(findings(late, "node_kubelet_not_acting")) == 1
+    unknown = pod("c", "n1", age=10 * MIN, started=False, phase="Pending")
+    unknown["status"]["conditions"] = []
+    assert findings(snap(node_list=[node("n1")], pods=[unknown, unknown]), "node_kubelet_not_acting") == []
+
+
+def test_dead_nodes_cover_every_pod_on_them_and_node_findings_are_cluster_wide_rank_ten():
+    s = snap(node_list=[node("n1", **LOST), node("n2")],
+             pods=[pod("a", "n1", phase="Unknown", ready=False), pod("b", "n1", "shop"),
+                   pod("c", "n1", "shop", phase="Succeeded"), pod("d", "n2")])
+    [f] = findings(s, "node_not_ready")
+    assert f.covers == {"default/pod/a", "shop/pod/b"} and f.namespaces == []
+    assert all(c.rank == 10 for c in base._CHECKS.values() if c.fn.__module__ == nodes.__name__)
+
+
+def test_other_node_findings_cover_the_pods_they_name():
+    ro = cond("ReadonlyFilesystem", "True", "FilesystemIsReadOnly", "Remounting filesystem read-only")
+    s = snap(node_list=[node("n1", extra=[ro]), node("n2")], pods=[pod("a", "n1"), pod("b", "n2")])
+    [f] = findings(s, "node_host_problem")
+    assert f.covers == {"default/pod/a"}
+    oom = snap(node_list=[node("n1")], events=[event("SystemOOM", "n1", "System OOM encountered, victim process: x")],
+               pods=[pod("agent-x", "n1", killed="OOMKilled", owner=("DaemonSet", "agent")), pod("web", "n1")])
+    assert findings(oom, "node_out_of_memory")[0].covers == {"default/pod/agent-x"}
+    stale = snap(node_list=[node("n1")], leases=[lease("n1", 9 * MIN)], pods=[pod("a", "n1")])
+    assert findings(stale, "node_stale_lease")[0].covers == {"default/pod/a"}
+    stuck = snap(node_list=[node("n1")], pods=[pod(f"b-{i}", "n1", age=10 * MIN, started=False, phase="Pending")
+                                                for i in range(2)])
+    assert findings(stuck, "node_kubelet_not_acting")[0].covers == {"default/pod/b-0", "default/pod/b-1"}

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from functools import lru_cache
 
 from .base import (Finding, Snapshot, check, condition, event_time, events_about, meta, name, namespace, ready, spec,
                    status)
@@ -40,18 +41,31 @@ def _unscheduled(p: dict) -> bool:
             and not spec(p).get("schedulingGates"))
 
 
+def _placeholder(p: dict) -> bool:
+    """Overprovisioning pods run at a priority below zero so that real work evicts them: Pending is their job."""
+    return (spec(p).get("priority") or 0) < 0
+
+
+def _key(p: dict) -> str:
+    return f"{namespace(p)}/pod/{name(p)}"
+
+
 def _stuck(snap: Snapshot) -> list[tuple[dict, str]]:
-    """Pods the scheduler has refused for a while, with what it said. Gated and brand new pods are not stuck."""
-    failed = _pod_events(snap, "FailedScheduling")
+    """Pods the scheduler has refused for a while, with what it said. Gated, placeholder and brand new pods are not
+    stuck."""
+    failed: dict | None = None
     out = []
     for p in snap.get("pods"):
         c = condition(p, "PodScheduled")
-        age = _age(snap, p)
         if not _unscheduled(p) or c.get("status") != "False" or c.get("reason") == "SchedulingGated":
             continue
-        if age is None or age < _NEW:
+        age = _age(snap, p)
+        if age is None or age < _NEW or _placeholder(p):
             continue
-        msg = c.get("message") or next((e.get("message") or "" for e in failed.get((namespace(p), name(p)), [])), "")
+        msg = c.get("message")
+        if not msg:
+            failed = _pod_events(snap, "FailedScheduling") if failed is None else failed
+            msg = next((e.get("message") or "" for e in failed.get((namespace(p), name(p)), [])), "")
         out.append((p, msg))
     return out
 
@@ -107,16 +121,19 @@ _BLOCKING = ("spread", "antiaffinity", "ports", "volume_zone", "pods", "volume_l
 _EXCLUDING = ("selector", "taint", "cordoned")
 
 
-def _diagnose(message: str) -> tuple[str, set[str]]:
+@lru_cache(maxsize=4096)
+def _diagnose(message: str) -> tuple[str, frozenset[str]]:
     """The one cause that explains a pending pod, and its details. Nodes ruled out by selector, taint or cordon are
-    the background; what the remaining nodes failed on is the cause, so a shortage beats a control-plane taint."""
+    the background; what the remaining nodes failed on is the cause, so a shortage beats a control-plane taint. A
+    "down:N" detail says how many of the counted nodes carry a not-ready or unreachable taint."""
     t = (message or "").lower()
     if not _clauses(message):
         if "unbound" in t or "persistentvolumeclaim" in t or "persistent volume" in t:
-            return "storage", set()
-        return "other", {_cut(message) or "no reason was given"}
+            return "storage", frozenset()
+        return "other", frozenset({_cut(message) or "no reason was given"})
     totals: dict[str, int] = Counter()
     details: dict[str, set[str]] = defaultdict(set)
+    down = 0
     for n, text in _clauses(message):
         kind, detail = _kind(text)
         if kind == "ignore":
@@ -124,19 +141,21 @@ def _diagnose(message: str) -> tuple[str, set[str]]:
         totals[kind] += n
         if detail:
             details[kind].add(detail)
+        if kind == "taint" and re.search(r"not-ready|unreachable", text):
+            down += n
     if totals.get("storage") and not any(totals.get(k) for k in _BLOCKING):
-        return "storage", set()
+        return "storage", frozenset()
     for pool in (_BLOCKING, _EXCLUDING):
         present = [k for k in pool if totals.get(k)]
         if present:
             if pool is _BLOCKING and "capacity" in present:
                 top = max(present, key=lambda k: (totals[k], -_BLOCKING.index(k)))
                 if top != "capacity" and totals[top] > totals["capacity"]:
-                    return top, details[top]
-                return "capacity", details["capacity"]
+                    return top, frozenset(details[top])
+                return "capacity", frozenset(details["capacity"] | ({f"down:{down}"} if down else set()))
             top = max(present, key=lambda k: (totals[k], -pool.index(k)))
-            return top, details[top]
-    return "other", details.get("other") or {_cut(message)}
+            return top, frozenset(details[top])
+    return "other", frozenset(details.get("other") or {_cut(message)})
 
 
 # ── the autoscaler, shared by two checks ─────────────────────────────────────
@@ -171,6 +190,11 @@ _SCALE_TEXT = {
     "limit": ("its node group is already at its maximum size",
               "The autoscaler says the node group has reached its configured maximum, so it will not add more nodes.",
               "Raise the node group's maximum size, or lower what the pods ask for."),
+    "backoff": ("its node group is in backoff after a failed scale-up",
+                "The autoscaler tried to add nodes to the group, failed, and now waits before trying that group again "
+                "(a few minutes at first, up to half an hour). The failure itself is the ScaleUpFailed event.",
+                "Find the ScaleUpFailed event (kubectl -n kube-system describe configmap cluster-autoscaler-status) "
+                "and fix what it names; the backoff then expires."),
     "nogroup": ("no node group it manages could host them",
                 "The autoscaler checked its node groups and none could run these pods (selector, taint, affinity or "
                 "size), so adding nodes would not help.",
@@ -199,9 +223,8 @@ def _scaling_up(snap: Snapshot, p: dict, started: dict) -> bool:
 
 def _autoscaler_problems(snap: Snapshot) -> list[dict]:
     """Ways the autoscaler or Karpenter fails to add nodes right now, one entry per cause."""
-    stuck = _stuck(snap)
-    waiting = {(namespace(p), name(p)): (p, m) for p, m in stuck}
-    grows = {k for k, (p, m) in waiting.items() if _diagnose(m)[0] in ("capacity", "pods", "volume_limit")}
+    waiting = {(namespace(p), name(p)): m for p, m in _stuck(snap) if _diagnose(m)[0] != "storage"}
+    grows = {k for k, m in waiting.items() if _diagnose(m)[0] in ("capacity", "pods", "volume_limit")}
     out: dict[tuple[str, str], dict] = {}
 
     def add(key, via, evidence, pods, since=None):
@@ -218,34 +241,39 @@ def _autoscaler_problems(snap: Snapshot) -> list[dict]:
             msg = e.get("message") or ""
             add(_classify_cloud(msg) or "other", "autoscaler", [_cut(msg.split("source errors:", 1)[-1].strip())],
                 grows, event_time(e))
-    for (ns, pname), events in _pod_events(snap, "NotTriggerScaleUp", "FailedScheduling", within=1800).items():
-        if (ns, pname) not in waiting:
-            continue
-        for e in events:
-            msg = e.get("message") or ""
-            line = [f"{ns}/{pname}: {_cut(msg)}"]
-            if e.get("reason") == "NotTriggerScaleUp" and msg:
-                add("limit" if "max node group size reached" in msg else "nogroup", "autoscaler", line, [(ns, pname)],
-                    event_time(e))
-            elif "exceed limits for nodepool" in msg or "exceeds limits for nodepool" in msg:
-                add("nodepool_limit", "karpenter", line, [(ns, pname)], event_time(e))
+    seen = _pod_events(snap, "NotTriggerScaleUp", "TriggeredScaleUp", "FailedScheduling", within=1800)
+    for pod_key in waiting:
+        mine = seen.get(pod_key) or []  # newest first
+        if pod_key not in grows:
+            continue  # a taint or selector the scheduler already named is the better finding
+        verdict = next((e for e in mine if e.get("reason") in ("NotTriggerScaleUp", "TriggeredScaleUp")), None)
+        if verdict and verdict.get("reason") == "NotTriggerScaleUp" and verdict.get("message"):
+            msg = verdict["message"]
+            key = ("backoff" if "in backoff after failed scale-up" in msg
+                   else "limit" if "max node group size reached" in msg else "nogroup")
+            add(key, "autoscaler", [f"{pod_key[0]}/{pod_key[1]}: {_cut(msg)}"], [pod_key], event_time(verdict))
+        latest = next((e for e in mine if e.get("reason") == "FailedScheduling"), None)
+        if latest and re.search(r"exceeds? limits for nodepool", latest.get("message") or ""):
+            add("nodepool_limit", "karpenter", [f"{pod_key[0]}/{pod_key[1]}: {_cut(latest['message'])}"], [pod_key],
+                event_time(latest))
     for c in snap.get("nodeclaims"):
         age = _age(snap, c)
         if age is None or age < 10 * 60 or meta(c).get("deletionTimestamp"):
             continue
         launched, registered = condition(c, "Launched"), condition(c, "Registered")
-        if launched.get("status") == "False":
+        # Karpenter writes Unknown, with a reason, when a launch or a registration fails or has not happened yet
+        if launched.get("status") in ("False", "Unknown"):
             text = f"{launched.get('reason') or ''} {launched.get('message') or ''}"
             add(_classify_cloud(text) or "launch", "karpenter",
-                [_cut(f"{name(c)}: Launched=False ({launched.get('reason')}): {launched.get('message')}")], grows,
-                snap.now - age)
-        elif launched.get("status") == "True" and registered.get("status") == "False":
+                [_cut(f"{name(c)}: Launched={launched.get('status')} ({launched.get('reason')}): "
+                      f"{launched.get('message')}")], grows, snap.now - age)
+        elif launched.get("status") == "True" and registered.get("status") in ("False", "Unknown"):
             add("register", "karpenter", [f"{name(c)}: launched {dur(age)} ago, not registered as a node"], grows,
                 snap.now - age)
     return list(out.values())
 
 
-@check("scheduling", needs=("events", "pods"))
+@check("scheduling", needs=("events", "pods"), rank=30)
 def sched_autoscaler_stuck(snap: Snapshot):
     """The cluster autoscaler or Karpenter cannot add nodes: IP space, quota, cloud capacity, limits or bootstrap."""
     for d in sorted(_autoscaler_problems(snap), key=lambda d: (d["via"], d["key"])):
@@ -257,22 +285,35 @@ def sched_autoscaler_stuck(snap: Snapshot):
             step = "Read the autoscaler's own log for the full error (kubectl -n kube-system logs deploy/...)."
         else:
             tail, cause, step = _SCALE_TEXT[key]
-            title = {"limit": f"{who} won't add nodes for {_plural(n, 'pod')}: {tail}",
-                     "nogroup": f"{who} won't add nodes for {_plural(n, 'pod')}: {tail}",
+            wont = f"{who} won't add nodes for {_plural(n, 'pod')}: {tail}"
+            title = {"limit": wont, "nogroup": wont, "backoff": wont,
                      "register": tail[0].upper() + tail[1:]}.get(key, f"{who} can't add nodes: {tail}")
         yield Finding("sched_autoscaler_stuck", "scheduling", "broken" if n else "at_risk",
                       f"autoscaler/{d['via']}/{key}", title,
                       cause + (f" {_plural(n, 'pod')} {'is' if n == 1 else 'are'} waiting for them." if n else ""),
                       step, "kubectl get pods -A --field-selector=status.phase=Pending", d["evidence"][:5],
-                      since=d["since"], affects=n)
+                      since=d["since"], affects=n, covers={f"{ns}/pod/{pod}" for ns, pod in d["pods"]})
 
 
 # ── pending pods ─────────────────────────────────────────────────────────────
 
-def _too_large(snap: Snapshot, p: dict) -> list[tuple[str, float, float, str]]:
+def _largest(snap: Snapshot) -> dict[str, tuple[float, str]]:
+    """The most of each resource any one node can offer, and which node: computed once per check. Empty when there are
+    no nodes to judge by, or Karpenter, which can launch a bigger machine."""
+    if not snap.get("nodes") or snap.get("nodepools"):
+        return {}
+    best: dict[str, tuple[float, str]] = {}
+    for n in snap.get("nodes"):
+        for k, v in (status(n).get("allocatable") or {}).items():
+            q = quantity(v) or 0.0
+            if q > best.get(k, (0.0, ""))[0]:
+                best[k] = (q, name(n))
+    return best
+
+
+def _too_large(p: dict, largest: dict[str, tuple[float, str]]) -> list[tuple[str, float, float, str]]:
     """Resources the pod requests more of than any single node has: (resource, request, biggest, node)."""
-    nodes = snap.get("nodes")
-    if not nodes or snap.get("nodepools"):  # Karpenter can launch a bigger machine
+    if not largest:
         return []
     keys = set()
     for c in (spec(p).get("containers") or []) + (spec(p).get("initContainers") or []):
@@ -282,26 +323,19 @@ def _too_large(snap: Snapshot, p: dict) -> list[tuple[str, float, float, str]]:
         if k not in ("cpu", "memory", "ephemeral-storage") and "/" not in k and not k.startswith("hugepages"):
             continue
         want = pod_requests(p, k)
-        best, where = 0.0, ""
-        for n in nodes:
-            have = quantity((status(n).get("allocatable") or {}).get(k)) or 0.0
-            if have > best:
-                best, where = have, name(n)
+        best, where = largest.get(k, (0.0, ""))
         if want > best:
             out.append((k, want, best, where))
     return out
 
 
-def _siblings_ready(snap: Snapshot, p: dict) -> bool:
-    kind, owner = _owner(p)
-    if not owner:
-        return False
-    return any(ready(q) and _owner(q) == (kind, owner) and namespace(q) == namespace(p) and name(q) != name(p)
-               for q in snap.get("pods"))
+def _ready_owners(snap: Snapshot) -> Counter:
+    """How many ready pods each controller has, so a pending pod's ready siblings are found without a search."""
+    return Counter((namespace(p), *_owner(p)) for p in snap.get("pods") if _owner(p)[1] and ready(p))
 
 
 def _resources_text(details: set[str]) -> str:
-    words = sorted(_CAPACITY_WORDS.get(d, d) for d in details) or ["resources"]
+    words = sorted(_CAPACITY_WORDS.get(d, d) for d in details if not d.startswith("down:")) or ["resources"]
     return " and ".join(words) if len(words) < 3 else ", ".join(words[:-1]) + " and " + words[-1]
 
 
@@ -309,7 +343,15 @@ def _describe(kind: str, details: set[str], pods: list[dict], snap: Snapshot) ->
     """(what, cause, next step, command, extra evidence) for one group of pods stuck for the same reason."""
     cmd = "kubectl describe nodes"
     if kind == "capacity":
-        return (f"no node has enough {_resources_text(details)} free",
+        down = max([int(d[5:]) for d in details if d.startswith("down:")] or [0])
+        res = _resources_text(details)
+        if down:
+            return (f"{down} nodes are down and the rest have no {res} free",
+                    f"{_plural(down, 'node')} the scheduler counted carry the not-ready or unreachable taint, so they "
+                    "are gone, and the nodes left are too full: likely the shortage is the dead nodes.",
+                    "Bring the down nodes back (see the node findings), then add capacity if it is still short.", cmd,
+                    [])
+        return (f"no node has enough {res} free",
                 "The scheduler found every node it could use too full. Likely the cluster needs more nodes, or the "
                 "pods request more than they need.",
                 "Add capacity (or let the autoscaler), or lower the pods' requests; the 'Allocated resources' section "
@@ -365,18 +407,18 @@ def _describe(kind: str, details: set[str], pods: list[dict], snap: Snapshot) ->
             "Read the pod's events: the scheduler's message says what it wants.", "kubectl describe pod", [])
 
 
-@check("scheduling", needs=("pods",))
+@check("scheduling", needs=("pods",), rank=40)
 def sched_pods_pending(snap: Snapshot):
     """Pods the scheduler cannot place, grouped by the cause it gives (one finding per cause, not per pod)."""
     started = _pod_events(snap, "TriggeredScaleUp")
-    covered = {k for d in _autoscaler_problems(snap) for k in d["pods"]}
+    covered = {f"{ns}/pod/{pod}" for d in _autoscaler_problems(snap) for ns, pod in d["pods"]}
+    largest, siblings = _largest(snap), _ready_owners(snap)
     groups: dict[str, dict] = {}
     for p, msg in _stuck(snap):
         kind, details = _diagnose(msg)
-        if kind == "storage" or _too_large(snap, p):
+        if kind == "storage" or _too_large(p, largest):
             continue  # a volume that will not bind is a storage finding; a request nothing can hold has its own
-        if kind in ("capacity", "pods", "volume_limit") and (
-                (namespace(p), name(p)) in covered or _scaling_up(snap, p, started)):
+        if kind in ("capacity", "pods", "volume_limit") and (_key(p) in covered or _scaling_up(snap, p, started)):
             continue
         g = groups.setdefault(kind, {"pods": [], "details": set(), "msgs": []})
         g["pods"].append(p)
@@ -393,21 +435,23 @@ def sched_pods_pending(snap: Snapshot):
         evidence += [f"{x}: Pending for {dur(_age(snap, p) or 0)}" for x, p in list(zip(names, pods))[:3]]
         if n > 3:
             evidence.append(f"and {n - 3} more")
-        spaces = {namespace(p) for p in pods}
-        sev = "at_risk" if all(_siblings_ready(snap, p) for p in pods) else "broken"
+        spaces = sorted({namespace(p) for p in pods})
+        sev = "at_risk" if all(siblings[(namespace(p), *_owner(p))] for p in pods) else "broken"
         yield Finding("sched_pods_pending", "scheduling", sev,
-                      names[0] if n == 1 else f"{next(iter(spaces)) if len(spaces) == 1 else 'cluster'}/pods:{kind}",
+                      names[0] if n == 1 else f"{spaces[0] if len(spaces) == 1 else 'cluster'}/pods:{kind}",
                       f"{_plural(n, 'pod')} can't be scheduled: {what}", cause, step,
                       f"kubectl describe pod {name(pods[0])} -n {namespace(pods[0])}" if cmd == "kubectl describe pod"
                       else cmd,
-                      evidence[:5], since=snap.now - oldest, affects=n)
+                      evidence[:5], since=snap.now - oldest, affects=n, namespaces=spaces,
+                      covers={_key(p) for p in pods})
 
 
-@check("scheduling", needs=("pods", "nodes"))
+@check("scheduling", needs=("pods", "nodes"), rank=20)
 def sched_request_too_large(snap: Snapshot):
     """A pod that asks for more than any node has: it can never be scheduled, however long it waits."""
+    largest = _largest(snap)
     for p, msg in _stuck(snap):
-        big = _too_large(snap, p)
+        big = _too_large(p, largest)
         if not big or _diagnose(msg)[0] == "storage":
             continue
         res, want, best, where = big[0]
@@ -418,7 +462,8 @@ def sched_request_too_large(snap: Snapshot):
                       "Lower the pod's request, or add a node group with machines large enough for it.",
                       f"kubectl describe pod {name(p)} -n {namespace(p)}",
                       [f"requests {res}: {_fmt(res, want)}", f"the largest node ({where or 'none'}) has "
-                       f"{_fmt(res, best)} allocatable"], since=snap.now - (_age(snap, p) or 0))
+                       f"{_fmt(res, best)} allocatable"], since=snap.now - (_age(snap, p) or 0),
+                      namespaces=[namespace(p)], covers={_key(p)})
 
 
 # ── blocked creation: quota and LimitRange ───────────────────────────────────
@@ -427,10 +472,9 @@ _CONTROLLERS = {"ReplicaSet": "replicasets", "StatefulSet": "statefulsets", "Dae
                 "ReplicationController": ""}
 
 
-def _still_short(snap: Snapshot, kind: str, ns: str, who: str) -> bool | None:
+def _still_short(index: dict, kind: str, ns: str, who: str) -> bool | None:
     """Whether the controller still has fewer pods than it wants; None if it is not in the snapshot."""
-    key = _CONTROLLERS.get(kind)
-    obj = next((o for o in snap.get(key) if name(o) == who and namespace(o) == ns), None) if key else None
+    obj = index.get((kind, ns, who))
     if obj is None:
         return None
     s, st = spec(obj), status(obj)
@@ -449,17 +493,30 @@ _LIMIT_RANGE = re.compile(r"(maximum|minimum) (cpu|memory|storage|ephemeral-stor
                           r"ratio is [^,\]]+|(?:maximum|minimum) [\w-]+ usage per \w+ is [^,\]]+, but [^,\]]+")
 
 
-@check("scheduling", needs=("events",))
+def _owners_of_sets(snap: Snapshot) -> dict[tuple[str, str], str]:
+    """(namespace, ReplicaSet) -> the Deployment that owns it."""
+    out = {}
+    for r in snap.get("replicasets"):
+        ref = next((o for o in meta(r).get("ownerReferences") or [] if o.get("kind") == "Deployment"), None)
+        if ref:
+            out[(namespace(r), name(r))] = ref.get("name") or ""
+    return out
+
+
+@check("scheduling", needs=("events",), rank=20)
 def sched_quota_blocks_creation(snap: Snapshot):
     """A ResourceQuota or LimitRange makes the API server refuse the pods a ReplicaSet, StatefulSet or Job creates."""
-    groups: dict[tuple[str, str, str], dict] = defaultdict(lambda: {"who": [], "msgs": [], "since": None, "count": 0})
+    index = {(kind, namespace(o), name(o)): o for kind, key in _CONTROLLERS.items() if key for o in snap.get(key)}
+    deployments = _owners_of_sets(snap)
+    groups: dict[tuple[str, str, str], dict] = defaultdict(lambda: {"who": [], "msgs": [], "since": None, "count": 0,
+                                                                     "covers": set()})
     for e in events_about(snap, reasons=["FailedCreate"], within=1800):
         about = e.get("involvedObject") or e.get("regarding") or {}
         kind, who, ns = about.get("kind") or "", about.get("name") or "", about.get("namespace") or ""
         msg = e.get("message") or ""
         if kind not in _CONTROLLERS or "forbidden" not in msg:
             continue
-        short = _still_short(snap, kind, ns, who)
+        short = _still_short(index, kind, ns, who)
         if short is False or (short is None and snap.now - event_time(e) > 10 * 60):
             continue
         q = _QUOTA.search(msg)
@@ -473,9 +530,12 @@ def sched_quota_blocks_creation(snap: Snapshot):
         g = groups[key]
         if who not in g["who"]:
             g["who"].append(who)
+        owner = deployments.get((ns, who)) if kind == "ReplicaSet" else None
+        g["covers"].add(f"{ns}/deployment/{owner}" if owner else f"{ns}/{kind.lower()}/{who}")
         g["msgs"].append(msg)
         g["count"] += int(e.get("count") or 1)
         g["since"] = min(g["since"] or event_time(e), event_time(e))
+    quotas = {(namespace(o), name(o)): o for o in snap.get("resourcequotas")}
     for (ns, kind, qname), g in sorted(groups.items()):
         n, first = len(g["who"]), g["who"][0]
         names = f"{_plural(n, 'workload')}" if n > 1 else first
@@ -484,7 +544,7 @@ def sched_quota_blocks_creation(snap: Snapshot):
             limited = re.search(r"limited: (.*)$", msg)
             res = ", ".join(re.findall(r"([\w.\-/]+)=", limited.group(1))) if limited else ""
             needs_limits = "must specify" in msg
-            quota = next((o for o in snap.get("resourcequotas") if name(o) == qname and namespace(o) == ns), {})
+            quota = quotas.get((ns, qname), {})
             used = [f"{k}: {(status(quota).get('used') or {}).get(k)} of {v} used"
                     for k, v in (status(quota).get("hard") or {}).items() if (status(quota).get("used") or {}).get(k)]
             yield Finding(
@@ -497,7 +557,7 @@ def sched_quota_blocks_creation(snap: Snapshot):
                 "Raise the quota, free what the namespace holds, or lower the pods' requests"
                 + (" (and set limits on every container)." if needs_limits else "."),
                 f"kubectl -n {ns} describe quota {qname}",
-                (used[:2] + [_cut(msg)])[:5], since=g["since"], affects=n)
+                (used[:2] + [_cut(msg)])[:5], since=g["since"], affects=n, namespaces=[ns], covers=g["covers"])
         else:
             rules = sorted({m.group(0) for m in _LIMIT_RANGE.finditer(msg)})
             yield Finding(
@@ -506,7 +566,8 @@ def sched_quota_blocks_creation(snap: Snapshot):
                 f"The pod spec breaks a LimitRange rule: {'; '.join(rules)}. The API server refuses every pod, so the "
                 "workload stays short of replicas.",
                 "Change the container's requests or limits to fit the LimitRange, or change the LimitRange.",
-                f"kubectl -n {ns} describe limitrange", [_cut(msg)], since=g["since"], affects=n)
+                f"kubectl -n {ns} describe limitrange", [_cut(msg)], since=g["since"], affects=n, namespaces=[ns],
+                covers=g["covers"])
 
 
 # ── priority and preemption ──────────────────────────────────────────────────
@@ -531,7 +592,7 @@ def _default_sentence(default: dict, low: list[dict]) -> str:
             "new pod can evict them.")
 
 
-@check("scheduling", needs=("events",))
+@check("scheduling", needs=("events",), rank=40)
 def sched_preempted(snap: Snapshot):
     """Pods evicted to make room for higher-priority ones, in the last hour."""
     victims: dict[tuple[str, str], dict] = {}
@@ -540,6 +601,8 @@ def sched_preempted(snap: Snapshot):
         m = re.search(r"Preempted by (?:pod )?(\S+)", e.get("message") or "")
         victims.setdefault((about.get("namespace") or "", about.get("name") or ""),
                            {"by": m.group(1) if m else "", "msg": e.get("message") or "", "at": event_time(e)})
+    holders = {(namespace(p), _workload_prefix(name(p))) for p in snap.get("pods") if _placeholder(p)}
+    victims = {k: w for k, w in victims.items() if (k[0], _workload_prefix(k[1])) not in holders}  # evicted by design
     if not victims:
         return
     pods = {(namespace(p), name(p)): p for p in snap.get("pods")}
@@ -578,10 +641,12 @@ def sched_preempted(snap: Snapshot):
         "needs to be evicted; see which classes exist and who uses them.",
         "kubectl get priorityclasses",
         [_cut(f"{ns}/{n}: {w['msg']}") for (ns, n), w in sorted(victims.items(), key=lambda kv: -kv[1]['at'])[:5]],
-        since=min(w["at"] for w in victims.values()), affects=n)
+        since=min(w["at"] for w in victims.values()), affects=n,
+        namespaces=sorted({ns for ns, _ in victims}),
+        covers={_key(p) for p in waiting} | {f"{ns}/pod/{pod}" for ns, pod in victims})
 
 
-@check("scheduling", needs=("pods", "priorityclasses"))
+@check("scheduling", needs=("pods", "priorityclasses"), rank=40)
 def sched_default_priority(snap: Snapshot):
     """A global-default PriorityClass above pods that already run: the first new pod can evict them."""
     default, low = _default_class(snap), _unranked(snap)
@@ -596,7 +661,8 @@ def sched_default_priority(snap: Snapshot):
         "Give the long-running workloads a PriorityClass at least that high before the cluster fills, or drop "
         "globalDefault from the class.",
         "kubectl get pods -A -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,PRIORITY:.spec.priority",
-        [f"{ns}: {c} pods with priority 0" for ns, c in spaces.most_common(4)], affects=len(low))
+        [f"{ns}: {c} pods with priority 0" for ns, c in spaces.most_common(4)], affects=len(low),
+        namespaces=sorted(spaces))
 
 
 # ── all replicas on one node ─────────────────────────────────────────────────
@@ -623,14 +689,10 @@ def _could_run_on(p: dict, n: dict) -> bool:
     return all(_tolerates(p, t) for t in spec(n).get("taints") or [] if t.get("effect") in ("NoSchedule", "NoExecute"))
 
 
-@check("scheduling", needs=("pods", "nodes"))
+@check("scheduling", needs=("pods", "nodes"), rank=40)
 def sched_replicas_on_one_node(snap: Snapshot):
     """Every replica of a workload on one node while others could take them: that node is a single point of failure."""
-    owners = {}
-    for r in snap.get("replicasets"):
-        ref = next((o for o in meta(r).get("ownerReferences") or [] if o.get("kind") == "Deployment"), None)
-        if ref:
-            owners[(namespace(r), name(r))] = ref.get("name")
+    owners = _owners_of_sets(snap)
     wanted = {(namespace(d), name(d)): spec(d).get("replicas", 1) for d in snap.get("deployments")}
     wanted.update({(namespace(s), name(s)): spec(s).get("replicas", 1) for s in snap.get("statefulsets")})
     groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
@@ -672,12 +734,12 @@ def sched_replicas_on_one_node(snap: Snapshot):
         "replicas land on different nodes.",
         f"kubectl get pods -n {first[0]} -o wide",
         [f"{ns}/{who}: {c} replicas, all on {host}" for ns, who, c, host in found[:5]],
-        affects=sum(c for _, _, c, _ in found))
+        affects=sum(c for _, _, c, _ in found), namespaces=sorted({ns for ns, _, _, _ in found}))
 
 
 # ── nothing is scheduling at all ─────────────────────────────────────────────
 
-@check("scheduling", needs=("pods",))
+@check("scheduling", needs=("pods",), rank=40)
 def sched_scheduler_silent(snap: Snapshot):
     """Pods no scheduler has judged for minutes (no PodScheduled condition): their scheduler is down or absent."""
     by_scheduler: dict[str, list[dict]] = defaultdict(list)
@@ -703,4 +765,4 @@ def sched_scheduler_silent(snap: Snapshot):
              f"kubectl get pods -A | grep -i {who}"),
             [f"{namespace(p)}/{name(p)}: Pending for {dur(_age(snap, p) or 0)}, no PodScheduled condition"
              for p in ps[:5]],
-            affects=n)
+            affects=n, namespaces=sorted({namespace(p) for p in ps}), covers={_key(p) for p in ps})

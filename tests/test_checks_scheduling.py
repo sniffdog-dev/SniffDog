@@ -506,3 +506,140 @@ def test_new_gated_or_already_judged_pods_are_not_a_silent_scheduler():
     fresh = unseen("fresh", age=MIN)
     judged = pending("judged", age=15 * MIN)
     assert findings(snap(nodes=three_nodes(), pods=[gated, fresh, judged]), "sched_scheduler_silent") == []
+
+
+# ── review fixes ─────────────────────────────────────────────────────────────
+
+def test_overprovisioning_placeholders_are_meant_to_wait_and_to_be_evicted():
+    ph = pending("overprov-5d9-x9", owner=("ReplicaSet", "overprov-5d9"), priority=-10)
+    ev = [event("Preempted", "Pod", "overprov-5d9-a1", "Preempted by default/web-1 on node n1", ago=20 * MIN)]
+    s = snap(nodes=three_nodes(), pods=[ph, pod("web-1")], events=ev)
+    assert findings(s, "sched_pods_pending") == [] and findings(s, "sched_preempted") == []
+    real = [event("Preempted", "Pod", "batch-1", "Preempted by default/web-1 on node n1", ns="batch")] + ev
+    [f] = findings(snap(nodes=three_nodes(), pods=[ph, pod("web-1")], events=real), "sched_preempted")
+    assert "1 pod " in f.title and "batch" in " ".join(f.evidence)
+
+
+def test_dead_nodes_behind_a_shortage_are_said_to_be_down():
+    msg = ("0/3 nodes are available: 1 Insufficient cpu, 2 node(s) had untolerated taint "
+           "{node.kubernetes.io/unreachable: }. preemption: 0/3 nodes are available: 1 No preemption victims found "
+           "for incoming pod, 2 Preemption is not helpful for scheduling.")
+    [f] = findings(snap(nodes=three_nodes(), pods=[pending(f"w-{i}", msg) for i in range(3)]), "sched_pods_pending")
+    assert "2 nodes are down" in f.title and "unreachable" in f.cause and "node findings" in f.next_step
+    plain = "0/3 nodes are available: 1 Insufficient cpu, 2 node(s) had untolerated taint {dedicated: gpu}."
+    [g] = findings(snap(nodes=three_nodes(), pods=[pending("w", plain)]), "sched_pods_pending")
+    assert "down" not in g.title
+
+
+def test_a_scale_up_that_followed_a_refusal_clears_it_per_pod():
+    ev = [event("NotTriggerScaleUp", "Pod", "a", "pod didn't trigger scale-up: 1 max node group size reached",
+                ago=14 * MIN),
+          event("TriggeredScaleUp", "Pod", "a", "pod triggered scale-up", ago=MIN)]
+    assert findings(snap(nodes=three_nodes(), pods=[pending("a", age=15 * MIN)], events=ev),
+                    "sched_autoscaler_stuck") == []
+    refused_last = [{**ev[0], "lastTimestamp": at(2 * MIN)}, {**ev[1], "lastTimestamp": at(20 * MIN)}]
+    got = findings(snap(nodes=three_nodes(), pods=[pending("a", age=25 * MIN)], events=refused_last),
+                   "sched_autoscaler_stuck")
+    assert len(got) == 1
+
+
+def test_a_node_group_in_backoff_is_its_own_cause():
+    ev = [event("NotTriggerScaleUp", "Pod", "w", "pod didn't trigger scale-up: 1 in backoff after failed scale-up")]
+    [f] = findings(snap(nodes=three_nodes(), pods=[pending("w")], events=ev), "sched_autoscaler_stuck")
+    assert "backoff" in f.title and f.ref.endswith("/backoff") and "no node group" not in f.title.lower()
+    assert "ScaleUpFailed" in f.cause
+
+
+def test_karpenter_conditions_can_be_unknown_as_well_as_false():
+    def claim(n, launched, registered, reason, message=""):
+        return {"metadata": {"name": n, "creationTimestamp": at(20 * MIN)}, "status": {"conditions": [
+            {"type": "Launched", "status": launched, "reason": reason, "message": message},
+            {"type": "Registered", "status": registered, "reason": reason, "message": message}]}}
+
+    s = snap(nodes=three_nodes(), nodeclaims=[
+        claim("c1", "Unknown", "Unknown", "InsufficientCapacity", "all instance types unavailable"),
+        claim("c2", "True", "Unknown", "NodeNotFound", "Node not registered with cluster")])
+    titles = " | ".join(f.title.lower() for f in findings(s, "sched_autoscaler_stuck"))
+    assert "capacity" in titles and "never joined" in titles
+
+
+def test_a_pod_waiting_for_an_unbound_claim_is_not_an_autoscaler_finding():
+    p = pending("db-0", "0/3 nodes are available: pod has unbound immediate PersistentVolumeClaims. preemption: "
+                "0/3 nodes are available: 3 Preemption is not helpful for scheduling.")
+    ev = [event("NotTriggerScaleUp", "Pod", "db-0",
+                "pod didn't trigger scale-up: 1 pod has unbound immediate PersistentVolumeClaims")]
+    s = snap(nodes=three_nodes(), pods=[p], events=ev)
+    assert findings(s, "sched_autoscaler_stuck") == [] and findings(s, "sched_pods_pending") == []
+
+
+def test_what_each_scheduling_finding_covers_and_whose_problem_it_is():
+    s = snap(nodes=three_nodes(), pods=[pending(f"web-{i}", owner=("ReplicaSet", f"web-{i}")) for i in range(14)])
+    [f] = findings(s, "sched_pods_pending")
+    assert f.covers == {f"default/pod/web-{i}" for i in range(14)} and f.namespaces == ["default"]
+    other = snap(nodes=three_nodes(), pods=[pending("a", ns="shop"), pending("b", ns="batch")])
+    assert sorted(findings(other, "sched_pods_pending")[0].namespaces) == ["batch", "shop"]
+    big = snap(nodes=[node("n1", mem="16Gi")], pods=[pending("big", requests={"memory": "64Gi"}, ns="shop")])
+    [t] = findings(big, "sched_request_too_large")
+    assert t.covers == {"shop/pod/big"} and t.namespaces == ["shop"]
+    quota = snap(events=[event("FailedCreate", "ReplicaSet", "web-7d9", QUOTA)],
+                 replicasets=deployment_chain("web")[0])
+    [q] = findings(quota, "sched_quota_blocks_creation")
+    assert "default/deployment/web" in q.covers and q.namespaces == ["default"]
+    silent = snap(nodes=three_nodes(), pods=[unseen("u1", age=15 * MIN), unseen("u2", age=15 * MIN)])
+    assert findings(silent, "sched_scheduler_silent")[0].covers == {"default/pod/u1", "default/pod/u2"}
+
+
+def test_the_autoscaler_covers_every_pod_it_explains_and_is_cluster_wide():
+    ev = [event("ScaleUpFailed", "ConfigMap", "cluster-autoscaler-status", "Quota 'CPUS' exceeded", ago=4 * MIN,
+                ns="kube-system")]
+    s = snap(nodes=three_nodes(), pods=[pending(f"a{i}", ns="shop") for i in range(8)], events=ev)
+    [f] = findings(s, "sched_autoscaler_stuck")
+    assert f.covers == {f"shop/pod/a{i}" for i in range(8)} and f.namespaces == []
+    assert findings(s, "sched_pods_pending") == []
+
+
+def test_preemption_covers_the_replacements_that_cannot_run():
+    ev = [event("Preempted", "Pod", "ingester-prod-2", "Preempted by cortex-big/ingester-new-0 on node n1", ns="prod")]
+    s = snap(nodes=three_nodes(), events=ev,
+             pods=[pending("ingester-prod-1", ns="prod", owner=("StatefulSet", "ingester-prod"), age=6 * MIN)])
+    [f] = findings(s, "sched_preempted")
+    assert "prod/pod/ingester-prod-1" in f.covers and f.namespaces == ["prod"]
+
+
+def test_ranks_say_how_close_to_the_root_each_check_looks():
+    rank = {c.name: c.rank for c in base._CHECKS.values() if c.fn.__module__ == scheduling.__name__}
+    assert rank["sched_quota_blocks_creation"] == 20 and rank["sched_request_too_large"] == 20
+    assert rank["sched_autoscaler_stuck"] == 30
+    assert all(r == 40 for n, r in rank.items()
+               if n not in ("sched_quota_blocks_creation", "sched_request_too_large", "sched_autoscaler_stuck"))
+
+
+def test_big_clusters_stay_fast():
+    """10,200 pods, 1,000 nodes, 1,800 of the pods Pending, 20,000 events: each check well under a second."""
+    import time
+    msg = "0/1000 nodes are available: 1000 Insufficient cpu."
+    nodes = [node(f"n{i}") for i in range(1000)]
+    running = [pod(f"d{i}-1-{j}", ns=f"ns{i % 200}", node_name=f"n{(i * 8 + j) % 1000}",
+                   owner=("ReplicaSet", f"d{i}-1"), requests={"cpu": "100m", "memory": "128Mi"})
+               for i in range(1050) for j in range(8)]
+    waiting = [pending(f"p{i}-1-{j}", msg, ns=f"ns{i % 200}", owner=("ReplicaSet", f"p{i}-1"),
+                       requests={"cpu": "100m", "memory": "128Mi"}) for i in range(225) for j in range(8)]
+    events = [event("FailedScheduling", "Pod", f"p{i % 225}-1-{i % 8}", msg, ago=i % 3000, ns=f"ns{(i % 225) % 200}")
+              for i in range(20000)]
+    s = snap(nodes=nodes, pods=running + waiting, events=events)
+    assert len(s.get("pods")) >= 10200
+    slow = {}
+    for c in base._CHECKS.values():
+        if c.fn.__module__ == scheduling.__name__:
+            t = time.perf_counter()
+            list(c.fn(s))
+            slow[c.name] = time.perf_counter() - t
+    assert all(v < 1.5 for v in slow.values()), slow
+
+
+def test_a_taint_the_scheduler_already_named_is_not_repeated_as_an_autoscaler_finding():
+    msg = "0/3 nodes are available: 3 node(s) had untolerated taint {gpu: true}."
+    ev = [event("NotTriggerScaleUp", "Pod", "w",
+                "pod didn't trigger scale-up: 1 node(s) had untolerated taint {gpu: true}")]
+    s = snap(nodes=three_nodes(), pods=[pending("w", msg)], events=ev)
+    assert findings(s, "sched_autoscaler_stuck") == [] and len(findings(s, "sched_pods_pending")) == 1
