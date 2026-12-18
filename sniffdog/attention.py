@@ -194,8 +194,15 @@ def needs_you(*, fixes: list[dict] | None = None, timers: list[dict] | None = No
         elif t.get("status") == "armed" and left <= 10 * 60:
             out.append(Need(f"{t['id']} is undone in {max(0, int(left // 60))} min unless kept", "keep or undo it",
                             "k", t["id"], urgent=left <= 3 * 60))
-    for f in fixes if fixes is not None else _fixes():
+    listed = list(fixes if fixes is not None else _fixes())
+    solved: dict = {}  # workload -> when a fix for it was last proven
+    for f in listed:
+        if f.get("status") == "confirmed" and f.get("workload"):
+            solved[f["workload"]] = max(solved.get(f["workload"], 0.0), f.get("updated_at") or 0.0)
+    for f in listed:
         if f.get("status") in ("proposed", "awaiting_approval"):
+            if (f.get("updated_at") or now) < solved.get(f.get("workload"), 0.0):
+                continue  # planned for trouble that another fix has ended since
             out.append(Need(f"fix {f['id']} for {f.get('workload') or '?'} waits for approval", "approve or reject it",
                             "a", f["id"]))
     unread = [m for m in (inbox if inbox is not None else _inbox()) if not (m.get("read") or m.get("read_at"))]

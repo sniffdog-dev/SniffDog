@@ -74,3 +74,17 @@ def test_observed_work_asks_for_review_until_it_is_reviewed():
     assert any("would have investigated" in n.what for n in attention.needs_you(fixes=[], timers=[], inbox=[]))
     attention.mark_reviewed()
     assert attention.needs_you(fixes=[], timers=[], inbox=[]) == []
+
+
+def test_a_planned_fix_stops_asking_once_another_one_was_proven():
+    """Seen in a real session: the cache was made smaller and shipped, and two planned alternatives still asked for approval."""
+    planned = {"id": "f1", "status": "proposed", "workload": "shop/checkout", "updated_at": 100.0}
+    proven = {"id": "f2", "status": "confirmed", "workload": "shop/checkout", "updated_at": 200.0}
+
+    def asks(*fixes):
+        return [n.ref for n in attention.needs_you(fixes=list(fixes), timers=[], inbox=[], now=300.0)]
+
+    assert asks(planned, proven) == []
+    assert asks(planned, {**proven, "workload": "shop/cart"}) == ["f1"]
+    assert asks({**planned, "updated_at": 250.0}, proven) == ["f1"]  # planned after that fix: the trouble is back
+    assert asks(planned, {**proven, "status": "refuted"}) == ["f1"]

@@ -725,7 +725,7 @@ class Home(App[None]):
             pane.update("")
             return
         now = (self.brief or {}).get("now") or time.time()
-        width = max(36, (pane.parent.size.width if pane.parent else 0) - 6) if pane.parent and pane.parent.size.width             else 60  # the brief's own words, wrapped to this pane
+        width = max(24, (pane.parent.size.width if pane.parent else 0) - 6) if pane.parent and pane.parent.size.width             else 60  # the brief's own words, wrapped to this pane
         if key.startswith("c"):
             from . import looks
 

@@ -3,7 +3,12 @@
 import importlib.util
 from pathlib import Path
 
-spec = importlib.util.spec_from_file_location("show", Path(__file__).resolve().parents[1] / ".github/first-run/show.py")
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / ".github/first-run/show.py"
+if not SCRIPT.is_file():
+    pytest.skip("the recording script is in the repository, not in the installed program", allow_module_level=True)
+spec = importlib.util.spec_from_file_location("show", SCRIPT)
 show = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(show)
 
