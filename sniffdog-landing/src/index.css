@@ -412,3 +412,9 @@ sup a { text-decoration: none; color: var(--pen); font-weight: 600; padding-left
 
 .real-run { display: block; width: 100%; height: auto; max-width: 1079px; margin-top: 18px; border-radius: 8px;
   box-shadow: 0 1px 0 rgba(0,0,0,.06), 0 12px 32px rgba(23,33,27,.12); }
+
+/* Vision page */
+.vision .ticks { margin-top: 24px; }
+.vision .after { margin-top: 24px; color: var(--ink-2); }
+.cards .road { display: flex; flex-direction: column; gap: 12px; }
+.cards .road p { flex: none; }

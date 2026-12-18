@@ -7,6 +7,7 @@ const NAV: Array<[string, string]> = [
   ['/features', 'Features'],
   ['/docs/claude-code', 'Integrations'],
   ['/pricing', 'Pricing'],
+  ['/vision', 'Vision'],
   [SOURCE_REPO, 'GitHub'],
   ['/docs', 'Docs'], // keep last: it is the one link phones show
 ];
@@ -59,6 +60,7 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
           </nav>
           <nav aria-label="Company" className="foot-col">
             <h2>Company</h2>
+            <a href="/vision">Vision and roadmap</a>
             <a href="/terms">Terms</a>
             <a href="/privacy">Privacy</a>
             <a href="/refunds">Refunds</a>

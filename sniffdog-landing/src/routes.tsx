@@ -5,6 +5,7 @@ import { Home } from './pages/Home';
 import { ClaudeCodeDoc, CliDoc, DocsHome, InstallDoc, McpDoc, MemoryDoc, VerificationDoc } from './pages/Docs';
 import { NotFound } from './pages/NotFound';
 import { Pricing } from './pages/Pricing';
+import { Vision } from './pages/Vision';
 import { Privacy } from './pages/Privacy';
 import { Terms } from './pages/Terms';
 import { Refunds } from './pages/Refunds';
@@ -82,6 +83,13 @@ export const ROUTES: Route[] = [
     title: 'Sniffdog features: investigation, verification and receipts',
     description: 'Everything in Sniffdog: Kubernetes incident investigation, fix verification against a control, fix tracking with tamper-evident receipts, memory, GitOps, and verification for AI agents.',
     render: () => <Features />,
+  },
+  {
+    updated: '2026-12-18',
+    path: '/vision', kind: 'page',
+    title: 'Sniffdog vision and roadmap',
+    description: 'Where Sniffdog is going: what you can use today, what is coming next, and bloodhound, our own model for operations work.',
+    render: () => <Vision />,
   },
   {
     updated: '2026-12-05',
