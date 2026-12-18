@@ -19,7 +19,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
-import httpx
+from .later import httpx
 import typer
 
 from . import __version__

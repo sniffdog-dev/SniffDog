@@ -14,7 +14,6 @@ from typing import Callable
 
 from rich.box import ROUNDED
 from rich.console import Console, Group
-from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
@@ -367,6 +366,8 @@ class ChatUI:
                 self._status.start()
 
     def message(self, text: str) -> None:
+        from rich.markdown import Markdown  # loaded with the first answer
+
         self._writing = ""  # the preview gives way to the finished, rendered message
         self._relabel()
         self._quiet(lambda: (self.console.print(), self.console.print(Markdown(text.strip())),

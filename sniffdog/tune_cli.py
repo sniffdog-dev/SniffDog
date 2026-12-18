@@ -23,10 +23,12 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from backend.harness import tune as T
 
 
 from . import kit
+from .later import Later
+
+T = Later("backend.harness.tune")
 
 CLIENTS: Callable[[], "kit.Kube"] = lambda: kit.kube()  # noqa: E731 - tests replace it
 CLOCK: Callable[[], float] = time.monotonic

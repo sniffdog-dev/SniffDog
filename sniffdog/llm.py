@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import httpx
+from .later import httpx
 
 from .backends import HOME, CLIError
 

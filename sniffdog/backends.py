@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-import httpx
+from .later import httpx
 
 HOME = Path(os.getenv("SNIFFDOG_HOME", Path.home() / ".sniffdog"))
 CREDENTIALS = HOME / "credentials.json"

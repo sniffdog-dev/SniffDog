@@ -212,3 +212,15 @@ def test_a_long_title_is_wrapped_and_not_cut():
 
 def test_the_agent_offers_the_next_step_instead_of_a_command():
     assert "offer to do the next step yourself" in " ".join(agent.SYSTEM_PROMPT.split())
+
+
+def test_starting_does_not_load_what_only_some_commands_need():
+    """Every command pays for what the CLI imports. These cost about 0.3 s together."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    heavy = ("httpx", "pydantic", "kubernetes", "langchain_core", "textual", "prompt_toolkit", "markdown_it")
+    code = f"import sys, sniffdog.cli; print([m for m in {heavy!r} if m in sys.modules])"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=Path(__file__).parents[1])
+    assert out.stdout.strip() == "[]", out.stdout + out.stderr[-500:]
