@@ -13,6 +13,7 @@ import contextlib
 import datetime as _dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -275,22 +276,33 @@ def _connect(context: Optional[str]) -> U.Clients:
 def _cluster_id(clients) -> str:
     from backend.harness import kube
 
-    return kube.cluster_id(clients.context or None) if getattr(clients, "api", None) is not None else ""
+    return kube.cluster_mark(clients.context or None) if getattr(clients, "api", None) is not None else ""
 
 
 def _is_its_cluster(rec: dict, clients) -> bool:
-    """Is this the cluster the change was made on? A context name may mean another one by now, or on this machine."""
+    """Is this the cluster the change was made on? A context name may mean another one by now, or on this machine. Only
+    two marks of the same kind that differ say no: an undo must not be refused over a doubt."""
     made_on = rec.get("cluster") or ""
     here = _cluster_id(clients) if made_on else ""
-    return not made_on or not here or made_on == here
+    return made_on[:3] != here[:3] or made_on == here
 
 
-def _connect_to(rec: dict) -> U.Clients:
+_ELSEWHERE = {"kubectl": ("--kubeconfig", "--server", "-s", "--cluster"), "helm": ("--kubeconfig", "--kube-apiserver")}
+
+
+def _goes_elsewhere(argv: list[str]) -> str:
+    """The option with which a command picks its cluster itself, past what is being watched; empty when there is none."""
+    program = re.split(r"[\\/]", argv[0])[-1].lower().removesuffix(".exe") if argv else ""
+    own = argv[1:argv.index("--")] if "--" in argv else argv[1:]
+    return next((o for tok in own for o in _ELSEWHERE.get(program, ()) if tok == o or tok.startswith(f"{o}=")), "")
+
+
+def _connect_to(rec: dict, force: bool = False) -> U.Clients:
     clients = _connect(rec.get("context") or None)
-    if not _is_its_cluster(rec, clients):
+    if not force and not _is_its_cluster(rec, clients):
         _console().print(f"[red]error:[/] {escape(rec['id'])} was made on another cluster that is also called "
                          f"{escape(rec.get('context') or '?')}. Nothing was done. Choose that cluster with `sniffdog connect`, then "
-                         "run this again.")
+                         "run this again. If you are sure it is the same cluster: sniffdog try undo --force.")
         raise typer.Exit(1)
     return clients
 
@@ -348,6 +360,10 @@ def try_cmd(
         change_id = rest[0] if rest else None
         return keep(change_id) if argv[0] == "keep" else undo_cmd(change_id, force=force or "--force" in argv)
     seconds = kit.duration(for_, U.MIN_SECONDS, U.MAX_SECONDS)
+    if option := _goes_elsewhere(argv):
+        console.print(f"[red]error:[/] {option} sends the command to a cluster that the undo timer is not watching. Nothing was "
+                      "run. Choose the cluster with `sniffdog connect` (or name it with --context), then leave that option out.")
+        raise typer.Exit(2)
     target = U.command_target(argv)
     if target["all_namespaces"] and not namespace:
         console.print("[red]error:[/] the command works on every namespace, and the undo timer watches one. Run it "
@@ -383,7 +399,8 @@ def try_cmd(
     try:
         from backend.harness import kube
 
-        with kube.env_on(clients.context) as env:  # the cluster that is watched, whatever kubectl's own current context is
+        own_config = "config" in argv[1:2]  # `kubectl config ...` edits the person's kubeconfig: that one, not ours
+        with kube.env_on("" if own_config else clients.context) as env:  # the cluster that is watched, whatever kubectl's own current context is
             code = subprocess.call(_resolve(argv), env=env)
     except FileNotFoundError:
         console.print(f"[red]error:[/] {escape(argv[0])} was not found on PATH. Nothing ran, nothing changed.")
@@ -746,7 +763,7 @@ def undo_cmd(change_id: Optional[str] = typer.Argument(None, help="the change id
     if rec.get("status") == U.NO_CHANGE:
         console.print(f"{escape(rec['id'])} changed nothing, so there is nothing to undo.")
         return
-    clients = _connect_to(rec)
+    clients = _connect_to(rec, force=force is True)
     changes = [U.Change.from_dict(c) for c in rec.get("changes") or []]
     moved = []
     for c in changes:

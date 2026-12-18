@@ -164,6 +164,14 @@ def allowed(action: str, user: str) -> bool:
     return not approvers or user in approvers
 
 
+def _clients_for(rec: dict):
+    """The cluster a change was made on; None when its context name means another one here."""
+    from . import try_cli
+
+    clients = try_cli.CLIENTS(rec.get("context") or None)
+    return clients if try_cli._is_its_cluster(rec, clients) else None
+
+
 def act(action: str, ref: str, user_id: str, user_name: str) -> str:
     """Carry out one button; returns what to say in the channel."""
     from backend.harness import journal
@@ -179,7 +187,10 @@ def act(action: str, ref: str, user_id: str, user_name: str) -> str:
         rec = U.load(ref)
         if rec is None or rec.get("status") != U.ARMED:
             return f"`{ref}` is not on an undo timer any more ({(rec or {}).get('status', 'unknown')})."
-        clients = try_cli.CLIENTS(rec.get("context") or None)
+        clients = _clients_for(rec)
+        if clients is None:
+            return (f":x: `{ref}` was made on another cluster that is also called {rec.get('context')}. Nothing was done: choose that "
+                    "cluster with `sniffdog connect` where this bot runs.")
         if action == "try_keep":
             U.disarm(clients, rec["namespace"], rec["id"])
             try_cli._finish(rec, U.KEPT, f"kept by {by}")

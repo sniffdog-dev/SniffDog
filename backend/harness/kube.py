@@ -63,7 +63,7 @@ def env_on(context: str):
     fd, path = tempfile.mkstemp(prefix="sniffdog-", suffix=".yaml")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(f"apiVersion: v1\nkind: Config\ncurrent-context: {json.dumps(context)}\n")
+            fh.write(f"apiVersion: v1\nkind: Config\ncurrent-context: {json.dumps(context, ensure_ascii=False)}\n")
         yield {**env, "KUBECONFIG": os.pathsep.join([path, *files])}
     finally:
         with contextlib.suppress(OSError):
@@ -335,6 +335,22 @@ def cluster_id(context: str | None = None, timeout: float = 4.0) -> str:
         basis = uid or f"server:{api.configuration.host}"
     _CLUSTER_IDS[key] = hashlib.sha256(basis.encode()).hexdigest()[:16]
     return _CLUSTER_IDS[key]
+
+
+def cluster_mark(context: str | None = None) -> str:
+    """What tells this cluster from another of the same name, from the kubeconfig alone: "ca:..." from its certificate
+    authority, else "at:..." from its address. Never a request: a slow cluster must not look like another one."""
+    import hashlib
+
+    try:
+        cfg = api_client(context).configuration
+    except Exception:  # noqa: BLE001 - no kubeconfig: nothing to tell apart
+        return ""
+    try:
+        with open(cfg.ssl_ca_cert, "rb") as fh:
+            return "ca:" + hashlib.sha256(fh.read().strip()).hexdigest()[:16]
+    except (OSError, TypeError):
+        return "at:" + hashlib.sha256((cfg.host or "").rstrip("/").lower().encode()).hexdigest()[:16]
 
 
 def cluster_label(context: str | None = None) -> str:

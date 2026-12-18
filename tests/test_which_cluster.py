@@ -309,3 +309,82 @@ def test_a_command_to_copy_works_in_the_persons_own_shell(machine):
     connect.choose("b", machine.other)
     said = connect.in_your_shell("kubectl get pods")
     assert said.startswith("kubectl --kubeconfig ") and "other.yaml" in said and said.endswith(" --context b get pods")
+
+
+def test_undo_is_not_refused_because_the_cluster_answers_badly(machine, monkeypatch):
+    """Without a certificate in the kubeconfig an id may come from a read that can fail, and fail just when it matters."""
+    from sniffdog import try_cli
+
+    connect.choose("b", machine.default)
+    clients = NS(api=kube.api_client(), context="b")
+    monkeypatch.setattr(kube, "get_json", lambda *a, **k: (_ for _ in ()).throw(TimeoutError()))
+    assert try_cli._is_its_cluster({"cluster": try_cli._cluster_id(clients)}, clients)
+    for other_basis in ("at:0123", "0123456789abcdef", ""):  # known in another way: no proof that it is another cluster
+        assert try_cli._is_its_cluster({"cluster": other_basis}, clients)
+    assert not try_cli._is_its_cluster({"cluster": "ca:0123"}, clients)
+
+
+def test_a_person_can_insist_on_undoing(machine, monkeypatch):
+    import typer
+
+    from sniffdog import try_cli
+
+    connect.choose("b", machine.default)
+    monkeypatch.setattr(try_cli, "CLIENTS", lambda ctx: NS(api=kube.api_client(), context="b"))
+    rec = {"id": "ch_1", "context": "b", "cluster": "ca:0123"}
+    with pytest.raises(typer.Exit):
+        try_cli._connect_to(rec)
+    assert try_cli._connect_to(rec, force=True).context == "b"
+
+
+@pytest.mark.parametrize("argv", [["kubectl", "--kubeconfig", "x.yaml", "-n", "shop", "set", "env", "deploy/web", "A=1"],
+                                  ["kubectl", "--kubeconfig=x.yaml", "apply", "-f", "a"], ["kubectl", "-s", "https://x", "apply", "-f", "a"],
+                                  ["kubectl", "--cluster", "x", "apply", "-f", "a"], ["helm", "--kube-apiserver", "https://x", "upgrade"]])
+def test_try_refuses_a_command_that_goes_where_it_is_not_watching(machine, monkeypatch, argv):
+    from typer.testing import CliRunner
+
+    from sniffdog import cli, try_cli
+
+    monkeypatch.setattr(try_cli.subprocess, "call", lambda *a, **k: pytest.fail("it ran"))
+    out = CliRunner().invoke(cli.app, ["try", "--", *argv])
+    assert out.exit_code == 2 and "sniffdog connect" in out.output and "Nothing was run" in out.output
+
+
+def test_what_comes_after_the_dashes_is_not_kubectls(machine):
+    from sniffdog.try_cli import _goes_elsewhere
+
+    assert _goes_elsewhere(["kubectl", "exec", "web", "--", "app", "--server", "x"]) == ""
+    assert _goes_elsewhere(["sh", "deploy.sh", "--server", "x"]) == ""
+
+
+def test_any_context_name_reaches_the_command(machine):
+    name = "prod 🐕 é\"x"
+    kubeconfig(Path(machine.default), "a", a="default-a")
+    text = Path(machine.default).read_text(encoding="utf-8")
+    Path(machine.default).write_text(text.replace("contexts:\n", "contexts:\n- name: 'prod 🐕 é\"x'\n  context: {cluster: a, user: u}\n"),
+                                     encoding="utf-8")
+    with kube.env_on(name) as env:
+        first = env["KUBECONFIG"].split(os.pathsep)[0]
+        assert kube.current_in([first]) == name and "🐕" in Path(first).read_text(encoding="utf-8")
+
+
+def test_a_copied_command_is_quoted_for_the_shell(machine, monkeypatch):
+    monkeypatch.setattr(connect, "_OURS", {"SNIFFDOG_KUBE_CONTEXT": "a;rm"})
+    monkeypatch.setenv("SNIFFDOG_KUBE_CONTEXT", "a;rm")
+    assert connect.in_your_shell("kubectl get pods") in ("kubectl --context 'a;rm' get pods", 'kubectl --context "a;rm" get pods')
+
+
+def test_the_slack_buttons_check_the_cluster_too(machine, monkeypatch):
+    from sniffdog import slack, try_cli
+
+    asked = []
+    monkeypatch.setattr(try_cli, "_is_its_cluster", lambda rec, clients: asked.append(rec["id"]) or False)
+    assert slack._clients_for({"id": "ch_9", "context": "b"}) is None and asked == ["ch_9"]
+
+
+@pytest.mark.parametrize("argv", [["helm", "--kube-context=b", "upgrade", "x"], ["helm", "--kube-context", "b", "upgrade", "x"],
+                                  ["kubectl", "--context=b", "apply"], ["kubectl", "--context", "b", "apply"]])
+def test_every_spelling_of_a_context_is_the_one_watched(argv):
+    from backend.harness import undo
+
+    assert undo.command_target(argv)["context"] == "b"

@@ -148,7 +148,17 @@ def in_your_shell(command: str) -> str:
     if not elsewhere and kube.current_in(own.split(os.pathsep)) == context:
         return command
     flags = [*(["--kubeconfig", file] if elsewhere else []), "--context" if program == "kubectl" else "--kube-context", context]
-    return " ".join([program, *(f'"{f}"' if " " in f else f for f in flags), rest])
+    return " ".join([program, *map(_quoted, flags), rest])
+
+
+def _quoted(word: str) -> str:
+    """For the shell people use here: PowerShell and cmd on Windows, sh elsewhere."""
+    import re
+    import shlex
+
+    if re.fullmatch(r"[\w@:/\\.+-]+", word):
+        return word
+    return '"' + word.replace('"', '`"') + '"' if os.name == "nt" else shlex.quote(word)
 
 
 def _first_with(context: str, files: list[str]) -> str:

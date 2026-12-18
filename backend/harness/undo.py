@@ -124,7 +124,7 @@ def command_target(argv: list[str]) -> dict:
             ns = tok[2:]
         elif tok == "--context":
             ctx = nxt
-        elif tok.startswith("--context="):
+        elif tok.startswith(("--context=", "--kube-context=")):
             ctx = tok.split("=", 1)[1]
         elif tok == "--kube-context":  # helm's spelling
             ctx = nxt
