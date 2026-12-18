@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-import pkgutil
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
@@ -188,11 +187,8 @@ def check(area: str, *, needs: tuple[str, ...] = (), metrics: tuple[str, ...] = 
 
 
 def all_checks() -> dict[str, _Check]:
-    import backend.harness.checks as package
-
-    for m in pkgutil.iter_modules(package.__path__):
-        if m.name != "base":
-            importlib.import_module(f"{package.__name__}.{m.name}")
+    for area in AREAS:  # one module each, by name: a compiled Sniffdog has no folder of files to list
+        importlib.import_module(f"{__package__}.{area}")
     return _CHECKS
 
 

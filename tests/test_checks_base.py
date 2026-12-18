@@ -239,7 +239,10 @@ def test_every_metric_a_check_reads_is_one_we_ask_prometheus_for():
     import pathlib
     import re
 
-    source = "".join(p.read_text(encoding="utf-8") for p in pathlib.Path(base.__file__).parent.glob("*.py"))
+    files = list(pathlib.Path(base.__file__).parent.glob("*.py"))
+    if not files:
+        pytest.skip("a compiled Sniffdog has no source to read")
+    source = "".join(p.read_text(encoding="utf-8") for p in files)
     read = set(re.findall(r'samples\(\s*snap,\s*"(\w+)"', source)) | set(re.findall(r'metrics\.get\("(\w+)"', source))
     assert read and read <= set(base.METRICS), read - set(base.METRICS)
 
@@ -251,3 +254,9 @@ def test_masking_keeps_what_a_registry_or_api_server_says():
         assert redact_text(said)[0].split(":")[-1] == said.split(":")[-1], said
     for secret in ("auth: c2VjcmV0", "X-Auth-Token: abc123", "basic_auth=user1", "proxy-authorization=zzz9"):
         assert "[REDACTED]" in redact_text(secret)[0], secret
+
+
+def test_every_area_has_its_checks_in_the_released_program_too():
+    """This also runs against the compiled build: an area that is missing there would look like a healthy one."""
+    found = base.all_checks()
+    assert {c.area for c in found.values()} == set(base.AREAS) and len(found) >= 88
