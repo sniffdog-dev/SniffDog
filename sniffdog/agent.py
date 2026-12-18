@@ -403,8 +403,8 @@ def _one_line(value) -> str:
 def in_words(e: dict) -> str:
     """A prediction or an abort rule as a person would say it."""
     n = f"{e['value']:g}"
-    how = {"drop_pct": f"at least {n}% lower", "rise_pct": f"at least {n}% higher", "lt": f"below {n}", "lte": f"at most {n}",
-           "gt": f"above {n}", "gte": f"at least {n}"}.get(str(e["comparator"]), f"{e['comparator']} {n}")
+    how = {"drop_pct": f"at least {n}% lower", "rise_pct": f"at least {n}% higher", "lt": f"below {n}", "le": f"at most {n}",
+           "gt": f"above {n}", "ge": f"at least {n}"}.get(str(e["comparator"]), f"{e['comparator']} {n}")
     said, s = f"{e['metric'].replace('_', ' ')} {how}", e.get("within_seconds")
     if not s:
         return said

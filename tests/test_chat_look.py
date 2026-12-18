@@ -134,9 +134,17 @@ def test_a_value_cannot_write_its_own_rows_into_the_card():
     ({"metric": "error_rate", "comparator": "drop_pct", "value": 50.0, "within_seconds": 300}, "error rate at least 50% lower within 5 minutes"),
     ({"metric": "ready_replicas", "comparator": "rise_pct", "value": 12.5, "within_seconds": 90}, "ready replicas at least 12.5% higher within 90 seconds"),
     ({"metric": "error_rate", "comparator": "gt", "value": 5.0}, "error rate above 5"),
-    ({"metric": "restart_count", "comparator": "lte", "value": 0.0, "within_seconds": 60}, "restart count at most 0 within 1 minute"),
+    ({"metric": "restart_count", "comparator": "le", "value": 0.0, "within_seconds": 60}, "restart count at most 0 within 1 minute"),
     ({"metric": "x", "comparator": "new_one", "value": 1.0}, "x new_one 1")])
 def test_a_prediction_is_said_in_words(e, said):
     from sniffdog.agent import in_words
 
     assert in_words(e) == said
+
+
+def test_every_comparison_there_is_has_words():
+    from backend.harness.contract import Comparator
+    from sniffdog.agent import in_words
+
+    for c in Comparator:
+        assert c.value not in in_words({"metric": "m", "comparator": c.value, "value": 5.0}).split()
