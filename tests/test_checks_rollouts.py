@@ -1,5 +1,6 @@
 """Rollout checks: stuck Deployments, StatefulSets and DaemonSets, drains, probes and mass changes."""
 
+import re
 from datetime import datetime, timezone
 
 from backend.harness.checks import rollouts as r
@@ -22,6 +23,11 @@ def found(fn, s):
         assert f.check == fn.__name__ and f.area == "rollouts" and f.severity in SEVERITIES
         assert f.title and len(f.title) <= 230 and f.cause and f.next_step and len(f.evidence) <= 5
         assert "get secret" not in f.command
+        # only `ref` keeps the kind in its path: a title says "Deployment shop/web"
+        assert not re.search(
+            r"\w/(deployment|statefulset|daemonset|poddisruptionbudget|persistentvolumeclaim|cronjob|job|horizontalpodautoscaler|pod|configmap|secret)/",
+            f.title,
+        ), f.title
     return out
 
 
@@ -634,7 +640,7 @@ def test_old_restarts_or_a_few_pods_or_a_quiet_new_replicaset_are_not_a_wave():
 
 
 def _killed(i, ns, ago=600):
-    return event("Pod", f"svc{i}-7d9f8b6c5-abcde", "Killing", "Stopping container app", ns=ns, ago=ago)
+    return event("Pod", f"svc{i}-7d9f8b6c5-bcdfg", "Killing", "Stopping container app", ns=ns, ago=ago)
 
 
 def test_many_workloads_stopped_and_gone_at_once():
@@ -642,7 +648,7 @@ def test_many_workloads_stopped_and_gone_at_once():
     keep = [deploy("argocd-server", ns="argocd"), deploy("coredns", ns="kube-system")]
     s = snap(events=ev, pods=[], deployments=keep, statefulsets=[], daemonsets=[])
     (f,) = found(r.workloads_deleted_en_masse, s)
-    assert f.severity == "broken" and "30 workloads" in f.title and "6 namespaces" in f.title
+    assert f.severity == "at_risk" and "30 workloads" in f.title and "6 namespaces" in f.title
     assert "no object" in f.cause and f.affects == 30
 
 
@@ -728,7 +734,7 @@ def test_outage_skyscanner():
     (f,) = found(
         r.workloads_deleted_en_masse, snap(events=ev, pods=[], deployments=live, statefulsets=[], daemonsets=[])
     )
-    assert f.severity == "broken" and "12 namespaces" in f.title and "Git" in f.next_step
+    assert f.severity == "at_risk" and "12 namespaces" in f.title and "Git" in f.next_step
     hour_later = [_killed(i, f"team{i % 12}", ago=4000 + i) for i in range(60)]
     assert (
         found(
@@ -801,3 +807,207 @@ def test_every_rollout_check_survives_null_and_missing_fields():
     everything = Snapshot(objects={k: junk for k in base.RESOURCES}, now=NOW)
     for fn in _mine(r):
         assert isinstance(found(fn, everything), list) and found(fn, Snapshot(now=NOW)) == [], fn.__name__
+
+
+# ── review fixes ─────────────────────────────────────────────────────────────
+
+
+def _evicted(name, age=20 * 86400, owner=("ReplicaSet", "web-new")):
+    p = pod(name, owner=owner, phase="Failed", ready=False, age=age)
+    p["status"]["reason"] = "Evicted"
+    p["status"]["message"] = "The node was low on resource: memory."
+    p["status"]["containerStatuses"] = []
+    return p
+
+
+def test_a_first_ever_rollout_has_no_old_version_to_serve_or_to_undo():
+    pods = [pod("web-new-a"), pod("web-new-b")] + [
+        pod(
+            "web-new-c",
+            phase="Pending",
+            ready=False,
+            age=1500,
+            unschedulable="0/3 nodes are available: 3 Insufficient cpu.",
+        )
+    ]
+    sn = snap(
+        deployments=[deploy(replicas=3, available=2, stuck=True, revision="1")],
+        replicasets=[rs("web-new", revision="1", replicas=3, ready=2)],
+        pods=pods,
+    )
+    (f,) = found(r.deployment_rollout_stuck, sn)
+    assert f.severity == "at_risk" and "2 of 3" in f.title
+    assert "old version" not in f.title + f.cause + f.next_step and "rollout undo" not in f.next_step
+    older = snap(
+        deployments=[deploy(replicas=3, available=2, stuck=True)],
+        replicasets=[rs("web-new", ready=0), rs("web-old", revision="1", ready=2, age=7000)],
+        pods=pods[2:],
+    )
+    (g,) = found(r.deployment_rollout_stuck, older)
+    assert "old version" in g.title and "rollout undo" in g.next_step
+
+
+def test_old_evicted_pods_do_not_outvote_the_live_failure():
+    cur = pod(
+        "web-new-z",
+        ready=False,
+        restarts=9,
+        waiting={"reason": "CrashLoopBackOff", "message": "back-off"},
+        last={"reason": "Error", "exitCode": 1},
+    )
+    sn = snap(
+        deployments=[deploy(available=0, stuck=True)],
+        replicasets=[rs("web-new")],
+        pods=[_evicted(f"web-new-e{i}") for i in range(5)] + [cur],
+    )
+    (f,) = found(r.deployment_rollout_stuck, sn)
+    assert "crash" in f.cause and "evicted" not in f.cause
+    zero = snap(
+        deployments=[deploy(available=0)],
+        replicasets=[rs("web-new")],
+        pods=[_evicted(f"web-new-e{i}") for i in range(5)] + [cur],
+    )
+    (g,) = found(r.workload_no_available_replicas, zero)
+    assert "crash" in g.cause
+
+
+def test_a_budget_counts_only_the_pods_that_are_still_there():
+    sick = pod("web-z", ready=False, waiting=PULL)
+    sn = snap(
+        poddisruptionbudgets=[pdb(expected=1, healthy=0, desired=1, allowed=0, maxUnavailable=1)],
+        pods=[_evicted(f"web-e{i}", owner=("ReplicaSet", "web-x")) for i in range(5)] + [sick],
+    )
+    (f,) = found(r.pdb_blocks_disruption, sn)
+    assert "1 of its 1 pods" in f.title and f.covers == {"shop/pod/web-z"}
+
+
+def test_a_node_with_a_null_spec_does_not_break_the_budget_check():
+    sn = snap(
+        poddisruptionbudgets=[pdb(allowed=0, maxUnavailable=0)],
+        pods=[pod("web-a")],
+        nodes=[{"metadata": {"name": "n1"}, "spec": None, "status": None}],
+    )
+    assert len(found(r.pdb_blocks_disruption, sn)) == 1
+
+
+def test_a_bare_pod_that_finished_is_not_a_deleted_workload():
+    """CI runners are bare pods with random names: their Killing events say nothing about a deployment."""
+    ev = [
+        event(
+            "Pod",
+            f"runner-abc{i}-project-{i}-concurrent-0-x{i:04d}",
+            "Killing",
+            "Stopping container build",
+            ns=f"ci-{i % 4}",
+            ago=300,
+        )
+        for i in range(25)
+    ]
+    sn = snap(events=ev, pods=[], deployments=[deploy("gitlab-runner")], statefulsets=[], daemonsets=[])
+    assert found(r.workloads_deleted_en_masse, sn) == []
+    cluster_wide = found(
+        r.workloads_deleted_en_masse,
+        snap(
+            events=[_killed(i, f"team{i % 6}") for i in range(40)],
+            pods=[],
+            deployments=[],
+            statefulsets=[],
+            daemonsets=[],
+        ),
+    )
+    assert cluster_wide[0].severity == "at_risk" and cluster_wide[0].namespaces == []
+
+
+def test_pods_stuck_on_a_dead_node_say_to_confirm_the_machine_is_off_first():
+    pods = [pod(f"web-{i}", node="n9", deleting=900, ready=False) for i in range(2)]
+    (f,) = found(r.pods_stuck_terminating, snap(pods=pods, nodes=[node("n9", ready=False)]))
+    assert "powered off" in f.next_step and "out-of-service" in f.next_step
+    assert f.covers == {"shop/pod/web-0", "shop/pod/web-1"} and f.namespaces == ["shop"]
+
+
+def test_with_the_nodes_unreadable_a_stuck_pod_does_not_claim_its_node_is_ready():
+    (f,) = found(r.pods_stuck_terminating, snap(pods=[pod("web-0", deleting=900, ready=False)]))
+    assert "Ready" not in f.cause.replace("not known", "") and "unknown" in f.cause.lower()
+
+
+def test_a_statefulset_cause_reads_as_a_sentence():
+    sn = snap(
+        statefulsets=[sts()],
+        pods=[
+            pod(
+                "db-2",
+                owner=("StatefulSet", "db"),
+                ready=False,
+                age=1800,
+                waiting=PULL,
+                labels={"controller-revision-hash": "db-2"},
+            ),
+            pod("db-1", owner=("StatefulSet", "db"), labels={"controller-revision-hash": "db-1"}),
+        ],
+    )
+    (f,) = found(r.statefulset_stuck, sn)
+    assert "db-2 its" not in f.cause and "db-2 (" in f.cause
+
+
+def test_findings_say_everything_they_explain():
+    pods = [pod(f"web-new-{c}", waiting=PULL, ready=False, phase="Pending", age=1500) for c in "abc"]
+    sn = snap(deployments=[deploy(available=0, stuck=True)], replicasets=[rs("web-new")], pods=pods)
+    (f,) = found(r.deployment_rollout_stuck, sn)
+    assert f.covers == {f"shop/pod/web-new-{c}" for c in "abc"} and f.namespaces == ["shop"]
+    quota = snap(
+        deployments=[deploy(available=2, stuck=True)],
+        pods=[],
+        replicasets=[
+            rs(
+                "web-new",
+                failure='pods "x" is forbidden: exceeded quota: compute, requested: cpu=1, used: cpu=4, limited: cpu=4',
+            )
+        ],
+    )
+    (q,) = found(r.deployment_rollout_stuck, quota)
+    assert q.covers == {"shop/deployment/web"}
+    many = [deploy(f"app{i}", available=1, stuck=True) for i in range(6)]
+    rss = [rs(f"app{i}-new", deployment=f"app{i}") for i in range(6)]
+    pp = [
+        pod(f"app{i}-new-a", owner=("ReplicaSet", f"app{i}-new"), waiting=PULL, ready=False, phase="Pending")
+        for i in range(6)
+    ]
+    (g,) = found(r.deployment_rollout_stuck, snap(deployments=many, replicasets=rss, pods=pp))
+    assert g.covers == {f"shop/pod/app{i}-new-a" for i in range(6)}
+
+
+def test_ranks_put_budgets_and_terminating_pods_after_the_causes():
+    from backend.harness.checks import base
+
+    rank = {n: c.rank for n, c in base._CHECKS.items()}
+    assert rank["pdb_blocks_disruption"] == rank["pods_stuck_terminating"] == 90
+    assert all(rank[n] == 70 for n in ("deployment_rollout_stuck", "workload_no_available_replicas", "probe_failures"))
+
+
+def test_the_budget_check_is_fast_on_a_big_cluster():
+    import time
+
+    pods = [pod(f"d{i}-{j}", ns=f"ns{i % 50}", labels={"app": f"d{i}"}) for i in range(300) for j in range(8)]
+    budgets = [
+        {
+            "metadata": {"name": f"d{i}", "namespace": f"ns{i % 50}"},
+            "spec": {"maxUnavailable": 0, "selector": {"matchLabels": {"app": f"d{i}"}}},
+            "status": {"expectedPods": 8, "disruptionsAllowed": 0},
+        }
+        for i in range(300)
+    ]
+    t = time.perf_counter()
+    found(r.pdb_blocks_disruption, snap(pods=pods, poddisruptionbudgets=budgets))
+    assert time.perf_counter() - t < 1.0
+
+
+def test_a_workload_whose_pods_are_all_stuck_terminating_covers_those_pods():
+    """So that a dead node's finding, which covers the same pods, can absorb it."""
+    db = {
+        "metadata": {"name": "db", "namespace": "shop", "creationTimestamp": at(86400)},
+        "spec": {"replicas": 1},
+        "status": {"replicas": 1, "readyReplicas": 0},
+    }
+    p = pod("db-0", owner=("StatefulSet", "db"), deleting=1400, ready=False)
+    (f,) = found(r.workload_no_available_replicas, snap(deployments=[], replicasets=[], statefulsets=[db], pods=[p]))
+    assert f.covers == {"shop/pod/db-0"}

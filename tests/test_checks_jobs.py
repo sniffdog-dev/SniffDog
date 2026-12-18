@@ -1,5 +1,6 @@
 """Job, CronJob and HorizontalPodAutoscaler checks."""
 
+import re
 from datetime import datetime, timezone
 
 from backend.harness.checks import jobs as j
@@ -22,6 +23,11 @@ def found(fn, sn):
         assert f.check == fn.__name__ and f.area == "jobs" and f.severity in SEVERITIES
         assert f.title and len(f.title) <= 230 and f.cause and f.next_step and len(f.evidence) <= 5
         assert "get secret" not in f.command
+        # only `ref` keeps the kind in its path: a title says "Deployment shop/web"
+        assert not re.search(
+            r"\w/(deployment|statefulset|daemonset|poddisruptionbudget|persistentvolumeclaim|cronjob|job|horizontalpodautoscaler|pod|configmap|secret)/",
+            f.title,
+        ), f.title
     return out
 
 
@@ -135,7 +141,7 @@ def test_a_job_that_hit_its_backoff_limit_says_why_its_pods_failed():
         cronjobs=[],
     )
     (f,) = found(j.job_failed, sn)
-    assert (f.severity, f.ref) == ("broken", "batch/job/report")
+    assert (f.severity, f.ref) == ("at_risk", "batch/job/report")
     assert "backoff" in f.title.lower() and "exit code 1" in " ".join(f.evidence) and "logs" in f.command
 
 
@@ -226,12 +232,14 @@ def cron(
     age=864000,
     tz=None,
     success=None,
+    deadline=None,
 ):
     sp = {
         "schedule": schedule,
         "suspend": suspend,
         **({"concurrencyPolicy": policy} if policy else {}),
         **({"timeZone": tz} if tz else {}),
+        **({"startingDeadlineSeconds": deadline} if deadline else {}),
     }
     st = {}
     if last is not None:
@@ -259,7 +267,7 @@ def test_a_cronjob_blocked_by_a_run_that_never_finished():
         cronjobs=[cron(last=33 * 3600, policy="Forbid", active=["nightly-111"])], jobs=[stuck], pods=[], events=[]
     )
     (f,) = found(j.cronjob_missing_schedule, sn)
-    assert (f.severity, f.ref) == ("broken", "batch/cronjob/nightly")
+    assert (f.severity, f.ref) == ("at_risk", "batch/cronjob/nightly")
     assert "nightly-111" in f.cause and "Forbid" in f.cause and "33 h" in " ".join(f.evidence)
 
 
@@ -612,3 +620,129 @@ def test_a_cronjob_that_has_never_run_is_only_late_after_a_day():
     assert found(j.cronjob_missing_schedule, new) == []
     old = snap(cronjobs=[cron(schedule="*/5 * * * *", last=None, age=3 * 86400)], jobs=[], pods=[], events=[])
     assert len(found(j.cronjob_missing_schedule, old)) == 1
+
+
+# ── review fixes ─────────────────────────────────────────────────────────────
+
+
+def test_a_healthy_parallel_job_during_a_zone_outage_is_not_runaway():
+    zone = [node(f"a{i}", ready=False) for i in range(6)] + [node(f"b{i}") for i in range(6)]
+    pods = [jpod(f"etl-{i}", "etl", phase="Running", node=f"a{i}") for i in range(6)]
+    pods += [jpod(f"etl-b{i}", "etl", phase="Running", node=f"b{i}") for i in range(6)]
+    sn = snap(jobs=[job("etl", failed=0, active=12)], pods=pods, nodes=zone)
+    assert found(j.job_runaway, sn) == []
+
+
+def test_a_job_killed_on_one_bad_node_only_is_not_runaway():
+    killed = [jpod(f"etl-{i}", "etl", term_reason="OOMKilled", exit_code=137, node="n2") for i in range(3)]
+    sn = snap(
+        jobs=[job("etl", failed=3, active=1)],
+        pods=killed + [jpod("etl-run", "etl", phase="Running", node="n1")],
+        nodes=[node("n1", ready=False), node("n2", pressure="MemoryPressure")],
+    )
+    assert found(j.job_runaway, sn) == []
+
+
+def test_a_failed_job_is_at_risk_at_first_and_a_notice_later_or_once_a_later_run_worked():
+    fresh = job("migrate-1", reason="BackoffLimitExceeded", finished=600)
+    older = job("migrate-1", reason="BackoffLimitExceeded", finished=7200)
+    assert found(j.job_failed, snap(jobs=[fresh], pods=[], cronjobs=[]))[0].severity == "at_risk"
+    assert found(j.job_failed, snap(jobs=[older], pods=[], cronjobs=[]))[0].severity == "notice"
+    retry = job("migrate-2", complete=True, age=3000, finished=2000)
+    assert found(j.job_failed, snap(jobs=[fresh, retry], pods=[], cronjobs=[]))[0].severity == "notice"
+
+
+def test_a_termination_message_is_not_quoted_where_the_reason_is_enough():
+    p = jpod("mig-1", "mig")
+    p["status"]["containerStatuses"][0]["state"]["terminated"]["message"] = (
+        "connect postgres://app:hunter2secret@db:5432/x failed"
+    )
+    (f,) = found(j.job_failed, snap(jobs=[job("mig", reason="BackoffLimitExceeded")], pods=[p], cronjobs=[]))
+    assert "hunter2" not in " ".join(f.evidence) + f.title + f.cause and "exit code 1" in " ".join(f.evidence)
+
+
+def test_a_cronjob_resumed_after_a_long_pause_is_not_late_for_runs_the_controller_skips():
+    long_ago = 33 * 86400 + 9 * 3600  # 15 Nov 03:00, a Sunday
+    sn = snap(cronjobs=[cron("weekly", schedule="0 3 * * 0", last=long_ago, deadline=60)], jobs=[], pods=[], events=[])
+    assert found(j.cronjob_missing_schedule, sn) == []
+    nightly = cron(last=2 * 86400 + 9 * 3600, deadline=600)  # yesterday's run done; today's was missed for good
+    assert found(j.cronjob_missing_schedule, snap(cronjobs=[nightly], jobs=[], pods=[], events=[])) == []
+
+
+def test_only_the_latest_due_time_counts_but_a_stopped_frequent_schedule_is_still_found():
+    old = cron(last=3 * 86400 + 9 * 3600)
+    (f,) = found(j.cronjob_missing_schedule, snap(cronjobs=[old], jobs=[], pods=[], events=[]))
+    assert "9 h" in f.title or "540 min" in f.title
+    stopped = cron(schedule="*/5 * * * *", last=3300)
+    assert len(found(j.cronjob_missing_schedule, snap(cronjobs=[stopped], jobs=[], pods=[], events=[]))) == 1
+    assert j.prev_run("0 3 * * *", NOW, "UTC") == ts("2026-12-18T03:00:00Z")
+    assert j.prev_run("*/5 * * * *", NOW, "UTC") == NOW and j.prev_run("0 0 31 2 *", NOW, "UTC") is None
+
+
+def test_a_forbid_cronjob_with_a_slow_run_is_at_risk_until_several_runs_are_missed():
+    slow = job("h-1", cron="h", active=1, age=75 * 60, start=75 * 60)
+    one = cron("h", schedule="45 * * * *", last=75 * 60, policy="Forbid", active=["h-1"])
+    (f,) = found(j.cronjob_missing_schedule, snap(cronjobs=[one], jobs=[slow], pods=[], events=[]))
+    assert f.severity == "at_risk"
+    many = cron("h", schedule="*/5 * * * *", last=3600, policy="Forbid", active=["h-1"])
+    (g,) = found(j.cronjob_missing_schedule, snap(cronjobs=[many], jobs=[slow], pods=[], events=[]))
+    assert g.severity == "broken"
+
+
+def test_the_controllers_own_event_reasons_are_recognised():
+    for reason in ("UnknownTimeZone", "InvalidSchedule", "UnParseableCronJobSchedule", "UnparseableSchedule"):
+        sn = snap(
+            cronjobs=[cron(schedule="0 3 * * *", last=None)], jobs=[], pods=[], events=[cev("nightly", reason, "bad")]
+        )
+        (f,) = found(j.cronjob_missing_schedule, sn)
+        assert f.severity == "broken", reason
+
+
+def test_the_schedule_check_needs_the_jobs_it_reasons_about():
+    from backend.harness.checks import base
+
+    assert "jobs" in base._CHECKS["cronjob_missing_schedule"].needs
+
+
+def test_an_autoscaler_whose_target_is_gone_says_so():
+    h = hpa()
+    h["status"]["conditions"][0] = {
+        "type": "AbleToScale",
+        "status": "False",
+        "reason": "FailedGetScale",
+        "lastTransitionTime": at(7200),
+        "message": 'the HPA controller was unable to get the target\'s current scale: deployments.apps "gone" '
+        "not found",
+    }
+    (f,) = found(j.hpa_cannot_read_metrics, snap(horizontalpodautoscalers=[h], pods=[], apiservices=[]))
+    assert "cannot find" in f.title and "gone" in " ".join(f.evidence) and f.severity == "at_risk"
+    fresh = hpa()
+    fresh["status"]["conditions"][0] = {**h["status"]["conditions"][0], "lastTransitionTime": at(60)}
+    assert found(j.hpa_cannot_read_metrics, snap(horizontalpodautoscalers=[fresh], pods=[], apiservices=[])) == []
+
+
+def test_a_pinned_autoscaler_does_not_claim_requests_are_failing():
+    h = hpa(cur=10, mx=10, limited="TooManyReplicas", desired=10)
+    (f,) = found(j.hpa_pinned_at_max, snap(horizontalpodautoscalers=[h]))
+    assert "may be" in f.cause and "are slow or failing" not in f.cause
+
+
+def test_job_findings_say_what_they_explain_and_whose_they_are():
+    from backend.harness.checks import base
+
+    pods = [jpod(f"report-{i}", "report") for i in range(3)]
+    (f,) = found(j.job_failed, snap(jobs=[job(failed=7, reason="BackoffLimitExceeded")], pods=pods, cronjobs=[]))
+    assert f.covers == {f"batch/pod/report-{i}" for i in range(3)} and f.namespaces == ["batch"]
+    rank = {n: c.rank for n, c in base._CHECKS.items()}
+    assert rank["job_runaway"] == 15 and rank["job_failed"] == rank["hpa_cannot_read_metrics"] == 70
+    killed = [
+        jpod(f"reindex-{i}", "reindex", reason="Evicted", message="low on memory", node=f"n{i}") for i in range(1, 4)
+    ]
+    nodes = [node("n1", ready=False), node("n2", ready=False), node("n3", pressure="MemoryPressure")]
+    (r,) = found(
+        j.job_runaway, snap(jobs=[job("reindex", failed=3, active=1, memory_limit=False)], pods=killed, nodes=nodes)
+    )
+    assert r.covers == {f"batch/pod/reindex-{i}" for i in range(1, 4)} and r.namespaces == ["batch"]
+    hpa_ = hpa(active=False, reason="FailedGetResourceMetric", message=MISSING)
+    (h,) = found(j.hpa_cannot_read_metrics, snap(horizontalpodautoscalers=[hpa_], pods=[], apiservices=[]))
+    assert h.namespaces == ["shop"]

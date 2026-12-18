@@ -1,5 +1,6 @@
 """Storage checks: claims that cannot bind, volumes that cannot attach or mount, CSI drivers, space, missing config."""
 
+import re
 from datetime import datetime, timezone
 
 from backend.harness.checks import storage as s
@@ -22,6 +23,11 @@ def found(fn, sn):
         assert f.check == fn.__name__ and f.area == "storage" and f.severity in SEVERITIES
         assert f.title and len(f.title) <= 230 and f.cause and f.next_step and len(f.evidence) <= 5
         assert "get secret" not in f.command
+        # only `ref` keeps the kind in its path: a title says "Deployment shop/web"
+        assert not re.search(
+            r"\w/(deployment|statefulset|daemonset|poddisruptionbudget|persistentvolumeclaim|cronjob|job|horizontalpodautoscaler|pod|configmap|secret)/",
+            f.title,
+        ), f.title
     return out
 
 
@@ -124,11 +130,13 @@ def pv(name, phase="Bound", claim=None, cls="", message=None):
     return {"metadata": {"name": name}, "spec": spec, "status": st}
 
 
-def node(name, ready=True):
+def node(name, ready=True, since=1200):
     return {
         "metadata": {"name": name},
         "spec": {},
-        "status": {"conditions": [{"type": "Ready", "status": "True" if ready else "Unknown"}]},
+        "status": {
+            "conditions": [{"type": "Ready", "status": "True" if ready else "Unknown", "lastTransitionTime": at(since)}]
+        },
     }
 
 
@@ -329,7 +337,8 @@ def test_a_released_volume_that_a_new_claim_needs():
             pv("pvc-spare", phase="Released", claim=("shop", "gone")),
             pv("pvc-ok", phase="Bound", claim=("shop", "x")),
         ],
-        persistentvolumeclaims=[pvc(cls="gp3")],
+        persistentvolumeclaims=[pvc(cls="")],
+        storageclasses=[sc()],
         pods=[pod(claim="data")],
         statefulsets=[],
     )
@@ -372,7 +381,7 @@ def test_multi_attach_names_the_node_still_holding_the_volume():
     )
     (f,) = found(s.volume_mount_failures, sn)
     assert f.severity == "broken" and "ip-10-0-2-9" in f.title and "db-0" in f.title
-    assert "not Ready" in f.cause and "force" in f.next_step.lower()
+    assert "not Ready" in f.cause and "powered off" in f.next_step
 
 
 def test_multi_attach_with_the_holding_pod_still_running_elsewhere():
@@ -751,3 +760,111 @@ def test_old_volume_and_config_events_on_a_pod_that_moved_on_are_not_current_pro
     ]
     sn = snap(pods=[running_not_ready], events=ev, persistentvolumeclaims=[])
     assert found(s.volume_mount_failures, sn) == [] and found(s.pods_waiting_for_config, sn) == []
+
+
+# ── review fixes ─────────────────────────────────────────────────────────────
+
+
+def _multi_attach(since):
+    claim = pvc("data-db-0", phase="Bound", cls="gp3", volume="pvc-1111", capacity="10Gi")
+    return snap(
+        pods=[pod("db-0", claim="data-db-0", node="n1")],
+        events=[event("Pod", "db-0", "FailedAttachVolume", MULTI)],
+        persistentvolumeclaims=[claim],
+        volumeattachments=[va("csi-1", "pvc-1111", "n2")],
+        nodes=[node("n1"), node("n2", ready=False, since=since)],
+    )
+
+
+def test_a_holder_that_went_down_seconds_ago_is_not_force_deleted():
+    (f,) = found(s.volume_mount_failures, _multi_attach(since=30))
+    assert "n2" in f.title and "force" not in f.next_step.lower() and "delete the node" not in f.next_step.lower()
+    assert "recover" in f.next_step.lower()
+
+
+def test_a_holder_down_for_minutes_gets_the_safe_advice_in_order():
+    (f,) = found(s.volume_mount_failures, _multi_attach(since=1200))
+    step = f.next_step
+    assert "powered off" in step and "out-of-service=nodeshutdown:NoExecute" in step
+    assert step.index("powered off") < step.index("out-of-service") and "Force-delete" not in step
+
+
+def test_a_healthy_local_path_provisioner_is_not_a_missing_driver():
+    sc_ = sc("standard", provisioner="rancher.io/local-path", default=True, mode="WaitForFirstConsumer")
+    claim = pvc("data", cls="standard")
+    wait = event(
+        "PersistentVolumeClaim",
+        "data",
+        "ExternalProvisioning",
+        "Waiting for a volume to be created either by the external provisioner 'rancher.io/local-path'",
+    )
+    sn = snap(
+        persistentvolumeclaims=[claim], storageclasses=[sc_], pods=[pod(claim="data")], events=[wait], csidrivers=[]
+    )
+    assert found(s.csi_driver_unavailable, sn) == []
+
+
+def test_a_claim_the_provisioner_refused_is_not_a_missing_driver():
+    refused = event("PersistentVolumeClaim", "data", "ProvisioningFailed", "Only support ReadWriteOnce access mode")
+    sn = snap(
+        persistentvolumeclaims=[pvc(cls="gp3")],
+        storageclasses=[sc()],
+        pods=[pod(claim="data")],
+        events=[refused],
+        csidrivers=[],
+    )
+    assert found(s.csi_driver_unavailable, sn) == []
+    (f,) = found(s.pvc_pending, sn)
+    assert "failing" in f.title
+
+
+def test_a_new_claim_or_one_that_provisions_dynamically_does_not_need_the_released_volume():
+    old = pv("pvc-old", phase="Released", claim=("shop", "data"))
+    fresh = snap(persistentvolumes=[old], persistentvolumeclaims=[pvc(cls="", age=20)], storageclasses=[sc()], pods=[])
+    assert found(s.pv_released_still_needed, fresh) == []
+    dynamic = snap(
+        persistentvolumes=[old],
+        persistentvolumeclaims=[pvc(cls="gp3")],
+        storageclasses=[sc()],
+        pods=[pod(claim="data")],
+    )
+    assert found(s.pv_released_still_needed, dynamic) == []
+    defaulted = snap(
+        persistentvolumes=[old], persistentvolumeclaims=[pvc()], storageclasses=[sc(default=True)], pods=[]
+    )
+    assert found(s.pv_released_still_needed, defaulted) == []
+
+
+def test_storage_findings_say_what_they_explain_and_whose_they_are():
+    from backend.harness.checks import base
+
+    sn = snap(
+        persistentvolumeclaims=[pvc(cls="fast-ssd")],
+        storageclasses=[sc(default=True)],
+        pods=[pod("app-0", claim="data")],
+        events=[],
+    )
+    (f,) = found(s.pvc_pending, sn)
+    assert f.covers == {"shop/pod/app-0"} and f.namespaces == ["shop"]
+    (m,) = found(s.volume_mount_failures, _multi_attach(since=1200))
+    assert m.covers == {"shop/pod/db-0"} and m.namespaces == ["shop"]
+    cfg = pod(
+        "w2", waiting="CreateContainerConfigError", waiting_message='secret "db-creds" not found', phase="Pending"
+    )
+    (c,) = found(s.pods_waiting_for_config, snap(pods=[cfg], events=[]))
+    assert c.covers == {"shop/pod/w2"} and c.namespaces == ["shop"]
+    rank = {n: x.rank for n, x in base._CHECKS.items()}
+    assert rank["pvc_pending"] == rank["pods_waiting_for_config"] == rank["csi_driver_unavailable"] == 20
+    assert rank["volume_mount_failures"] == 25
+    msg = "driver name ebs.csi.aws.com not found in the list of registered CSI drivers"
+    node_pod = pod("db-0", claim="data", node="n2")
+    csi = snap(
+        persistentvolumeclaims=[pvc(phase="Bound", cls="gp3", volume="pv")],
+        storageclasses=[sc()],
+        csidrivers=[{"metadata": {"name": "ebs.csi.aws.com"}}],
+        nodes=[node("n2")],
+        pods=[node_pod],
+        events=[event("Pod", "db-0", "FailedMount", msg)],
+    )
+    (d,) = found(s.csi_driver_unavailable, csi)
+    assert d.covers == {"shop/pod/db-0"} and d.namespaces == []

@@ -76,6 +76,26 @@ def ref(kind: str, o: dict) -> str:
     return f"{namespace(o)}/{kind.lower()}/{name(o)}"
 
 
+def short(r: str) -> str:
+    """ "shop/deployment/web" -> "shop/web": titles name the object the way people say it; only `ref` keeps the kind."""
+    ns, _, rest = r.partition("/")
+    return f"{ns}/{rest.partition('/')[2] or rest}"
+
+
+def pod_ref(p: dict) -> str:
+    return ref("Pod", p)
+
+
+def finished(p: dict) -> bool:
+    """A pod that is not coming back: Failed (such as Evicted) or Succeeded, and so no longer counts."""
+    return status(p).get("phase") in ("Failed", "Succeeded")
+
+
+def current(pods: list[dict]) -> list[dict]:
+    """The live pods, when there are any: an old Evicted pod must not outvote what is happening now."""
+    return [p for p in pods if not finished(p)] or pods
+
+
 def when(o: dict, key: str = "creationTimestamp") -> float | None:
     return ts(meta(o).get(key))
 
@@ -119,6 +139,8 @@ def rollup(hits: list[tuple[str, str, Finding]], noun: str, limit: int = 3) -> l
                 evidence=[f"{f.ref}: {f.evidence[0] if f.evidence else f.title}"[:200] for f in fs[:5]],
                 since=min(since) if since else None,
                 affects=sum(f.affects for f in fs),
+                namespaces=sorted({n for f in fs for n in f.namespaces}),
+                covers={c for f in fs for c in f.covers},
             )
         )
     return out
@@ -140,6 +162,10 @@ class Ix:
                 if o.get("kind") == "Deployment":
                     self.rs_of[(namespace(x), o.get("name") or "")].append(x)
         self.nodes = {name(n): n for n in snap.get("nodes")}
+        self.nodes_read = "nodes" in snap.objects and bool(self.nodes)
+        self.pods_in: dict[str, list[dict]] = defaultdict(list)
+        for p in snap.get("pods"):
+            self.pods_in[namespace(p)].append(p)
         self._events: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for e in snap.get("events"):
             about = e.get("involvedObject") or e.get("regarding") or {}
@@ -185,6 +211,9 @@ class Ix:
         return (next((x for x in rss if str(rev(x)) == str(want)), None) if want else None) or max(
             rss, key=rev, default=None
         )
+
+    def cordoned(self, node_name: str) -> bool:
+        return bool(spec(self.nodes.get(node_name) or {}).get("unschedulable"))
 
     def pod_node(self, pod: dict) -> str:
         n = spec(pod).get("nodeName")
@@ -301,22 +330,32 @@ def step_for(kind: str | None, ns: str, pod: str = "", workload: str = "") -> tu
     return step, f"kubectl -n {ns} get pods"
 
 
-def _why_rs(ix: Ix, rs: dict | None) -> tuple[str | None, list[str], str, int, int]:
-    """(kind, details, example pod, pods failing, pods) for one ReplicaSet's pods, else its ReplicaFailure."""
+def _why_rs(ix: Ix, rs: dict | None) -> tuple[str | None, list[str], str, list[dict], list[dict]]:
+    """(kind, details, example pod, the failing pods, pods) for one ReplicaSet's pods, else its ReplicaFailure."""
     if not rs:
-        return None, [], "", 0, 0
-    pods = [
-        p for p in ix.by_owner.get((namespace(rs), "ReplicaSet", name(rs)), []) if not meta(p).get("deletionTimestamp")
-    ]
-    causes = [(f[0], f[1], name(p)) for p in pods if (f := pod_failure(ix, p))]
+        return None, [], "", [], []
+    pods = current(
+        [
+            p
+            for p in ix.by_owner.get((namespace(rs), "ReplicaSet", name(rs)), [])
+            if not meta(p).get("deletionTimestamp")
+        ]
+    )
+    causes = [(f[0], f[1], name(p), p) for p in pods if (f := pod_failure(ix, p))]
     if causes:
-        kind, details, example = dominant(causes)
-        return kind, details, example, len(causes), len(pods)
+        kind, details, example = dominant([c[:3] for c in causes])
+        return kind, details, example, [c[3] for c in causes], pods
     failure = condition(rs, "ReplicaFailure")
     if failure.get("status") == "True":
         msg = failure.get("message") or ""
-        return ("quota" if "exceeded quota" in msg.lower() else "denied"), [cut(msg)], "", 0, len(pods)
-    return None, [], "", 0, len(pods)
+        return ("quota" if "exceeded quota" in msg.lower() else "denied"), [cut(msg)], "", [], pods
+    return None, [], "", [], pods
+
+
+def _covers(d: dict, failing: list[dict], pods: list[dict]) -> set[str]:
+    """What a workload finding explains: its failing pods, else its pods, or the workload itself where no pod could be
+    made (a quota or an admission rule)."""
+    return {pod_ref(p) for p in failing or pods} or {ref("Deployment", d)}
 
 
 # ── Deployments ──────────────────────────────────────────────────────────────
@@ -334,15 +373,25 @@ def _stuck_hits(ix: Ix) -> list[tuple[str, str, Finding]]:
         if not want or (gen and seen and seen < gen):
             continue
         rs = ix.new_rs(d)
-        kind, details, example, _bad, _n = _why_rs(ix, rs)
+        kind, details, example, failing, rs_pods = _why_rs(ix, rs)
         avail = st.get("availableReplicas") or 0
+        # the previous version serves only if an older ReplicaSet has ready pods: a first rollout has none
+        old = [x for x in ix.rs_of.get((namespace(d), name(d)), []) if x is not rs]
+        old_serving = sum((status(x).get("availableReplicas") or status(x).get("readyReplicas") or 0) for x in old)
         why = WHY.get(kind or "", "its new pods do not become ready")
         r = ref("Deployment", d)
-        if avail:
-            title = f"Deployment {r} cannot finish its rollout ({why}); the old version still serves"
+        if old_serving:
+            title = f"Deployment {short(r)} cannot finish its rollout ({why}); the old version still serves"
+        elif avail:
+            title = f"Deployment {short(r)} cannot finish its rollout: {avail} of {want} replicas work ({why})"
         else:
-            title = f"Deployment {r} has no working replica: its new version is stuck ({why})"
+            title = f"Deployment {short(r)} has no working replica: its new version is stuck ({why})"
         step, cmd = step_for(kind, namespace(d), example, name(rs or {}))
+        if old_serving:
+            step += (
+                f" The old version keeps serving meanwhile; `kubectl -n {namespace(d)} rollout undo "
+                f"deployment/{name(d)}` puts it back."
+            )
         ev = (
             [cut(prog.get("message"))]
             + (
@@ -360,8 +409,10 @@ def _stuck_hits(ix: Ix) -> list[tuple[str, str, Finding]]:
             if kind
             else "The new ReplicaSet's pods did not become ready in time and show no clearer reason."
         )
-        if avail:
-            cause += f" {avail} replicas of the previous version are still serving."
+        if old_serving:
+            cause += f" {old_serving} replicas of the previous version are still serving."
+        elif avail:
+            cause += f" {avail} of {want} replicas are working."
         hits.append(
             (
                 kind or "?",
@@ -373,23 +424,20 @@ def _stuck_hits(ix: Ix) -> list[tuple[str, str, Finding]]:
                     r,
                     title,
                     cause,
-                    (
-                        step
-                        if not avail
-                        else step + " The old version keeps serving meanwhile; "
-                        f"`kubectl -n {namespace(d)} rollout undo deployment/{name(d)}` puts it back."
-                    ),
+                    step,
                     cmd,
                     ev[:5],
                     ts(prog.get("lastTransitionTime")) or ts(prog.get("lastUpdateTime")),
                     affects=want,
+                    namespaces=[namespace(d)],
+                    covers=_covers(d, failing, rs_pods),
                 ),
             )
         )
     return hits
 
 
-@check("rollouts", needs=("deployments", "replicasets", "pods"))
+@check("rollouts", needs=("deployments", "replicasets", "pods"), rank=70)
 def deployment_rollout_stuck(snap: Snapshot):
     """A Deployment past its progress deadline, with the real reason from the new ReplicaSet's pods."""
     return rollup(_stuck_hits(Ix(snap)), "Deployments")
@@ -413,16 +461,18 @@ def _zero_hits(ix: Ix, covered: set[str]) -> list[tuple[str, str, Finding]]:
         since = ts(avail.get("lastTransitionTime")) or when(d) or snap.now
         if snap.now - since < NEW or snap.now - (when(d) or since) < NEW:
             continue
-        pods = [
-            p
-            for rs in ix.rs_of.get((namespace(d), name(d)), [])
-            for p in ix.by_owner.get((namespace(d), "ReplicaSet", name(rs)), [])
-        ]
+        pods = current(
+            [
+                p
+                for rs in ix.rs_of.get((namespace(d), name(d)), [])
+                for p in ix.by_owner.get((namespace(d), "ReplicaSet", name(rs)), [])
+            ]
+        )
         hits.append(_zero_finding(ix, "Deployment", d, want, pods, since))
     for s in snap.get("statefulsets"):
         want = 1 if spec(s).get("replicas") is None else spec(s)["replicas"]
         r = ref("StatefulSet", s)
-        pods = ix.by_owner.get((namespace(s), "StatefulSet", name(s)), [])
+        pods = current(ix.by_owner.get((namespace(s), "StatefulSet", name(s)), []))
         if not want or r in covered or (status(s).get("readyReplicas") or 0):
             continue
         since = max((unready_since(snap, p) for p in pods), default=when(s) or snap.now)
@@ -434,6 +484,7 @@ def _zero_hits(ix: Ix, covered: set[str]) -> list[tuple[str, str, Finding]]:
 
 def _zero_finding(ix: Ix, kind: str, o: dict, want: int, pods: list[dict], since: float):
     causes = [(f[0], f[1], name(p)) for p in pods if (f := pod_failure(ix, p))]
+    failing = [p for p in pods if pod_failure(ix, p)]
     why_kind, details, example = dominant(causes) if causes else (None, [], "")
     if not causes and kind == "Deployment":  # no pod at all: the ReplicaSet may say why
         for rs in ix.rs_of.get((namespace(o), name(o)), []):
@@ -452,7 +503,7 @@ def _zero_finding(ix: Ix, kind: str, o: dict, want: int, pods: list[dict], since
             "rollouts",
             "broken",
             r,
-            f"{kind} {r} has no working replica: 0 of {want} are ready ({why})",
+            f"{kind} {short(r)} has no working replica: 0 of {want} are ready ({why})",
             f"Nothing is serving and the {kind} wants {want}: {why}."
             if why_kind
             else f"Nothing is serving and the {kind} wants {want}, but its pods show no clearer reason.",
@@ -461,6 +512,8 @@ def _zero_finding(ix: Ix, kind: str, o: dict, want: int, pods: list[dict], since
             ([f"{(status(o).get('readyReplicas') or 0)} ready of {want} wanted"] + details)[:5],
             since,
             affects=want,
+            namespaces=[namespace(o)],
+            covers={pod_ref(p) for p in failing or pods} or {r},
         ),
     )
 
@@ -470,7 +523,7 @@ def _sts_hits(ix: Ix) -> list[tuple[str, str, Finding]]:
     for s in snap.get("statefulsets"):
         sp, st = spec(s), status(s)
         want = 1 if sp.get("replicas") is None else sp["replicas"]
-        pods = ix.by_owner.get((namespace(s), "StatefulSet", name(s)), [])
+        pods = current(ix.by_owner.get((namespace(s), "StatefulSet", name(s)), []))
         if not want or not pods or (sp.get("updateStrategy") or {}).get("type") == "OnDelete":
             continue
 
@@ -507,21 +560,24 @@ def _sts_hits(ix: Ix) -> list[tuple[str, str, Finding]]:
                     "rollouts",
                     "broken" if none_ready else "at_risk",
                     r,
-                    f"StatefulSet {r} {how} ({WHY[kind]}){tail}",
-                    f"A StatefulSet moves one ordinal at a time and waits for each pod to become ready: {name(bad)} "
-                    f"{WHY[kind]}.",
+                    f"StatefulSet {short(r)} {how} ({WHY[kind]}){tail}",
+                    f"A StatefulSet moves one ordinal at a time and waits for each pod to become ready, and "
+                    f"{name(bad)} "
+                    f"({WHY[kind]}) is not.",
                     step,
                     cmd,
                     [f"{name(bad)}: {detail}", f"{st.get('readyReplicas') or 0} of {want} ready"],
                     unready_since(snap, bad),
                     affects=want,
+                    namespaces=[namespace(s)],
+                    covers={pod_ref(bad)},
                 ),
             )
         )
     return hits
 
 
-@check("rollouts", needs=("deployments", "replicasets", "pods"))
+@check("rollouts", needs=("deployments", "replicasets", "pods"), rank=70)
 def workload_no_available_replicas(snap: Snapshot):
     """Deployments and StatefulSets that want replicas and have none ready, for a while, and why."""
     ix = Ix(snap)
@@ -529,13 +585,13 @@ def workload_no_available_replicas(snap: Snapshot):
     return rollup(_zero_hits(ix, covered), "workloads")
 
 
-@check("rollouts", needs=("statefulsets", "pods"))
+@check("rollouts", needs=("statefulsets", "pods"), rank=70)
 def statefulset_stuck(snap: Snapshot):
     """A StatefulSet held on one ordinal: an update that cannot move on, or a first pod that blocks the rest."""
     return rollup(_sts_hits(Ix(snap)), "StatefulSets")
 
 
-@check("rollouts", needs=("daemonsets", "pods"))
+@check("rollouts", needs=("daemonsets", "pods"), rank=70)
 def daemonset_unavailable(snap: Snapshot):
     """DaemonSet pods that have been unhealthy for a while on nodes that are themselves fine."""
     ix, hits = Ix(snap), []
@@ -545,18 +601,18 @@ def daemonset_unavailable(snap: Snapshot):
         if not desired or snap.now - (when(d) or snap.now) < SLOW:
             continue
         bad, dead = [], []
-        for p in ix.by_owner.get((namespace(d), "DaemonSet", name(d)), []):
+        for p in current(ix.by_owner.get((namespace(d), "DaemonSet", name(d)), [])):
             if ready(p) or meta(p).get("deletionTimestamp") or snap.now - unready_since(snap, p) < SLOW:
                 continue
             n = ix.nodes.get(ix.pod_node(p))
             if n is not None and not node_ready(n):
                 dead.append(ix.pod_node(p))
             elif f := pod_failure(ix, p):
-                bad.append((f[0], f[1], name(p), ix.pod_node(p)))
+                bad.append((f[0], f[1], name(p), ix.pod_node(p), p))
         if not bad:
             continue
-        kind, details, example = dominant([(k, dt, p) for k, dt, p, _ in bad])
-        nodes = sorted({n for _, _, _, n in bad if n})
+        kind, details, example = dominant([(k, dt, p) for k, dt, p, _, _ in bad])
+        nodes = sorted({n for _, _, _, n, _ in bad if n})
         r = ref("DaemonSet", d)
         step, cmd = step_for(kind, namespace(d), example)
         avail = st.get("numberAvailable") or 0
@@ -570,17 +626,15 @@ def daemonset_unavailable(snap: Snapshot):
                     "rollouts",
                     "broken" if not avail else "at_risk",
                     r,
-                    f"DaemonSet {r} is not running on {len(bad)} of {desired} nodes ({WHY[kind]})",
-                    f"On {', '.join(nodes[:5]) or 'those nodes'} the pods are unhealthy: {WHY[kind]}.{extra}",
+                    f"DaemonSet {short(r)} is not running on {len(bad)} of {desired} nodes ({WHY[kind]})",
+                    f"On {', '.join(nodes[:5]) or 'those nodes'} the pods are unhealthy ({WHY[kind]}).{extra}",
                     step,
                     cmd,
                     details[:5],
-                    min(
-                        unready_since(snap, p)
-                        for p in ix.by_owner[(namespace(d), "DaemonSet", name(d))]
-                        if not ready(p)
-                    ),
+                    min(unready_since(snap, b[4]) for b in bad),
                     affects=len(bad),
+                    namespaces=[namespace(d)],
+                    covers={pod_ref(b[4]) for b in bad},
                 ),
             )
         )
@@ -590,7 +644,7 @@ def daemonset_unavailable(snap: Snapshot):
 # ── disruption budgets and terminating pods ──────────────────────────────────
 
 
-@check("rollouts", needs=("poddisruptionbudgets", "pods"))
+@check("rollouts", needs=("poddisruptionbudgets", "pods"), rank=90)
 def pdb_blocks_disruption(snap: Snapshot):
     """Budgets that allow no disruption, so a drain or upgrade stalls on their pods: by design, or right now."""
     ix = Ix(snap)
@@ -604,14 +658,12 @@ def pdb_blocks_disruption(snap: Snapshot):
         r, ns = ref("PodDisruptionBudget", b), namespace(b)
         mine = [
             p
-            for p in snap.get("pods")
-            if namespace(p) == ns
-            and selects(sp.get("selector"), meta(p).get("labels"))
+            for p in ix.pods_in.get(ns, [])
+            if not finished(p)
             and not meta(p).get("deletionTimestamp")
+            and selects(sp.get("selector"), meta(p).get("labels"))
         ]
-        cordoned = Counter(
-            ix.pod_node(p) for p in mine if (ix.nodes.get(ix.pod_node(p)) or {}).get("spec", {}).get("unschedulable")
-        )
+        cordoned = Counter(ix.pod_node(p) for p in mine if ix.cordoned(ix.pod_node(p)))
         held = [f"node {n} is cordoned and runs {plural(c, 'of its pods', 'of its pods')}" for n, c in cordoned.items()]
         mu, ma = sp.get("maxUnavailable"), sp.get("minAvailable")
         by_design = (
@@ -632,7 +684,8 @@ def pdb_blocks_disruption(snap: Snapshot):
                         "rollouts",
                         "at_risk",
                         r,
-                        f"PodDisruptionBudget {r} allows no disruption, so draining or upgrading a node will stall on "
+                        f"PodDisruptionBudget {short(r)} allows no disruption, so draining or upgrading a node will "
+                        "stall on "
                         f"its "
                         f"{expected} pods",
                         f"{rule}, so not one pod may ever be evicted voluntarily.",
@@ -642,6 +695,7 @@ def pdb_blocks_disruption(snap: Snapshot):
                         f"kubectl -n {ns} get poddisruptionbudget {name(b)} -o yaml",
                         [f"{rule}", f"disruptionsAllowed 0 of {expected} pods"] + held,
                         affects=expected,
+                        namespaces=[ns],
                     ),
                 )
             )
@@ -658,7 +712,8 @@ def pdb_blocks_disruption(snap: Snapshot):
                     "rollouts",
                     "at_risk",
                     r,
-                    f"PodDisruptionBudget {r} allows no disruption right now: {len(sick)} of its {expected} pods are "
+                    f"PodDisruptionBudget {short(r)} allows no disruption right now: {len(sick)} of its "
+                    f"{expected} pods are "
                     f"not healthy",
                     "The budget counts only healthy pods, and too few are healthy, so evictions (drains, upgrades) "
                     "are refused "
@@ -669,13 +724,15 @@ def pdb_blocks_disruption(snap: Snapshot):
                     [f"{name(p)} is not ready" + (f" on {ix.pod_node(p)}" if ix.pod_node(p) else "") for p in sick[:3]]
                     + held,
                     affects=expected,
+                    namespaces=[ns],
+                    covers={pod_ref(p) for p in sick},
                 ),
             )
         )
     return rollup(design, "PodDisruptionBudgets", limit=1) + rollup(now, "PodDisruptionBudgets", limit=1)
 
 
-@check("rollouts", needs=("pods",))
+@check("rollouts", needs=("pods",), rank=90)
 def pods_stuck_terminating(snap: Snapshot):
     """Pods still there well after their grace period ended: a dead node, a finalizer or a kubelet that is stuck."""
     ix = Ix(snap)
@@ -685,7 +742,7 @@ def pods_stuck_terminating(snap: Snapshot):
         if not deadline or snap.now - deadline < NEW:
             continue
         n = ix.nodes.get(spec(p).get("nodeName") or "")
-        if snap.get("nodes") and spec(p).get("nodeName") and (n is None or not node_ready(n)):
+        if ix.nodes_read and spec(p).get("nodeName") and (n is None or not node_ready(n)):
             groups[("node", spec(p).get("nodeName"), n is None)].append(p)
         elif meta(p).get("finalizers"):
             groups[("finalizer", ", ".join(sorted(meta(p)["finalizers"])))].append(p)
@@ -702,7 +759,11 @@ def pods_stuck_terminating(snap: Snapshot):
                 f"Node {key[1]} {'is gone from the API' if key[2] else 'is not Ready'}, so no kubelet can confirm the "
                 "pods have stopped; Kubernetes keeps them until the node returns or they are force-deleted."
             )
-            step = "Bring the node back, or if it is gone for good delete the node object so the pods are released."
+            step = (
+                "First confirm the machine is powered off or deleted (cloud console or hypervisor): if it is still "
+                "running it may still be writing to its volumes. Then delete the Node object, or add the taint "
+                "node.kubernetes.io/out-of-service=nodeshutdown:NoExecute, so its pods and volumes are released."
+            )
         elif key[0] == "finalizer":
             where = "held by a finalizer"
             cause = (
@@ -714,11 +775,18 @@ def pods_stuck_terminating(snap: Snapshot):
                 "controller is gone."
             )
         else:
-            where = f"on node {key[1]}" if key[1] else "while their node is Ready"
-            cause = (
-                "The node is Ready, so the kubelet or the container runtime is likely stuck stopping a container "
-                "or unmounting a volume."
-            )
+            if ix.nodes_read:
+                where = f"on node {key[1]}" if key[1] else "while their node is Ready"
+                cause = (
+                    "The node is Ready, so the kubelet or the container runtime is likely stuck stopping a container "
+                    "or unmounting a volume."
+                )
+            else:
+                where = f"on node {key[1]}" if key[1] else "on a node whose state is unknown"
+                cause = (
+                    "The node's state is unknown (the node list could not be read), so it is unclear whether the node "
+                    "is down or its kubelet or container runtime is stuck stopping a container or unmounting a volume."
+                )
             step = "Look at the kubelet log on the node and the pod's events for the container or volume it waits on."
         out.append(
             Finding(
@@ -737,12 +805,14 @@ def pods_stuck_terminating(snap: Snapshot):
                 + ([f"longest overdue: {int(late)} min"] if len(pods) > 4 else []),
                 ts(meta(pods[0]).get("deletionTimestamp")),
                 affects=len(pods),
+                namespaces=sorted({namespace(p) for p in pods}),
+                covers={pod_ref(p) for p in pods},
             )
         )
     return out
 
 
-@check("rollouts", needs=("pods",))
+@check("rollouts", needs=("pods",), rank=90)
 def slow_drain_grace(snap: Snapshot):
     """Long grace periods on pods that a drain is waiting for now (or about to), which make upgrades slow."""
     ix = Ix(snap)
@@ -750,13 +820,12 @@ def slow_drain_grace(snap: Snapshot):
     for p in snap.get("pods"):
         if any(o.get("kind") == "DaemonSet" for o in owners(p)) or status(p).get("phase") in ("Succeeded", "Failed"):
             continue
-        n = ix.nodes.get(ix.pod_node(p)) or {}
         grace = (
             meta(p).get("deletionGracePeriodSeconds")
             if meta(p).get("deletionTimestamp")
             else spec(p).get("terminationGracePeriodSeconds")
         )
-        if grace and grace >= 300 and (spec(n).get("unschedulable") or meta(p).get("deletionTimestamp")):
+        if grace and grace >= 300 and (ix.cordoned(ix.pod_node(p)) or meta(p).get("deletionTimestamp")):
             slow.append((p, int(grace)))
     if not slow:
         return []
@@ -777,6 +846,8 @@ def slow_drain_grace(snap: Snapshot):
             f"kubectl get pods -A --field-selector spec.nodeName={nodes[0]}" if nodes else "",
             [f"{namespace(p)}/{name(p)}: terminationGracePeriodSeconds {g}" for p, g in slow[:5]],
             affects=len(slow),
+            namespaces=sorted({namespace(p) for p, _ in slow}),
+            covers={pod_ref(p) for p, _ in slow},
         )
     ]
 
@@ -811,14 +882,14 @@ def _liveness_story(pod: dict) -> tuple[bool, str]:
     return False, ""
 
 
-@check("rollouts", needs=("pods",))
+@check("rollouts", needs=("pods",), rank=70)
 def probe_failures(snap: Snapshot):
     """Readiness or liveness probes that fail on some pods of a workload that is otherwise not reported."""
     ix = Ix(snap)
     covered = _covered(ix)
     groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for p in snap.get("pods"):
-        if not meta(p).get("deletionTimestamp") and status(p).get("phase") != "Succeeded":
+        if not meta(p).get("deletionTimestamp") and not finished(p):
             kind, owner = ix.top_owner(p)
             if kind in ("Deployment", "StatefulSet", "DaemonSet"):
                 groups[(namespace(p), kind, owner)].append(p)
@@ -841,7 +912,7 @@ def probe_failures(snap: Snapshot):
         slow_start, how = _liveness_story(sick[0][0]) if live else (False, "")
         n_ready = sum(1 for p in pods if ready(p))
         if live:
-            title = f"Liveness probe keeps killing {len(sick)} of {len(pods)} pods of {kind} {r}"
+            title = f"Liveness probe keeps killing {len(sick)} of {len(pods)} pods of {kind} {short(r)}"
             cause = "The kubelet restarts containers whose liveness probe fails. " + (
                 how[0].upper() + how[1:] + "."
                 if how
@@ -854,7 +925,7 @@ def probe_failures(snap: Snapshot):
             )
             cmd = f"kubectl -n {ns} describe pod {name(sick[0][0])}"
         else:
-            title = f"Readiness probe is failing on {len(sick)} of {len(pods)} pods of {kind} {r}"
+            title = f"Readiness probe is failing on {len(sick)} of {len(pods)} pods of {kind} {short(r)}"
             cause = "Those pods run but are taken out of the Service because their readiness probe does not pass."
             step, cmd = step_for("probe", ns, name(sick[0][0]))
         hits.append(
@@ -873,13 +944,15 @@ def probe_failures(snap: Snapshot):
                     [cut(d) for d in details[:5]],
                     unready_since(snap, sick[0][0]),
                     affects=len(sick),
+                    namespaces=[ns],
+                    covers={pod_ref(p) for p, _ in sick},
                 ),
             )
         )
     return rollup(hits, "workloads")
 
 
-@check("rollouts", needs=("deployments", "replicasets", "pods"))
+@check("rollouts", needs=("deployments", "replicasets", "pods"), rank=70)
 def restart_wave_after_rollout(snap: Snapshot):
     """Most replicas of one Deployment restarting, soon after a new ReplicaSet appeared: likely the release."""
     ix = Ix(snap)
@@ -894,7 +967,7 @@ def restart_wave_after_rollout(snap: Snapshot):
         pods = [
             p
             for p in ix.by_owner.get((namespace(d), "ReplicaSet", name(rs)), [])
-            if not meta(p).get("deletionTimestamp")
+            if not meta(p).get("deletionTimestamp") and not finished(p)
         ]
         hot = []
         for p in pods:
@@ -935,7 +1008,8 @@ def restart_wave_after_rollout(snap: Snapshot):
                     "rollouts",
                     "broken" if crash * 2 >= len(pods) else "at_risk",
                     r,
-                    f"{len(hot)} of {len(pods)} pods of Deployment {r} keep restarting since a new ReplicaSet appeared "
+                    f"{len(hot)} of {len(pods)} pods of Deployment {short(r)} keep restarting since a new "
+                    "ReplicaSet appeared "
                     f"{int((snap.now - born) // 60)} min ago",
                     f"Every replica of the new ReplicaSet restarts, which points to the new version rather than to "
                     f"one pod:"
@@ -952,6 +1026,8 @@ def restart_wave_after_rollout(snap: Snapshot):
                     + [", ".join(f"{k} x{v}" for k, v in reasons.items())][:1],
                     born,
                     affects=len(hot),
+                    namespaces=[namespace(d)],
+                    covers={pod_ref(p) for p, _, _ in hot},
                 ),
             )
         )
@@ -987,7 +1063,7 @@ def deployment_two_replicasets(snap: Snapshot):
                     "notice",
                     r,
                     (
-                        f"Deployment {r} finished its rollout but ReplicaSet {name(old[0])} still runs "
+                        f"Deployment {short(r)} finished its rollout but ReplicaSet {name(old[0])} still runs "
                         f"{status(old[0]).get('replicas')} pods"
                     ),
                     "A completed rollout scales the old ReplicaSet to zero, so someone likely scaled it up by hand or "
@@ -1000,6 +1076,7 @@ def deployment_two_replicasets(snap: Snapshot):
                     ),
                     [f"{name(x)}: {status(x).get('replicas')} pods" for x in old[:3]],
                     affects=len(old),
+                    namespaces=[namespace(d)],
                 ),
             )
         )
@@ -1008,65 +1085,78 @@ def deployment_two_replicasets(snap: Snapshot):
 
 # ── many things changing at once ─────────────────────────────────────────────
 
-_POD_NAMES = (
-    re.compile(r"^(.+)-[a-z0-9]{6,10}-[a-z0-9]{5}$"),
-    re.compile(r"^(.+)-\d+$"),
-    re.compile(r"^(.+)-[a-z0-9]{5}$"),
-)
+_SAFE = "[bcdfghjklmnpqrstvwxz2456789]"  # the alphabet Kubernetes draws generated names from: no vowels, no 0, 1, 3
+_REPLICASET_POD = re.compile(rf"^(.+)-{_SAFE}{{5,10}}-{_SAFE}{{5}}$")
+_STATEFULSET_POD = re.compile(r"^(.+)-\d+$")
 
 
-@check("rollouts", needs=("pods", "events", "deployments", "statefulsets", "daemonsets"))
+@check("rollouts", needs=("pods", "events", "deployments", "statefulsets", "daemonsets"), rank=70)
 def workloads_deleted_en_masse(snap: Snapshot):
-    """Many workloads stopped in the last half hour that no longer exist, in several namespaces: a mass deletion. Only
-    the Killing events (kept about an hour) and Terminating pods remain as evidence; after that nothing shows it."""
-    live: dict[str, set[str]] = defaultdict(set)
-    for key in ("deployments", "statefulsets", "daemonsets", "cronjobs", "jobs"):
+    """Many Deployments, StatefulSets or DaemonSets whose pods were stopped in the last half hour and that no longer
+    exist, in several namespaces: a mass deletion. Only the Killing events (kept about an hour) and Terminating pods
+    remain as evidence; after that nothing shows it. Bare pods and Job pods (CI runners) say nothing here: only pods
+    that
+    a ReplicaSet or StatefulSet name could have created, or that a controller owned, count."""
+    live: dict[str, dict[str, set[str]]] = {k: defaultdict(set) for k in ("Deployment", "StatefulSet", "DaemonSet")}
+    total = 0
+    for kind, key in (("Deployment", "deployments"), ("StatefulSet", "statefulsets"), ("DaemonSet", "daemonsets")):
         for o in snap.get(key):
-            live[namespace(o)].add(name(o))
-    seen: dict[tuple[str, str], str] = {}
+            live[kind][namespace(o)].add(name(o))
+            total += 1
+    seen: dict[tuple[str, str, str], str] = {}
     pods_now = {(namespace(p), name(p)) for p in snap.get("pods") if not meta(p).get("deletionTimestamp")}
+    ix = Ix(snap)
 
-    def note(ns: str, pod: str):
-        if (ns, pod) in pods_now:
-            return
-        names = [m.group(1) for rx in _POD_NAMES if (m := rx.match(pod))]
-        if names and not any(n in live[ns] for n in names):
-            seen.setdefault((ns, names[0]), pod)
+    def note(ns: str, kind: str, workload: str, pod: str):
+        if kind in live and workload not in live[kind][ns]:
+            seen.setdefault((ns, kind, workload), pod)
 
     for e in snap.get("events"):
         about = e.get("involvedObject") or e.get("regarding") or {}
-        if about.get("kind") == "Pod" and e.get("reason") == "Killing" and event_time(e) >= snap.now - 1800:
-            note(about.get("namespace") or "", about.get("name") or "")
+        pod, ns = about.get("name") or "", about.get("namespace") or ""
+        if (
+            about.get("kind") != "Pod"
+            or e.get("reason") != "Killing"
+            or event_time(e) < snap.now - 1800
+            or (ns, pod) in pods_now
+        ):
+            continue
+        if m := _REPLICASET_POD.match(pod):
+            note(ns, "Deployment", m.group(1), pod)
+        elif m := _STATEFULSET_POD.match(pod):
+            note(ns, "StatefulSet", m.group(1), pod)
+    stopping = []
     for p in snap.get("pods"):
-        if meta(p).get("deletionTimestamp") and not any(o.get("kind") == "Job" for o in owners(p)):
-            note(namespace(p), name(p))
-    spaces = {ns for ns, _ in seen}
+        if not meta(p).get("deletionTimestamp"):
+            continue
+        kind, workload = ix.top_owner(p)
+        if kind == "ReplicaSet" and (m := _REPLICASET_POD.match(name(p))):  # its Deployment is already gone
+            kind, workload = "Deployment", m.group(1)
+        if kind in live:
+            stopping.append(p)
+            note(namespace(p), kind, workload, name(p))
+    spaces = {ns for ns, _, _ in seen}
     if len(seen) < 10 or len(spaces) < 3:
         return []
-    remaining = sum(len(v) for v in live.values())
-    share = len(seen) / (len(seen) + remaining)
-    sample = [f"{ns}/{w}" for (ns, w) in list(seen)[:5]]
+    share = len(seen) / (len(seen) + total)
+    sample = [f"{ns}/{w}" for (ns, _, w) in list(seen)[:5]]
     return [
         Finding(
             "workloads_deleted_en_masse",
             "rollouts",
-            "broken" if share >= 0.4 and len(seen) >= 20 else "notice",
+            "at_risk" if share >= 0.4 and len(seen) >= 20 else "notice",
             "cluster",
-            (
-                f"{len(seen)} workloads in {len(spaces)} namespaces were stopped in the last 30 minutes and no longer "
-                f"exist"
-            ),
-            "Their pods were killed and no Deployment, StatefulSet, DaemonSet or Job of that name is left, so they "
-            "were "
+            f"{len(seen)} workloads in {len(spaces)} namespaces were stopped in the last 30 minutes and no longer "
+            "exist",
+            "Their pods were killed and no Deployment, StatefulSet or DaemonSet of that name is left, so they were "
             "deleted rather than scaled down or restarted, likely by a GitOps tool pruning or a bulk delete. There is "
-            "no object "
-            "left in the API to say who did it.",
+            "no object left in the API to say who did it.",
             "Check your GitOps tool's sync and prune history and the latest change in Git, stop the sync, and restore "
-            "what "
-            "was removed from Git or a backup.",
+            "what was removed from Git or a backup.",
             "kubectl get events -A --field-selector reason=Killing --sort-by=.lastTimestamp",
-            [f"{len(seen)} workloads gone in {len(spaces)} namespaces; {remaining} workloads remain"] + sample[:4],
+            [f"{len(seen)} workloads gone in {len(spaces)} namespaces; {total} workloads remain"] + sample[:4],
             affects=len(seen),
+            covers={pod_ref(p) for p in stopping},
         )
     ]
 
@@ -1078,21 +1168,22 @@ def pods_replaced_en_masse(snap: Snapshot):
     if not spaces or snap.now - min(spaces) < 86400:
         return []
     ix = Ix(snap)
-    pods = [
-        p
+    born = [
+        (t, p)
         for p in snap.get("pods")
         if not meta(p).get("deletionTimestamp")
-        and when(p)
         and not any(o.get("kind") in ("DaemonSet", "Job") for o in owners(p))
+        and (t := when(p))
     ]
-    recent = sorted(((when(p), p) for p in pods if snap.now - when(p) <= 3 * 3600), key=lambda t: t[0])
-    best: list[dict] = []
-    lo = 0
+    recent = sorted((x for x in born if snap.now - x[0] <= 3 * 3600), key=lambda x: x[0])
+    pods = born
+    best_lo, best_hi, lo = 0, -1, 0
     for hi in range(len(recent)):
         while recent[hi][0] - recent[lo][0] > 300:
             lo += 1
-        if hi - lo + 1 > len(best):
-            best = [p for _, p in recent[lo : hi + 1]]
+        if hi - lo > best_hi - best_lo:
+            best_lo, best_hi = lo, hi
+    best = [p for _, p in recent[best_lo : best_hi + 1]]
     workloads = {(namespace(p), *ix.top_owner(p)) for p in best}
     if len(best) < 20 or len(workloads) < 8 or len({w[0] for w in workloads}) < 3 or len(best) < 0.4 * len(pods):
         return []

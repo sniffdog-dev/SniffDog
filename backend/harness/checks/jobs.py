@@ -9,8 +9,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
 from ..casualties import ts
-from .base import Finding, Snapshot, check, condition, events_about, name, namespace, spec, status
-from .rollouts import Ix, cut, dominant, owners, plural, pod_failure, rollup, when
+from .base import Finding, Snapshot, check, condition, event_time, name, namespace, spec, status
+from .rollouts import Ix, cut, dominant, owners, plural, pod_failure, pod_ref, rollup, when
 
 JOB_WHY = {
     "oom": "their containers were killed for running out of memory",
@@ -154,10 +154,8 @@ def job_pod_cause(ix: Ix, pod: dict) -> tuple[str, str] | None:
         if t.get("reason") == "OOMKilled":
             return "oom", f"{cs.get('name')}: OOMKilled (exit {t.get('exitCode')})"
         if t.get("exitCode") not in (0, None):
-            return "crash", cut(
-                f"{cs.get('name')}: exit code {t.get('exitCode')} ({t.get('reason') or 'Error'})"
-                + (f": {t['message']}" if t.get("message") else "")
-            )
+            # the termination message is the program's own words and can hold a credential: the reason is enough
+            return "crash", f"{cs.get('name')}: exit code {t.get('exitCode')} ({t.get('reason') or 'Error'})"
     return None
 
 
@@ -167,12 +165,21 @@ def _job_command(kind: str | None, ns: str, pod: str) -> str:
     return f"kubectl -n {ns} logs {pod}" if kind in ("crash", "oom") else f"kubectl -n {ns} describe pod {pod}"
 
 
-@check("jobs", needs=("jobs",))
+def _family(job_name: str) -> str:
+    """ "migrate-2" and "migrate-1" are runs of the same Job."""
+    return re.sub(r"-[a-z0-9]{1,10}$", "", job_name)
+
+
+@check("jobs", needs=("jobs",), rank=70)
 def job_failed(snap: Snapshot):
     """Jobs that failed in the last day (BackoffLimitExceeded, DeadlineExceeded...), with why their pods failed.
     CronJob runs are the CronJob's business."""
     ix = Ix(snap)
     crons = {(namespace(c), name(c)) for c in snap.get("cronjobs")}
+    later_ok = defaultdict(list)  # (namespace, family) -> creation times of Jobs that completed
+    for jb in snap.get("jobs"):
+        if job_done(jb) == "complete":
+            later_ok[(namespace(jb), _family(name(jb)))].append(when(jb) or 0)
     hits = []
     for jb in snap.get("jobs"):
         if job_done(jb) != "failed" or any(
@@ -194,6 +201,9 @@ def job_failed(snap: Snapshot):
             lead = f"it failed ({reason})"
         why = JOB_WHY.get(kind or "", "")
         r = f"{namespace(jb)}/job/{name(jb)}"
+        # failing now for an hour or less is a risk; later it is history, and so is a Job that was run again and worked
+        retried = any(t > (when(jb) or 0) for t in later_ok.get((namespace(jb), _family(name(jb))), []))
+        recent = bool(end) and snap.now - end <= 3600 and not retried
         hits.append(
             (
                 f"{reason}/{kind}",
@@ -201,7 +211,7 @@ def job_failed(snap: Snapshot):
                 Finding(
                     "job_failed",
                     "jobs",
-                    "broken",
+                    "at_risk" if recent else "notice",
                     r,
                     f"Job {namespace(jb)}/{name(jb)} failed: {lead}" + (f" ({why})" if why else ""),
                     (
@@ -215,6 +225,8 @@ def job_failed(snap: Snapshot):
                     ([cond.get("message") or reason] + details)[:5],
                     end,
                     affects=status(jb).get("failed") or 0,
+                    namespaces=[namespace(jb)],
+                    covers={pod_ref(p) for p in _pods_of(ix, jb)},
                 ),
             )
         )
@@ -236,34 +248,36 @@ def _memory_unlimited(jb: dict) -> bool:
 
 
 def _runaway(ix: Ix) -> list[tuple[dict, list[dict], dict[str, str]]]:
+    """Jobs whose own pods were OOM-killed or evicted on at least two nodes that are under pressure or not Ready. A
+    pod merely sitting on a dead node is no evidence: a zone outage strands healthy Jobs too."""
     out = []
-    nodes = ix.nodes
     for jb in ix.snap.get("jobs"):
         if job_done(jb) or spec(jb).get("suspend"):
             continue
         pods = _pods_of(ix, jb)
+        sick = {
+            n: _sick_node(ix.nodes[n])
+            for n in {ix.pod_node(p) for p in pods if ix.pod_node(p)}
+            if n in ix.nodes and _sick_node(ix.nodes[n])
+        }
         bad = []
         for p in pods:
-            st, node = status(p), ix.pod_node(p)
-            hurt = nodes.get(node) and _sick_node(nodes[node]) == "not Ready"
+            st = status(p)
             killed = st.get("phase") == "Failed" and (
-                st.get("reason") in ("Evicted", "NodeLost", "Shutdown", "Terminated")
+                st.get("reason") == "Evicted"
                 or any(
                     (((cs.get("state") or {}).get("terminated") or {}).get("reason") == "OOMKilled")
                     for cs in st.get("containerStatuses") or []
                 )
             )
-            if killed or (hurt and st.get("phase") not in ("Succeeded", "Failed")):
+            if killed and ix.pod_node(p) in sick:
                 bad.append(p)
-        where = {ix.pod_node(p) for p in pods if ix.pod_node(p)}
-        sick = {n: _sick_node(nodes[n]) for n in where if n in nodes and _sick_node(nodes[n])}
-        hit = {ix.pod_node(p) for p in bad if ix.pod_node(p)}
-        if len(bad) >= 3 and len(hit) >= 2 and sick:
+        if len(bad) >= 3 and len({ix.pod_node(p) for p in bad}) >= 2:
             out.append((jb, bad, sick))
     return out
 
 
-@check("jobs", needs=("jobs", "pods", "nodes"))
+@check("jobs", needs=("jobs", "pods", "nodes"), rank=15)
 def job_runaway(snap: Snapshot):
     """A Job whose pods were evicted, killed or stranded on several nodes that are under pressure or not Ready: it is
     using up nodes. (Why each node suffered is the nodes' side.)"""
@@ -299,12 +313,14 @@ def job_runaway(snap: Snapshot):
                 + [f"{name(p)}: {(status(p).get('reason') or status(p).get('phase'))}" for p in bad[:2]],
                 when(jb),
                 affects=len(nodes),
+                namespaces=[namespace(jb)],
+                covers={pod_ref(p) for p in bad},
             )
         )
     return out
 
 
-@check("jobs", needs=("jobs",))
+@check("jobs", needs=("jobs",), rank=70)
 def job_retrying(snap: Snapshot):
     """A Job that has already failed several times and is about to run out of retries."""
     ix = Ix(snap)
@@ -343,6 +359,8 @@ def job_retrying(snap: Snapshot):
                     ([f"{failed} failed pods, backoffLimit {limit}"] + details)[:5],
                     when(jb),
                     affects=failed,
+                    namespaces=[namespace(jb)],
+                    covers={pod_ref(p) for p in _pods_of(ix, jb) if job_pod_cause(ix, p)},
                 ),
             )
         )
@@ -361,18 +379,58 @@ def _cron_jobs(snap: Snapshot) -> dict[tuple[str, str], list[dict]]:
     return out
 
 
-@check("jobs", needs=("cronjobs",))
+_SCHEDULE_REJECTED = {
+    "UnparseableSchedule",
+    "UnParseableCronJobSchedule",
+    "InvalidSchedule",
+    "UnknownTimeZone",
+    "FailedNeedsStart",
+}  # what the CronJob controller says when it cannot use a schedule or a time zone
+
+
+def _ago(seconds: float) -> str:
+    return f"{int(seconds // 3600)} h" if seconds >= 7200 else f"{int(seconds // 60)} min"
+
+
+def prev_run(schedule: str, before: float, tz: str = "UTC") -> float | None:
+    """The latest time at or before ``before`` that a cron schedule fires, or None."""
+    p, zone = _parse(schedule), _zone(tz)
+    if p is None or zone is None:
+        return None
+    start = datetime.fromtimestamp(before, zone)
+    for sub in range(1500):
+        day = (start - timedelta(days=sub)).date()
+        if not _day_ok(p, day):
+            continue
+        for h in sorted(p[1], reverse=True):
+            for m in sorted(p[0], reverse=True):
+                at = datetime(day.year, day.month, day.day, h, m, tzinfo=zone).timestamp()
+                if at <= before:
+                    return at
+    return None
+
+
+@check("jobs", needs=("cronjobs", "jobs"), rank=70)
 def cronjob_missing_schedule(snap: Snapshot):
-    """CronJobs that are not suspended and have not created their Job for a due time, with the explanation if any."""
+    """CronJobs that are not suspended and have not started the run that is due, with the explanation if any. Like the
+    controller, only the latest due time counts, and one older than startingDeadlineSeconds is skipped on purpose."""
     owned = _cron_jobs(snap)
+    cron_events: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for e in snap.get("events"):
+        about = e.get("involvedObject") or e.get("regarding") or {}
+        if (
+            about.get("kind") == "CronJob"
+            and e.get("reason") in _SCHEDULE_REJECTED
+            and event_time(e) >= snap.now - 86400
+        ):
+            cron_events[(about.get("namespace") or "", about.get("name") or "")].append(e)
     hits = []
     for c in snap.get("cronjobs"):
         sp, st = spec(c), status(c)
         if sp.get("suspend") or not sp.get("schedule") or snap.now - (when(c) or snap.now) < 600:
             continue
         r = f"{namespace(c)}/cronjob/{name(c)}"
-        evs = events_about(snap, kind="CronJob", name=name(c), namespace=namespace(c), within=86400)
-        bad = next((e for e in evs if e.get("reason") in ("UnparseableSchedule", "FailedNeedsStart")), None)
+        bad = max(cron_events.get((namespace(c), name(c)), []), key=event_time, default=None)
         if bad:
             hits.append(
                 (
@@ -383,12 +441,14 @@ def cronjob_missing_schedule(snap: Snapshot):
                         "jobs",
                         "broken",
                         r,
-                        f"CronJob {namespace(c)}/{name(c)} is not running because its schedule cannot be used",
+                        f"CronJob {namespace(c)}/{name(c)} is not running because its schedule or time zone "
+                        "cannot be used",
                         "The CronJob controller reports that it cannot work out when to start it.",
                         "Fix spec.schedule (five cron fields or a macro such as @daily) and check spec.timeZone.",
                         f"kubectl -n {namespace(c)} describe cronjob {name(c)}",
                         [cut(bad.get("message"))],
                         when(c),
+                        namespaces=[namespace(c)],
                     ),
                 )
             )
@@ -398,12 +458,27 @@ def cronjob_missing_schedule(snap: Snapshot):
         base = last or when(c)
         if not base or (last and not _fires_at(sp["schedule"], last, tz)):
             continue  # unknown time zone of the controller: cannot tell
-        due = next_run(sp["schedule"], base, tz)
-        if not due or snap.now - due < (600 if last else 86400):  # never scheduled: its time zone is unconfirmed
+        latest = prev_run(sp["schedule"], snap.now, tz)
+        if latest is None or latest <= base:
+            continue  # nothing has been due since the last run
+        deadline = sp.get("startingDeadlineSeconds")
+        if deadline is not None and snap.now - latest > deadline:
+            continue  # too late to start: the controller skips it, as asked
+        first = next_run(sp["schedule"], base, tz)
+        late = snap.now - latest
+        if last:
+            # the latest run is late, or several were due and none started (a frequent schedule that stopped)
+            if late < 600 and not (first and first < latest and snap.now - first >= 600):
+                continue
+        elif not first or snap.now - first < 86400:  # never scheduled: its time zone is unconfirmed, a day must pass
             continue
-        late = snap.now - due
+        due = first if (first and first < latest) else latest
+        missed, t = 0, first
+        while t and t <= snap.now and missed < 10:
+            missed, t = missed + 1, next_run(sp["schedule"], t, tz)
         active = [a.get("name") for a in st.get("active") or []]
         running = [jb for jb in owned.get((namespace(c), name(c)), []) if name(jb) in active and not job_done(jb)]
+        wait = snap.now - due
         if sp.get("concurrencyPolicy") == "Forbid" and running:
             oldest = min(running, key=lambda jb: ts(status(jb).get("startTime")) or when(jb) or snap.now)
             hours = int((snap.now - (ts(status(oldest).get("startTime")) or when(oldest) or snap.now)) // 3600)
@@ -414,20 +489,21 @@ def cronjob_missing_schedule(snap: Snapshot):
                     Finding(
                         "cronjob_missing_schedule",
                         "jobs",
-                        "broken",
+                        "broken" if missed >= 3 else "at_risk",
                         r,
-                        f"CronJob {namespace(c)}/{name(c)} has missed its schedule for "
-                        f"{int(late // 3600) or int(late // 60)} "
-                        f"{'h' if late >= 3600 else 'min'}: the previous run is still going",
+                        f"CronJob {namespace(c)}/{name(c)} has missed {plural(missed, 'run')} "
+                        f"({int(wait // 3600) or int(wait // 60)} {'h' if wait >= 3600 else 'min'}): "
+                        "the previous run is still going",
                         f"concurrencyPolicy is Forbid and run {name(oldest)} has not finished, so no new run starts.",
-                        "Find out why that run is stuck (its pods), and delete it if it is not going to finish.",
+                        "Find out why that run is slow or stuck (its pods), and delete it if it will not finish.",
                         f"kubectl -n {namespace(c)} get job {name(oldest)} -o wide",
                         [
                             f"the active run {name(oldest)} has been running for {hours} h",
-                            f"a run was due {int(late // 60)} min ago",
+                            f"a run was due {int(wait // 60)} min ago",
                         ],
                         due,
                         affects=1,
+                        namespaces=[namespace(c)],
                     ),
                 )
             )
@@ -441,24 +517,30 @@ def cronjob_missing_schedule(snap: Snapshot):
                         "jobs",
                         "at_risk",
                         r,
-                        f"CronJob {namespace(c)}/{name(c)} missed its schedule: a run was due {int(late // 60)} min "
-                        f"ago",
+                        f"CronJob {namespace(c)}/{name(c)} missed its schedule: "
+                        + (
+                            f"the latest run was due {_ago(late)} ago"
+                            if late >= 600
+                            else f"{plural(missed, 'run')} {'was' if missed == 1 else 'were'} missed, the first due "
+                            f"{_ago(wait)} ago"
+                        ),
                         "Nothing in the cluster explains it (it is not suspended or blocked by a running Job); likely "
-                        "the "
-                        "CronJob controller in kube-controller-manager is behind or down, or the run was skipped past "
-                        "its "
-                        "startingDeadlineSeconds.",
+                        "the CronJob controller in kube-controller-manager is behind or down.",
                         "Check kube-controller-manager's health and the CronJob's events.",
                         f"kubectl -n {namespace(c)} describe cronjob {name(c)}",
-                        [f"lastScheduleTime {st.get('lastScheduleTime') or 'never'}", f"schedule {sp['schedule']}"],
+                        [
+                            f"lastScheduleTime {st.get('lastScheduleTime') or 'never'}",
+                            f"schedule {sp['schedule']}, {plural(missed, 'run')} due since",
+                        ],
                         due,
+                        namespaces=[namespace(c)],
                     ),
                 )
             )
     return rollup(hits, "CronJobs")
 
 
-@check("jobs", needs=("cronjobs",))
+@check("jobs", needs=("cronjobs",), rank=70)
 def cronjob_suspended_long(snap: Snapshot):
     """CronJobs suspended for a long time: worth knowing, nothing more."""
     hits = []
@@ -487,13 +569,14 @@ def cronjob_suspended_long(snap: Snapshot):
                     f"kubectl -n {namespace(c)} get cronjob {name(c)}",
                     [f"lastScheduleTime {status(c).get('lastScheduleTime') or 'never'}"],
                     base,
+                    namespaces=[namespace(c)],
                 ),
             )
         )
     return rollup(hits, "CronJobs", limit=2)
 
 
-@check("jobs", needs=("cronjobs", "jobs"))
+@check("jobs", needs=("cronjobs", "jobs"), rank=70)
 def cronjob_piling_up(snap: Snapshot):
     """CronJobs with concurrencyPolicy Allow that have several runs going at once because they do not finish."""
     ix, owned, hits = Ix(snap), _cron_jobs(snap), []
@@ -536,13 +619,15 @@ def cronjob_piling_up(snap: Snapshot):
                     ([f"{len(running)} unfinished runs, oldest {name(oldest)}"] + details)[:5],
                     ts(status(oldest).get("startTime")) or when(oldest),
                     affects=len(running),
+                    namespaces=[namespace(c)],
+                    covers={pod_ref(p) for jb in running for p in _pods_of(ix, jb)},
                 ),
             )
         )
     return rollup(hits, "CronJobs")
 
 
-@check("jobs", needs=("cronjobs", "jobs"))
+@check("jobs", needs=("cronjobs", "jobs"), rank=70)
 def cronjob_runs_failing(snap: Snapshot):
     """CronJobs whose most recent finished runs failed, with the pods' reason."""
     ix, owned, hits = Ix(snap), _cron_jobs(snap), []
@@ -606,6 +691,8 @@ def cronjob_runs_failing(snap: Snapshot):
                     ([", ".join(f"{k} x{v}" for k, v in reasons.items())] + details)[:5],
                     streak[-1][0],
                     affects=n,
+                    namespaces=[namespace(c)],
+                    covers={pod_ref(p) for _, jb in streak for p in _pods_of(ix, jb)},
                 ),
             )
         )
@@ -630,12 +717,49 @@ def _api_state(snap: Snapshot, api: str) -> tuple[str, bool | None]:
     ), ok
 
 
-@check("jobs", needs=("horizontalpodautoscalers",))
+@check("jobs", needs=("horizontalpodautoscalers",), rank=70)
 def hpa_cannot_read_metrics(snap: Snapshot):
     """Autoscalers whose ScalingActive has been False for a while: they cannot read metrics, and why."""
     hits = []
     apis: dict[str, list[tuple[dict, str, str]]] = defaultdict(list)
     for h in snap.get("horizontalpodautoscalers"):
+        able = condition(h, "AbleToScale")  # a missing target is reported here, not on ScalingActive
+        able_since = ts(able.get("lastTransitionTime"))
+        if (
+            able.get("status") == "False"
+            and able.get("reason") in ("FailedGetScale", "FailedUpdateScale")
+            and able_since
+            and snap.now - able_since >= 600
+        ):
+            target = (spec(h).get("scaleTargetRef") or {}).get("name") or "its target"
+            gone = able.get("reason") == "FailedGetScale"
+            hits.append(
+                (
+                    "target",
+                    "cannot reach their target",
+                    Finding(
+                        "hpa_cannot_read_metrics",
+                        "jobs",
+                        "at_risk",
+                        f"{namespace(h)}/horizontalpodautoscaler/{name(h)}",
+                        f"HorizontalPodAutoscaler {namespace(h)}/{name(h)} "
+                        + (f"cannot find what it scales ({target})" if gone else f"cannot resize {target}"),
+                        "The autoscaler cannot read the scale of its target: it was deleted or renamed, or the name "
+                        "or kind is wrong."
+                        if gone
+                        else "The autoscaler computes a size but the API refuses to apply it (often missing "
+                        "permissions on the scale subresource).",
+                        "Point scaleTargetRef at an existing workload, or delete the autoscaler."
+                        if gone
+                        else "Read the error and grant the permission or fix the target.",
+                        f"kubectl -n {namespace(h)} describe hpa {name(h)}",
+                        [cut(able.get("message"))],
+                        able_since,
+                        namespaces=[namespace(h)],
+                    ),
+                )
+            )
+            continue
         c = condition(h, "ScalingActive")
         since = ts(c.get("lastTransitionTime"))
         reason, msg = c.get("reason") or "", c.get("message") or ""
@@ -669,25 +793,7 @@ def hpa_cannot_read_metrics(snap: Snapshot):
                         f"kubectl -n {namespace(h)} get deployment {target} -o yaml",
                         [cut(msg)],
                         since,
-                    ),
-                )
-            )
-        elif reason == "FailedGetScale" or "scale target" in msg:
-            hits.append(
-                (
-                    "target",
-                    "cannot find their target",
-                    Finding(
-                        "hpa_cannot_read_metrics",
-                        "jobs",
-                        "at_risk",
-                        r,
-                        f"HorizontalPodAutoscaler {namespace(h)}/{name(h)} cannot find what it scales ({target})",
-                        "The autoscaler cannot read the scale subresource of its target: it was deleted or renamed.",
-                        "Point scaleTargetRef at an existing workload, or delete the autoscaler.",
-                        f"kubectl -n {namespace(h)} describe hpa {name(h)}",
-                        [cut(msg)],
-                        since,
+                        namespaces=[namespace(h)],
                     ),
                 )
             )
@@ -714,6 +820,7 @@ def hpa_cannot_read_metrics(snap: Snapshot):
                             f"kubectl -n {namespace(h)} describe hpa {name(h)}",
                             [cut(msg)],
                             since,
+                            namespaces=[namespace(h)],
                         ),
                     )
                 )
@@ -778,12 +885,13 @@ def hpa_cannot_read_metrics(snap: Snapshot):
                 + [f"{namespace(h)}/{name(h)}: {cut(msg, 110)}" for h, _, msg in items[:3]],
                 since,
                 affects=n,
+                namespaces=sorted({namespace(h) for h, _, _ in items}),
             )
         )
-    return out[:]
+    return out
 
 
-@check("jobs", needs=("horizontalpodautoscalers",))
+@check("jobs", needs=("horizontalpodautoscalers",), rank=70)
 def hpa_pinned_at_max(snap: Snapshot):
     """Autoscalers at maxReplicas that still want more, for at least 10 minutes."""
     hits = []
@@ -825,15 +933,16 @@ def hpa_pinned_at_max(snap: Snapshot):
                     r,
                     f"HorizontalPodAutoscaler {namespace(h)}/{name(h)} is at its maximum of {mx} replicas and still "
                     f"wants more",
-                    "The load is above what the maximum number of replicas can carry, so requests are slow or failing, "
-                    "or it is "
-                    "being held there by a metric that never comes down.",
+                    "The load is above what the maximum number of replicas can carry, so requests may be slow or "
+                    "failing, "
+                    "or it is being held there by a metric that never comes down.",
                     "Raise maxReplicas if there is room for more pods, or find what is using the capacity (a loop, a "
                     "slow "
                     "dependency, a bad release).",
                     f"kubectl -n {namespace(h)} describe hpa {name(h)}",
                     facts[:3] + [f"limited since {lim.get('lastTransitionTime')}"],
                     since,
+                    namespaces=[namespace(h)],
                 ),
             )
         )

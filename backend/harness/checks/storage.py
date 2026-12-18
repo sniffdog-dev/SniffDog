@@ -9,8 +9,9 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
+from ..casualties import ts
 from .base import Finding, Snapshot, check, condition, event_time, meta, name, namespace, ready, samples, spec, status
-from .rollouts import NEW, Ix, cut, owners, plural, rollup, unready_since, when
+from .rollouts import NEW, Ix, cut, owners, plural, pod_ref, rollup, unready_since, when
 
 _DEFAULT = ("storageclass.kubernetes.io/is-default-class", "storageclass.beta.kubernetes.io/is-default-class")
 _UNITS = {
@@ -110,7 +111,7 @@ def _fits(volume: dict, claim: dict, wanted_class: str) -> bool:
 # ── claims that cannot bind ──────────────────────────────────────────────────
 
 
-@check("storage", needs=("persistentvolumeclaims", "storageclasses"))
+@check("storage", needs=("persistentvolumeclaims", "storageclasses"), rank=20)
 def pvc_pending(snap: Snapshot):
     """PersistentVolumeClaims Pending for more than 5 minutes, by cause. Waiting for the first consumer is normal."""
     classes, default = classes_of(snap)
@@ -201,13 +202,15 @@ def pvc_pending(snap: Snapshot):
                     + ([line] if line else []),
                     when(c),
                     affects=len(consumers),
+                    namespaces=[namespace(c)],
+                    covers={pod_ref(p) for p in consumers},
                 ),
             )
         )
     return rollup(hits, "PersistentVolumeClaims")
 
 
-@check("storage", needs=("persistentvolumeclaims",))
+@check("storage", needs=("persistentvolumeclaims",), rank=20)
 def pvc_lost(snap: Snapshot):
     """Claims whose volume was deleted from under them."""
     used = claims_used(snap)
@@ -241,16 +244,19 @@ def pvc_lost(snap: Snapshot):
                     [f"phase Lost, volumeName {vol}"],
                     when(c),
                     affects=len(pods),
+                    namespaces=[namespace(c)],
+                    covers={pod_ref(p) for p in pods},
                 ),
             )
         )
     return rollup(hits, "PersistentVolumeClaims")
 
 
-@check("storage", needs=("persistentvolumes", "persistentvolumeclaims", "pods"))
+@check("storage", needs=("persistentvolumes", "persistentvolumeclaims", "pods"), rank=20)
 def pv_released_still_needed(snap: Snapshot):
     """Released or Failed volumes that a claim or a pod still waits for. Released ones nobody needs are left alone."""
     claims = {(namespace(c), name(c)): c for c in snap.get("persistentvolumeclaims")}
+    classes, default = classes_of(snap)
     used = claims_used(snap)
     hits = []
     for v in snap.get("persistentvolumes"):
@@ -260,7 +266,14 @@ def pv_released_still_needed(snap: Snapshot):
         if phase not in ("Released", "Failed") or not key[1]:
             continue
         new = claims.get(key)
-        if not ((new is not None and status(new).get("phase") == "Pending") or (new is None and used.get(key))):
+        waiting = used.get(key, [])
+        if new is not None:
+            cls = effective_class(new, classes, default)
+            # a claim that gets a fresh volume from a provisioner does not wait for this one
+            dynamic = cls is not None and (cls.get("provisioner") or "") not in ("", "kubernetes.io/no-provisioner")
+            if status(new).get("phase") != "Pending" or snap.now - (when(new) or snap.now) < NEW or dynamic:
+                continue
+        elif not [p for p in waiting if snap.now - (when(p) or snap.now) >= NEW]:
             continue
         what = f"{key[0]}/{key[1]}"
         cause = (
@@ -288,7 +301,9 @@ def pv_released_still_needed(snap: Snapshot):
                     "attached or gone), then delete the volume or recreate the claim.",
                     f"kubectl get pv {name(v)} -o yaml",
                     [f"claimRef {what}", f"phase {phase}"],
-                    affects=len(used.get(key, [])),
+                    affects=len(waiting),
+                    namespaces=[key[0]],
+                    covers={pod_ref(p) for p in waiting},
                 ),
             )
         )
@@ -357,7 +372,7 @@ _MOUNT_WORDS = {
 }
 
 
-@check("storage", needs=("pods", "events"))
+@check("storage", needs=("pods", "events"), rank=25)
 def volume_mount_failures(snap: Snapshot):
     """Pods that cannot get a volume: Multi-Attach (naming the node that holds it), attach limits, mount errors."""
     pods = {(namespace(p), name(p)): p for p in snap.get("pods")}
@@ -416,7 +431,10 @@ def volume_mount_failures(snap: Snapshot):
                     holders[spec(other).get("nodeName") or ""].append(f"{namespace(other)}/{name(other)}")
         holders.pop("", None)
         node_name = next(iter(holders), "")
-        dead = bool(node_name) and node_name in nodes and condition(nodes[node_name], "Ready").get("status") != "True"
+        holder_ready = condition(nodes.get(node_name) or {}, "Ready") if node_name in nodes else {}
+        down = bool(holder_ready) and holder_ready.get("status") != "True"
+        down_for = snap.now - (ts(holder_ready.get("lastTransitionTime")) or snap.now) if down else 0
+        dead = down and down_for >= 300  # a node that has been silent for minutes, not seconds
         where = f"node {node_name}" if node_name else "another node"
         r = f"{key[0]}/pod/{key[1]}"
         hits.append(
@@ -436,25 +454,40 @@ def volume_mount_failures(snap: Snapshot):
                     "attachment has not "
                     "been released"
                     + (
-                        f"; node {node_name} is not Ready, so it cannot detach the volume"
+                        f"; node {node_name} has been not Ready for {int(down_for // 60)} min, so it cannot detach the "
+                        "volume"
                         if dead
-                        else (", because the pod using it is still running there" if holders.get(node_name) else "")
+                        else (
+                            f"; node {node_name} went not Ready {int(down_for)} s ago and may come back"
+                            if down
+                            else (", because the pod using it is still running there" if holders.get(node_name) else "")
+                        )
                     )
                     + ".",
                     (
-                        "Force-delete the stuck pods on the dead node (or delete the node object if it is gone) so "
-                        "the attachment is "
-                        "released; the volume moves within a few minutes."
+                        "First confirm the machine is powered off or deleted (cloud console or hypervisor): if it is "
+                        "still running it may still be writing to the volume. Then delete the Node object, or add the "
+                        "taint node.kubernetes.io/out-of-service=nodeshutdown:NoExecute, so the attachment is released "
+                        "and the volume moves within a few minutes."
                         if dead
                         else (
-                            "Stop or move the pod that still uses the volume, or let it finish terminating, and the "
-                            "attach follows."
+                            "Wait a few minutes to see whether the node recovers; it releases the volume by itself if "
+                            "it does. Do not remove the node or its pods yet: it may still be writing to the volume."
+                            if down
+                            else "Stop or move the pod that still uses the volume, or let it finish terminating, and "
+                            "the attach follows."
                         )
                     ),
                     f"kubectl get volumeattachment | grep {pvname}" if pvname else "kubectl get volumeattachment",
-                    [cut(msg)] + [f"held by pod {h} on node {node_name}" for h in holders.get(node_name, [])[:2]],
+                    [cut(msg)]
+                    + [
+                        f"held by pod {h} on node {node_name}"
+                        for h in list(dict.fromkeys(holders.get(node_name, [])))[:2]
+                    ],
                     at,
                     affects=1,
+                    namespaces=[key[0]],
+                    covers={f"{key[0]}/pod/{key[1]}"},
                 ),
             )
         )
@@ -475,16 +508,22 @@ def volume_mount_failures(snap: Snapshot):
                 [f"{k[0]}/{k[1]}: {cut(m, 160)}" for k, m, _ in items[:4]] if len(items) > 1 else [cut(msg)],
                 min(a for _, _, a in items),
                 affects=len(items),
+                namespaces=sorted({k[0] for k, _, _ in items}),
+                covers={f"{k[0]}/pod/{k[1]}" for k, _, _ in items},
             )
         )
     return out
 
 
-@check("storage", needs=("volumeattachments",))
+@check("storage", needs=("volumeattachments",), rank=25)
 def volume_attachment_errors(snap: Snapshot):
     """VolumeAttachments that cannot attach, cannot detach, or are stuck deleting."""
     hits = []
+    used = claims_used(snap)
+    claim_of = {spec(c).get("volumeName"): (namespace(c), name(c)) for c in snap.get("persistentvolumeclaims")}
     for v in snap.get("volumeattachments"):
+        users = used.get(claim_of.get((spec(v).get("source") or {}).get("persistentVolumeName"), ("", "")), [])
+        who = {"namespaces": sorted({namespace(p) for p in users}), "covers": {pod_ref(p) for p in users}}
         st = status(v)
         pvn = (spec(v).get("source") or {}).get("persistentVolumeName") or "its volume"
         node = spec(v).get("nodeName") or "a node"
@@ -516,6 +555,7 @@ def volume_attachment_errors(snap: Snapshot):
                         f"kubectl describe volumeattachment {name(v)}",
                         [cut(msg)],
                         ts_of(st["attachError"].get("time")),
+                        **who,
                     ),
                 )
             )
@@ -537,6 +577,7 @@ def volume_attachment_errors(snap: Snapshot):
                         f"kubectl describe volumeattachment {name(v)}",
                         [cut(st["detachError"]["message"])],
                         ts_of(st["detachError"].get("time")),
+                        **who,
                     ),
                 )
             )
@@ -554,12 +595,12 @@ def volume_attachment_errors(snap: Snapshot):
                         "The attachment has been deleting for more than 10 minutes, so its finalizer is not being "
                         "completed "
                         "(the CSI attacher is down or the node is gone).",
-                        "Check that the driver's controller is running; if the node is gone, the attachment is "
-                        "released when "
-                        "the node object is deleted.",
+                        "Check that the driver's controller is running; if the node is gone, confirm the machine "
+                        "is powered off or deleted, then delete the node object to release the attachment.",
                         f"kubectl describe volumeattachment {name(v)}",
                         [f"deleting since {meta(v).get('deletionTimestamp')}"],
                         when(v, "deletionTimestamp"),
+                        **who,
                     ),
                 )
             )
@@ -583,7 +624,7 @@ def _csi(snap: Snapshot) -> tuple[list[Finding], set[str]]:
         cls = effective_class(c, classes, default)
         if cls and (cls.get("provisioner") or "") and not cls["provisioner"].startswith("kubernetes.io/"):
             in_use[cls["provisioner"]].append(c)
-    registered: dict[str, dict[str, str]] = defaultdict(dict)  # driver -> node -> pod
+    registered: dict[str, dict[str, dict]] = defaultdict(dict)  # driver -> node -> a pod that could not mount
     pods = {(namespace(p), name(p)): p for p in snap.get("pods")}
     for e in snap.get("events"):
         about = e.get("involvedObject") or e.get("regarding") or {}
@@ -597,7 +638,7 @@ def _csi(snap: Snapshot) -> tuple[list[Finding], set[str]]:
             and event_time(e) >= snap.now - 1800
             and spec(p).get("nodeName")
         ):
-            registered[m.group(1)][spec(p)["nodeName"]] = name(p)
+            registered[m.group(1)][spec(p)["nodeName"]] = p
     drivers = set(in_use) | set(registered)
     if not drivers:
         return [], set()
@@ -610,7 +651,7 @@ def _csi(snap: Snapshot) -> tuple[list[Finding], set[str]]:
         texts[id(p)] = " ".join(parts)
     nodes = {name(n): n for n in snap.get("nodes")}
     csid = {name(d) for d in snap.get("csidrivers")} if "csidrivers" in snap.objects else None
-    used, waits = claims_used(snap), _pvc_events(snap, "ExternalProvisioning")
+    used, refused = claims_used(snap), _pvc_events(snap, "ProvisioningFailed")
     ix = Ix(snap)
     findings: list[Finding] = []
     flagged: set[str] = set()
@@ -643,10 +684,12 @@ def _csi(snap: Snapshot) -> tuple[list[Finding], set[str]]:
                 (effective_class(c, classes, default) or {}).get("volumeBindingMode") == "WaitForFirstConsumer"
                 and not used.get((namespace(c), name(c)))
             )
+            and not refused.get((namespace(c), name(c)))  # the provisioner answered, so something is there
         ]
-        asked = any(waits.get((namespace(c), name(c))) for c in pending)
         r = f"csidriver/{d}"
-        if not mine and csid is not None and d not in csid and pending and ("csi" in d or asked):
+        # ExternalProvisioning is sent for every external provisioner, so it proves nothing: only a driver named like a
+        # CSI driver, with a claim really waiting and nothing in the cluster that looks like it, is called missing
+        if not mine and csid is not None and d not in csid and pending and "csi" in d:
             flagged.add(d)
             cls_names = sorted({spec(c).get("storageClassName") or name(default or {}) for c in in_use[d]})
             findings.append(
@@ -668,6 +711,7 @@ def _csi(snap: Snapshot) -> tuple[list[Finding], set[str]]:
                     "kubectl get csidriver",
                     [f"{plural(len(in_use[d]), 'claim')} use it, {len(pending)} Pending"],
                     affects=len(in_use[d]),
+                    covers={pod_ref(p) for c in pending for p in used.get((namespace(c), name(c)), [])},
                 )
             )
             continue
@@ -695,7 +739,7 @@ def _csi(snap: Snapshot) -> tuple[list[Finding], set[str]]:
                 + (" (the plugin pod is not ready)" if bad_nodes else " (no healthy plugin pod there)")
             )
         sample = [f"{name(p)} on {n or '?'} is not ready" for n, p in list(bad_nodes.items())[:3]] + [
-            f"{p} on {n}: driver name {d} not found in the list of registered CSI drivers"
+            f"{name(p)} on {n}: driver name {d} not found in the list of registered CSI drivers"
             for n, p in list(reg.items())[:2]
         ]
         pod_example = next(iter(bad_nodes.values()), None) or (ctrl[0] if ctrl_down else None)
@@ -715,12 +759,13 @@ def _csi(snap: Snapshot) -> tuple[list[Finding], set[str]]:
                 else "kubectl get csidriver",
                 sample[:5],
                 affects=len(in_use.get(d, [])),
+                covers={pod_ref(p) for p in reg.values()},
             )
         )
     return findings, flagged
 
 
-@check("storage", needs=("storageclasses", "persistentvolumeclaims", "pods"))
+@check("storage", needs=("storageclasses", "persistentvolumeclaims", "pods"), rank=20)
 def csi_driver_unavailable(snap: Snapshot):
     """A driver that a StorageClass in use needs but the cluster does not have, or whose pods are down."""
     return _csi(snap)[0]
@@ -729,11 +774,12 @@ def csi_driver_unavailable(snap: Snapshot):
 # ── space and resizes ────────────────────────────────────────────────────────
 
 
-@check("storage", metrics=("volume_free", "volume_inodes_free"))
+@check("storage", metrics=("volume_free", "volume_inodes_free"), rank=30)
 def volume_filling(snap: Snapshot):
     """Volumes nearly out of space or inodes, from the kubelet's volume metrics. No metrics: nothing is said."""
     claims = {(namespace(c), name(c)): c for c in snap.get("persistentvolumeclaims")}
     classes, default = classes_of(snap)
+    used = claims_used(snap)
     out = []
     for metric, noun in (("volume_free", "space"), ("volume_inodes_free", "inodes")):
         tiers: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
@@ -788,15 +834,18 @@ def volume_filling(snap: Snapshot):
                     f"kubectl -n {ns} get pvc {pvc_name}",
                     [f"{n}/{c}: {f * 100:.1f}% {noun} free" for f, n, c in items[:5]],
                     affects=len(items),
+                    namespaces=sorted({n for _, n, _ in items}),
+                    covers={pod_ref(p) for _, n, c in items for p in used.get((n, c), [])},
                 )
             )
     return out
 
 
-@check("storage", needs=("persistentvolumeclaims",))
+@check("storage", needs=("persistentvolumeclaims",), rank=30)
 def pvc_resize_failed(snap: Snapshot):
     """Claims whose size was raised but never reached: a failed resize, or a filesystem resize waiting for a restart."""
     events = _pvc_events(snap, "VolumeResizeFailed", "FileSystemResizeFailed")
+    used = claims_used(snap)
     hits = []
     for c in snap.get("persistentvolumeclaims"):
         want = qty(((spec(c).get("resources") or {}).get("requests") or {}).get("storage"))
@@ -841,6 +890,8 @@ def pvc_resize_failed(snap: Snapshot):
                         f"kubectl -n {namespace(c)} describe pvc {name(c)}",
                         [cut(msg)],
                         when(c),
+                        namespaces=[namespace(c)],
+                        covers={pod_ref(p) for p in used.get(key, [])},
                     ),
                 )
             )
@@ -865,6 +916,8 @@ def pvc_resize_failed(snap: Snapshot):
                         f"kubectl -n {namespace(c)} describe pvc {name(c)}",
                         [f"FileSystemResizePending since {pend.get('lastTransitionTime')}"],
                         since,
+                        namespaces=[namespace(c)],
+                        covers={pod_ref(p) for p in used.get(key, [])},
                     ),
                 )
             )
@@ -874,7 +927,7 @@ def pvc_resize_failed(snap: Snapshot):
 # ── missing ConfigMaps and Secrets ───────────────────────────────────────────
 
 
-@check("storage", needs=("pods",))
+@check("storage", needs=("pods",), rank=20)
 def pods_waiting_for_config(snap: Snapshot):
     """Pods that cannot start because a ConfigMap, a Secret or one of their keys does not exist. Only pod status and
     event text are read."""
@@ -911,17 +964,21 @@ def pods_waiting_for_config(snap: Snapshot):
         for msg in msgs:
             if m := _MISSING_KEY.search(msg):
                 wanted[(m.group(3), m.group(2).title().replace("Configmap", "ConfigMap"), m.group(4), m.group(1))][
-                    name(p)
+                    pod_ref(p)
                 ] = msg
             elif m := _MISSING_OBJECT.search(msg):
                 kind = "ConfigMap" if m.group(1).lower() == "configmap" else "Secret"
-                wanted[(key[0], kind, m.group(2), "")][name(p)] = msg
+                wanted[(key[0], kind, m.group(2), "")][pod_ref(p)] = msg
     hits = []
     for (ns, kind, obj, k), pod_lines in wanted.items():
         n = len(pod_lines)
-        first = next(iter(pod_lines))
+        first_ns, _, first = next(iter(pod_lines)).split("/")
         what = f"{kind} {ns}/{obj} " + (f"has no key {k}" if k else "does not exist")
-        cmd = f"kubectl -n {ns} get configmap {obj}" if kind == "ConfigMap" else f"kubectl -n {ns} describe pod {first}"
+        cmd = (
+            f"kubectl -n {ns} get configmap {obj}"
+            if kind == "ConfigMap"
+            else f"kubectl -n {first_ns} describe pod {first}"
+        )
         hits.append(
             (
                 kind,
@@ -945,6 +1002,8 @@ def pods_waiting_for_config(snap: Snapshot):
                     cmd,
                     [cut(m, 200) for m in list(pod_lines.values())[:3]],
                     affects=n,
+                    namespaces=sorted({r.split("/")[0] for r in pod_lines}),
+                    covers=set(pod_lines),
                 ),
             )
         )
