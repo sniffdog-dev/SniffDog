@@ -376,7 +376,7 @@ def test_in_a_real_terminal(tmp_path):
         return before
 
     try:
-        until("› ")
+        until("›")
         os.write(fd, b"the change\r")
         until("approve?")
         os.write(fd, b"y\r")
