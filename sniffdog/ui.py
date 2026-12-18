@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from contextlib import contextmanager
 from typing import Callable
@@ -252,6 +253,7 @@ class ChatUI:
         self._pending: dict[str, str] = {}  # call id -> its line, printed when the result arrives
         self._last_problem: str | None = None
         self._began: float | None = None  # when this answer started
+        self._printing = threading.RLock()
         self._asking, self._held = False, []  # a question is open; what was printed meanwhile waits here
         self._changing = ""  # the approved change that is running now, if any
         self._tested, self._race_at, self._race_rows = "", 0.0, []  # the submission being tested, and its picture
@@ -392,16 +394,17 @@ class ChatUI:
 
     def _quiet(self, fn: Callable[[], None]) -> None:
         """Print without fighting the spinner for the terminal line, and never over an open question."""
-        if self._asking:
-            self._held.append(fn)
-            return
-        if self._status is not None:
-            self._status.stop()
-        try:
-            fn()
-        finally:
+        with self._printing:  # a running test reports from its own thread
+            if self._asking:
+                self._held.append(fn)
+                return
             if self._status is not None:
-                self._status.start()
+                self._status.stop()
+            try:
+                fn()
+            finally:
+                if self._status is not None:
+                    self._status.start()
 
     def message(self, text: str) -> None:
         from rich.markdown import Markdown  # loaded with the first answer
@@ -507,22 +510,24 @@ class ChatUI:
             for row in keys(self.console, (code or "y", "yes, go ahead"), ("n", "no")):
                 self.console.print(row)
             self.console.print("  [muted]or type why not, and it looks for another way[/]")
-        self._quiet(show)
-        if self._status is not None:
-            self._status.stop()
-        typing_ahead.forget()
-        self._asking = True
+        with self._printing:  # from here on nothing else is drawn until there is an answer
+            self._asking = True
+            if self._status is not None:
+                self._status.stop()
         try:
+            show()
+            typing_ahead.forget()
             answer = (await ask("approve? › ")).strip()
             if code and answer.lower() in ("y", "yes"):
                 answer = (await ask(f"type {code} to approve › ")).strip()
         except (KeyboardInterrupt, EOFError):  # nothing is approved by leaving
             answer = ""
         finally:
-            self._asking = False
-            held, self._held = self._held, []
-            for fn in held:
-                fn()
+            with self._printing:
+                self._asking = False
+                held, self._held = self._held, []
+                for fn in held:
+                    fn()
         if answer.lower() in ((code,) if code else ("y", "yes")):
             self.console.print(f"  [ok]✓ approved[/]: {STARTED.get(req['name'], 'starting')}\n")
             self._changing, self._race_at = req["name"], 0.0

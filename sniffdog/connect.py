@@ -66,15 +66,39 @@ def ran_before() -> bool:
     return _path().is_file()
 
 
+_OURS: dict[str, str] = {}  # variables Sniffdog set in this process; one the person set is never changed
+
+
+def use(name: str, value: str) -> None:
+    os.environ[name] = _OURS[name] = value
+
+
+def start_over() -> None:
+    """Another command changed the choice: forget what this process had set, and take what is saved now."""
+    for name, value in _OURS.items():
+        if os.environ.get(name) == value:
+            del os.environ[name]
+    _OURS.clear()
+    apply_saved()
+
+
+def stay_on_this_cluster(context: str = "") -> None:
+    """Keep this session on one cluster: the kubectl context may be switched in another terminal while a change waits."""
+    from backend.harness import kube
+
+    if not os.getenv("SNIFFDOG_KUBE_CONTEXT") and (context := context or kube.current_context()):
+        use("SNIFFDOG_KUBE_CONTEXT", context)
+
+
 def apply_saved() -> None:
     """Called before every command: what `connect` chose, unless the person set the variable themselves."""
     s = saved()
     if s.get("kubeconfig") and Path(s["kubeconfig"]).is_file() and not os.getenv("KUBECONFIG"):
-        os.environ["KUBECONFIG"] = s["kubeconfig"]
+        use("KUBECONFIG", s["kubeconfig"])
     if s.get("kube_context") and not os.getenv("SNIFFDOG_KUBE_CONTEXT"):
-        os.environ["SNIFFDOG_KUBE_CONTEXT"] = s["kube_context"]
+        use("SNIFFDOG_KUBE_CONTEXT", s["kube_context"])
     if s.get("prometheus_url") and not os.getenv("SNIFFDOG_PROMETHEUS_URL"):
-        os.environ["SNIFFDOG_PROMETHEUS_URL"] = s["prometheus_url"]
+        use("SNIFFDOG_PROMETHEUS_URL", s["prometheus_url"])
 
 
 # ── what was found ───────────────────────────────────────────────────────────

@@ -693,12 +693,13 @@ async def _turn_once(agent, thread_id: str, text: str, *, approve: Approver,
         resume = {}
         for intr in interrupts:
             reqs = intr.value.get("action_requests", [])
-            decisions = [await approve(req) for req in reqs]
+            decisions = [dict(await approve(req)) for req in reqs]
+            asked = [d.pop("asked", True) for d in decisions]  # False: nobody was there to ask, which is not a no
             resume[intr.id] = {"decisions": decisions}
             withdraw = getattr(agent, "sniffdog_withdraw", None)
-            for req, d in zip(reqs, decisions):
+            for req, d, was_asked in zip(reqs, decisions, asked):
                 # a proposed change the person declined is withdrawn, or it would hold the workload for every later fix
-                if withdraw and req.get("name") == "test_change" and d.get("type") == "reject":
+                if withdraw and req.get("name") == "test_change" and d.get("type") == "reject" and was_asked:
                     sid = (req.get("args") or {}).get("submission_id")
                     if sid:
                         await asyncio.to_thread(withdraw, sid, d.get("message") or "not approved")

@@ -602,6 +602,9 @@ class Home(App[None]):
         return key, self.items.get(t.id or "", {}).get(key)
 
     def _show_changes(self, records: list[dict], lessons: list[dict] | None = None) -> None:
+        from .looks import clean_all
+
+        records = clean_all(records)
         from backend.harness import undo as U
 
         from . import try_cli
@@ -636,6 +639,9 @@ class Home(App[None]):
             self._fill_now()
 
     def _show_lists(self, out: dict) -> None:
+        from .looks import clean_all
+
+        out = clean_all(out)  # notes and names written by other people and programs
         self.problem = out.get("problem") or ""
         self.has_model = out.get("model", True)
         if out.get("me"):
@@ -952,6 +958,11 @@ class Home(App[None]):
                     input(f"\n  \033[2m{'done' if code == 0 else 'finished'} · press Enter to go back to sniffdog\033[0m ")
                 except (EOFError, KeyboardInterrupt):
                     pass
+        if args[:1] == ("connect",):  # it chose in its own process: take that over here, or the chat stays on the old cluster
+            from . import connect
+
+            connect.start_over()
+            connect.stay_on_this_cluster()
         self.refresh_all()
 
     def _next_step(self, item: dict) -> None:

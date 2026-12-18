@@ -249,14 +249,6 @@ def _code() -> str:
     return secrets.choice("abcdefghkmpqrstuvwxz") + secrets.choice("23456789")
 
 
-def _stay_on_this_cluster() -> None:
-    """Keep this session on one cluster: the kubectl context may be switched in another terminal while a change waits."""
-    from backend.harness import kube
-
-    if not os.getenv("SNIFFDOG_KUBE_CONTEXT") and (context := kube.current_context()):
-        os.environ["SNIFFDOG_KUBE_CONTEXT"] = context
-
-
 def _require_person(action: str) -> None:
     """Approving a test or a production change is a person's decision: refuse when nobody is at a terminal.
 
@@ -466,9 +458,9 @@ def _checks() -> list:
     """Which cluster and metrics this chat has: what warm_up() found, or a look now."""
     import time
 
-    from . import doctor
+    from . import connect, doctor
 
-    _stay_on_this_cluster()
+    connect.stay_on_this_cluster()
     ready, at = _WARM.pop("checks", None), _WARM.get("at", 0.0)
     for find in ([ready.result] if ready is not None and time.monotonic() - at < WARM_FOR else []) + [doctor.preflight]:
         try:
@@ -615,8 +607,9 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
             code = ""
             if not interactive and not _unattended():
                 if not (_msys_terminal(sys.stdin) and _msys_terminal(sys.stdout)):
-                    console.print("  [bad]✗ not approved[/]: approving is a person's decision, and nobody is at a terminal.")
-                    return {"type": "reject", "message": "nobody is at a terminal, and approving needs a person. Do not retry; "
+                    console.print("  [bad]✗ not approved[/]: approving is a person's decision, and this chat is not "
+                                  "in a terminal (its input or output goes through a pipe).")
+                    return {"type": "reject", "asked": False, "message": "nobody is at a terminal, and approving needs a person. Do not retry; "
                                                          "say what should be approved and that a person has to do it."}
                 code = _code()  # Git Bash: what was typed early can't be dropped, so "y" alone is not enough
             now = await asyncio.to_thread(values_now, engine["session"], req) if "session" in engine else {}
@@ -743,7 +736,7 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
 
     async def reject(req: dict) -> dict:
         transcript.append({"approval_rejected": req["name"], "args": req.get("args")})
-        return {"type": "reject", "message": _headless_hint(req["name"], req.get("args") or {})}
+        return {"type": "reject", "asked": False, "message": _headless_hint(req["name"], req.get("args") or {})}
 
     async def go():
         async with checkpointer_cm() as saver:

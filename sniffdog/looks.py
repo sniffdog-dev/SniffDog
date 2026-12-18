@@ -24,11 +24,14 @@ SHORT = {"control_plane": "Control plane", "nodes": "Nodes", "dns": "DNS", "netw
 WIDE = 96  # wider than this, lines get hard to read
 
 
+KEPT = "\n\t\u200c\u200d"  # the last two join letters and emoji
+
+
 def clean(text: str) -> str:
     """Without the characters that steer a terminal or reorder text: a log line or a setting must not redraw the screen."""
     if text.isprintable():
         return text
-    return "".join(ch for ch in text if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf"))
+    return "".join(ch for ch in text if ch in KEPT or unicodedata.category(ch) not in ("Cc", "Cf"))
 
 
 def clean_all(data):

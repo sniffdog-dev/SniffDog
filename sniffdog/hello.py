@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sys
 import time
 from typing import Callable
@@ -58,13 +57,14 @@ def _seen_file():
     return HOME / "seen.json"
 
 
-def since_last(context: str, found: list[dict], now: float) -> tuple[float | None, int, int]:
+def since_last(context: str, found: list[dict], now: float, unseen: str = "") -> tuple[float | None, int, int]:
     """(when this cluster was last looked at here or None, how many things are new, how many are gone); remembers this look.
-    Only fingerprints are kept: no names, though someone who guesses a name can check the guess."""
+    Only fingerprints are kept: no names, though someone who guesses a name can check the guess. ``unseen``: what could not
+    be read this time. Looks are compared only when that was the same, or a problem nobody can see would count as gone."""
     def mark(text: str) -> str:
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
-    path, key = _seen_file(), mark(context)
+    path, key = _seen_file(), mark(f"{context}\n{unseen}")
     try:
         kept = json.loads(path.read_text(encoding="utf-8"))
         kept = kept if isinstance(kept, dict) else {}
@@ -120,8 +120,9 @@ def tell(con, seen: dict) -> list[dict]:
     ran = sum((cluster.get("checked") or {}).values())
     skipped = [n for n in cluster.get("not_checked") or [] if n["why"] != "needs Prometheus"]
     unread, error = looks.unread(b), cluster.get("error")
-    blind = bool(error or skipped or unread)  # what could not be read is not gone: nothing is compared or remembered
-    at, new, gone = (None, 0, 0) if blind else since_last(seen["context"], found, seen["now"])
+    blind = bool(error or skipped or unread)
+    unseen = json.dumps(sorted([*unread, *(f"{n['check']}: {n['why']}" for n in cluster.get("not_checked") or [])]))
+    at, new, gone = (None, 0, 0) if error else since_last(seen["context"], found, seen["now"], unseen)
     no_metrics = len(cluster.get("not_checked") or []) - len(skipped)
     head = Text.assemble(("  ◆ ", f"bold {GREEN}"), (seen["context"] or "your cluster", "bold"),
                          (f"   {b['totals']['workloads']} workloads · {ran} checks", "dim"),
@@ -241,8 +242,7 @@ def run(read: Callable[[str], str] | None = None) -> None:
         con.print("  [muted]sniffdog connect chooses another cluster · sniffdog doctor checks every connection[/]\n")
         return
     connect.save(ran_at=time.time())
-    if seen["context"] and not os.getenv("SNIFFDOG_KUBE_CONTEXT"):  # what is asked next is about this cluster
-        os.environ["SNIFFDOG_KUBE_CONTEXT"] = seen["context"]
+    connect.stay_on_this_cluster(seen["context"])  # what is asked next is about this cluster
     found = tell(con, seen)
     cli.warm_up()  # the next thing is likely a question: be ready before it is typed
     telemetry.event("hello", first=first)

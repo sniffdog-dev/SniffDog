@@ -228,3 +228,114 @@ def test_stopping_while_the_agent_is_still_loading(session, monkeypatch):  # noq
     monkeypatch.setattr(ui.ChatUI, "turn_started", started)
     out = session(turn, "first", "second")
     assert "stopped" in out and answered == ["second"]
+
+
+# ── the second look at the fixes ─────────────────────────────────────────────
+
+def test_choosing_another_cluster_from_the_home_screen_really_changes_it(monkeypatch, tmp_path):
+    """`sniffdog`, h, o: the screen said it now uses B, and its chat still worked on A."""
+    import contextlib
+    import subprocess
+
+    from sniffdog import connect, tui
+
+    monkeypatch.setattr(connect, "_path", lambda: tmp_path / "connect.json")
+    monkeypatch.setattr(connect, "_OURS", {})
+    monkeypatch.delenv("SNIFFDOG_KUBE_CONTEXT", raising=False)
+    connect.use("SNIFFDOG_KUBE_CONTEXT", "cluster-A")  # what the first screen did
+    home = NS(suspend=contextlib.nullcontext, refresh_all=lambda: seen.append(os.environ.get("SNIFFDOG_KUBE_CONTEXT")))
+    seen = []
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+    monkeypatch.setattr(subprocess, "call", lambda *a, **k: connect.save(kube_context="cluster-B") or 0)
+    tui.Home.run_cli(home, "connect")
+    assert seen == ["cluster-B"]
+    monkeypatch.setattr(connect, "_OURS", {})
+    monkeypatch.setenv("SNIFFDOG_KUBE_CONTEXT", "mine")  # set by the person: it always wins
+    tui.Home.run_cli(home, "connect")
+    assert seen[-1] == "mine"
+
+
+def test_every_list_of_the_home_screen_is_cleaned(monkeypatch):
+    from sniffdog import tui
+
+    for quiet in ("refresh_brief", "refresh_changes", "refresh_lists"):
+        monkeypatch.setattr(tui.Home, quiet, lambda self: None)
+
+    async def go():
+        app = tui.Home()
+        async with app.run_test(size=(120, 40)):
+            app._show_lists({"fixes": [{"id": "f1", "status": "proposed", "workload": TRICKS}], "inbox": [{"id": "m", "kind": "share", "contract_id": "f1", "note": TRICKS}],
+                             "story": [], "roster": []})
+            app._show_changes([{"id": "c1", "status": "kept", "by": TRICKS, "changes": []}], [])
+            return app.fixes_, app.inbox_, app.records
+
+    for shown in asyncio.run(go()):
+        assert shown and "\x1b" not in str(shown) and "\\x1b" not in repr(shown) and "\u202e" not in str(shown)
+
+
+def test_losing_prometheus_is_not_two_problems_gone(desk):  # noqa: F811
+    heading = [{"ref": f"shop/w{i}", "kind": "memory"} for i in range(2)]
+    blind = [{"check": "a", "area": "nodes", "why": "needs Prometheus"}]
+    desk.go(brief(heading=heading), "q")
+    assert "gone" not in desk.go(brief(not_checked=blind), "q")
+    assert "nothing has changed" in desk.go(brief(heading=heading), "q")  # the same view as before: comparable again
+
+
+def test_someone_who_may_never_read_everything_still_sees_what_changed(desk):  # noqa: F811
+    limited = [{"check": "a", "area": "dns", "why": "pods: no permission"}]
+    desk.go(brief([finding()], not_checked=limited), "q")
+    assert "nothing has changed" in desk.go(brief([finding()], not_checked=limited), "q")
+
+
+@pytest.mark.parametrize("asked,withdrawn", [({}, ["sub_1"]), ({"asked": False}, [])])
+def test_a_change_nobody_was_asked_about_stays_ready(asked, withdrawn):
+    """"Nobody is at a terminal" is not a no: the person is told to approve it later, so it has to be there."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from .test_agent import Policy, call, fake_cluster, tool_results
+
+    gone = []
+
+    def decide(messages):
+        from langchain_core.messages import AIMessage
+
+        return AIMessage(content="ok") if "test_change" in tool_results(messages) else call("test_change", submission_id="sub_1")
+
+    built = agent.build_agent(Policy(decide=decide), agent.Session(backend=NS(), cluster=fake_cluster()), InMemorySaver())
+    try:
+        built.sniffdog_withdraw = lambda sid, why: gone.append(sid)
+    except (AttributeError, ValueError):
+        object.__setattr__(built, "sniffdog_withdraw", lambda sid, why: gone.append(sid))
+
+    async def approve(_):
+        return {"type": "reject", "message": "no", **asked}
+
+    asyncio.run(agent.turn(built, "t", "test it", approve=approve, on_message=lambda *_: None))
+    assert gone == withdrawn
+
+
+def test_words_that_join_letters_are_kept():
+    assert looks.clean("👩\u200d💻 می\u200cخواهم") == "👩\u200d💻 می\u200cخواهم"
+
+
+def test_an_event_just_before_the_question_waits_too():
+    c, out = chat()
+    started = []
+
+    async def ask(_):
+        started.append(c._status._live.is_started)
+        return "n"
+
+    async def go():
+        with c.thinking():
+            card = c.approval_card
+
+            def slow(req):
+                c.canary_event({"type": "canary_started", "content": "copies"})
+                return card(req)
+
+            c.approval_card = slow
+            await c.approve({"name": "ship_change", "description": "Ship it"}, ask)
+
+    asyncio.run(go())
+    assert started == [False] and out.getvalue().index("Ship it") < out.getvalue().index("canary arms")
