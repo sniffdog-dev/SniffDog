@@ -130,7 +130,8 @@ export function InstallDoc({ path }: Page) {
         <Code label="sniffdog" code="Why is checkout restarting in the shop namespace?" />
         <p>
           Investigation is read-only by design: the tools only list and read pods, Deployments, events, logs and
-          metrics, and never read Secrets or environment values. Access itself is governed by the kubeconfig you
+          metrics, and the agent is never given Secrets or environment values. When a change replaces a setting, the
+          approval shows you its current value, unless it comes from a Secret or looks like one. Access itself is governed by the kubeconfig you
           provide, and running a test also requires permission to create and delete Deployments. When Sniffdog
           proposes a fix, it shows the change, the predicted effect and the abort conditions, and waits for your approval
           before it starts a test.

@@ -43,7 +43,7 @@ export const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'Does Sniffdog change my cluster without approval?',
-    a: 'No. Investigation is read-only: Sniffdog lists and reads pods, Deployments, events, logs and metrics, and never reads Secrets or environment values. Access follows the kubeconfig you provide, and running a test also needs permission to create and delete Deployments. A person approves every test and every fix. Automatic remediation is off by default.',
+    a: 'No. Investigation is read-only: Sniffdog lists and reads pods, Deployments, events, logs and metrics. The agent is never given Secrets or environment values. When a change replaces a setting, the approval shows you its current value, unless it comes from a Secret or looks like one. Access follows the kubeconfig you provide, and running a test also needs permission to create and delete Deployments. A person approves every test and every fix. Automatic remediation is off by default.',
   },
   {
     q: 'Do the test copies receive real traffic, and which fixes can be tested this way?',

@@ -19,6 +19,7 @@ const BELIEFS = [
 const TODAY = [
   'Fixes tested on a copy of the workload next to an unchanged copy on the same traffic, with a verdict: proven, not proven, or made things worse.',
   'Works inside Claude Code, Cursor and other agents, and on its own in the terminal.',
+  'A first look at your cluster that needs no API key: the most urgent problem, its likely cause and the next step.',
   'A memory of past incidents and the fixes that worked.',
   'Sniffdog Team: one shared history of fixes, verdicts and approvals for your whole team.',
   'Practice incidents, to try it when nothing is broken.',
@@ -29,7 +30,6 @@ const ROADMAP: Array<{ when: string; items: Array<{ t: string; d: string }> }> =
     when: 'Now',
     items: [
       { t: 'Test more kinds of fixes', d: 'More of the changes an incident calls for, tested before the original changes.' },
-      { t: 'A shorter first run', d: 'Fewer steps from install to your first verdict.' },
       { t: 'bloodhound, in training', d: 'A model of our own for operations work.' },
     ],
   },

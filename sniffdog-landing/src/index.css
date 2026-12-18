@@ -87,33 +87,24 @@ p { margin: 0; }
 .gap { stroke: var(--ink); stroke-width: 1.2; }
 
 .trace .pen { stroke-dasharray: 1; stroke-dashoffset: 0; animation: feed 3.4s cubic-bezier(.3, 0, .2, 1) both;
-  animation-delay: var(--feed-delay, 0s); }  /* on the home page the chart waits for the terminal session */
-.trace .readout, .stamp { animation: settle .5s ease-out both; animation-delay: calc(var(--feed-delay, 0s) + 3.3s); }
+}
+.trace .readout, .stamp { animation: settle .5s ease-out both; animation-delay: 3.3s; }
 @keyframes feed { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
 @keyframes settle { from { opacity: 0; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
   .trace .pen, .trace .readout, .stamp { animation: none; }
 }
 
-/* the home hero: the install command beside the claim, then one sequence. A terminal session prints the
-   incident and the fix, and the strip chart under it records the test, so the two read as one machine. */
+/* the home hero: the install command beside the claim, then a recorded session. */
 .hero-top { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, .8fr); gap: 48px; align-items: end; }
 .hero-top .actions { margin-top: 24px; }
 .install-box .switch { margin-bottom: 10px; }
 .hero-top .install-box pre { font-size: .8rem; }  /* the whole command fits beside the headline */
-.run { margin-top: 48px; }
-.run .run-term { border-radius: 8px 8px 0 0; }
-.run .trace { margin-top: 0; border-top: 0; border-radius: 0 0 8px 8px; }
-.run-term pre { padding: 16px 20px 18px; font: 500 .9rem/1.85 var(--mono); }
-.tl { display: block; white-space: pre-wrap; opacity: 0;
-  animation: line-in .3s ease-out both; animation-delay: calc(var(--i) * .55s); }
-.tl-cmd { animation: type .45s steps(10, end) both; animation-delay: calc(var(--i) * .55s); }
-.tl-prompt, .tl-label { color: #8d998f; }
-.tl-ask { color: #ffffff; font-weight: 600; }
-.tl-run { color: #a9bcf6; }
-@keyframes line-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
-@keyframes type { from { opacity: 1; clip-path: inset(0 100% 0 0); } to { opacity: 1; clip-path: inset(0 0 0 0); } }
-@media (prefers-reduced-motion: reduce) { .tl, .tl-cmd { animation: none; opacity: 1; } }
+.recording { margin: 48px 0 0; }
+.recording video { display: block; width: 100%; height: auto; background: #0b0f14; border-radius: 10px;
+  box-shadow: 0 1px 0 rgba(0,0,0,.06), 0 16px 40px rgba(23,33,27,.16); }
+.recording figcaption { margin-top: 14px; max-width: 78ch; color: var(--ink-2); }
+#how .trace { margin-top: 36px; }
 
 /* short sections below the hero */
 .sub { margin-top: 14px; max-width: 62ch; color: var(--ink-2); font-size: 1.0625rem; }
@@ -126,7 +117,6 @@ p { margin: 0; }
   padding: 1px 5px; }
 .cta .install-box { margin-top: 24px; max-width: 720px; }
 .plain + .cta { margin-top: 56px; }
-@media (max-width: 640px) { .run-term pre { font-size: .76rem; padding: 14px 14px 16px; } }
 
 .stamp { margin: 0 -10px; padding: 16px 20px; border-top: 1px solid var(--grid-major); font-size: 1.0625rem;
   line-height: 1.5; }
@@ -409,9 +399,6 @@ sup a { text-decoration: none; color: var(--pen); font-weight: 600; padding-left
   padding: 1px 5px; overflow-wrap: anywhere; }
 /* the license text on /terms */
 .license-text { white-space: pre-wrap; font: .82rem/1.6 var(--mono); background: var(--sheet); border: 1px solid var(--grid); border-radius: 8px; padding: 18px; overflow-wrap: anywhere; }
-
-.real-run { display: block; width: 100%; height: auto; max-width: 1079px; margin-top: 18px; border-radius: 8px;
-  box-shadow: 0 1px 0 rgba(0,0,0,.06), 0 12px 32px rgba(23,33,27,.12); }
 
 /* Vision page */
 .vision .ticks { margin-top: 24px; }

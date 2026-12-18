@@ -58,14 +58,16 @@ and delete Deployments.
 
 ## A recorded run
 
-![A recorded run: the agent finds an oversized cache, proposes a smaller one, and the test on a copy proves it](sniffdog-landing/public/demo/first-run.gif)
+![A recorded run: Sniffdog finds a service that keeps running out of memory, tests a smaller cache on a copy, shows both copies while the test runs, and ships the change after approval](sniffdog-landing/public/demo/sniffdog.gif)
 
-The [`first-run` workflow](.github/workflows/first-run.yml) does what a new user does on a fresh test cluster: install
-Sniffdog, run the doctor, plant an incident (a service whose cache is too large for its pod), let the agent investigate,
-and test the fix it proposes on a copy taking live traffic. In the run of 2026-12-14 the agent found the cause in the
-logs and proposed `CACHE_MB=128` itself: proven, memory fell 67.7% (95% interval 64.6% to 70.8%) against an unchanged
-copy, before the Deployment changed. A second fix, sent from a file the way Claude Code would send one, got the same
-test and fell 82.4%. Run it yourself from the Actions tab with your own model key.
+This is the released program on a fresh test cluster, recorded by the [`first-run` workflow](.github/workflows/first-run.yml).
+The incident is planted: a service whose cache is too large for its pod. Sniffdog finds that its pods keep running out of
+memory, the agent finds the cause in the logs and proposes a smaller cache, and the test on a copy proves it: memory use fell 67.7% (95% interval 65.9% to 69.5%)
+against an unchanged copy, before the Deployment changed. Then it ships, after a second approval. A script presses the keys,
+and long waits are sped up. Run it yourself from the Actions tab with your own model key (choose `show`).
+
+Runs differ, because the agent doesn't always start with the right fix. In another run of 0.2.11 it raised the memory limit
+first. The test said "not proven", Sniffdog wouldn't ship it, and the smaller cache was tested next and proven.
 
 ## What it can test, and what it can't
 

@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { HeroRun } from '../components/HeroRun';
+import { Recording } from '../components/Recording';
+import { Trace } from '../components/Trace';
 import { Code } from '../components/ui';
 import { INSTALL_UNIX, INSTALL_WINDOWS, SOURCE_REPO, TEAM_PRICE } from '../content';
 
@@ -64,22 +65,7 @@ export function Home() {
           </div>
           <Install id="install" />
         </div>
-        <HeroRun />
-      </section>
-
-      <section className="frame block" id="real-run" aria-labelledby="real-run-title">
-        <h2 id="real-run-title">See it work on a real cluster</h2>
-        <p className="sub">
-          Not an animation. This is a recorded run on a test cluster: our CI installs Sniffdog, plants an incident and
-          records the terminal. The agent finds an oversized cache in the logs and proposes a smaller one. The test on a
-          copy proves it: memory use fell 67.7% (64.6% to 70.8%) against the unchanged copy, before the Deployment
-          changed. A second fix, sent from a file the way Claude Code would send one, got the same test and fell 82.4%.
-        </p>
-        <img className="real-run" src="/demo/first-run.gif" width={1079} height={739} loading="lazy" decoding="async"
-          alt="A terminal recording: installing Sniffdog, sniffdog doctor, the agent investigating a checkout service on a test cluster and proposing CACHE_MB=128, and two verdicts: memory use fell 67.7% and 82.4% against an unchanged copy." />
-        <p className="more">
-          <a className="link" href={`${SOURCE_REPO}/blob/main/.github/workflows/first-run.yml`}>Rerun it yourself</a>
-        </p>
+        <Recording />
       </section>
 
       <section className="frame block" id="how" aria-labelledby="how-title">
@@ -89,6 +75,7 @@ export function Home() {
             <li key={s.t}><h3>{s.t}</h3><p>{s.d}</p></li>
           ))}
         </ol>
+        <Trace />
         <p className="more">
           <a className="link" href="/docs/verification">How verification works</a>
           <a className="link" href="/features">Everything Sniffdog does</a>
@@ -121,7 +108,8 @@ export function Home() {
 
       <section className="frame block cta" aria-labelledby="cta-title">
         <h2 id="cta-title">Ship your next fix with proof</h2>
-        <p>One command, then run <code>sniffdog</code>. It asks for a model API key and uses your current kubeconfig.</p>
+        <p>One command, then run <code>sniffdog</code>. It looks at your current cluster, read-only, and shows
+          what matters most. The agent needs a model API key; that first look doesn’t.</p>
         <Install />
         <div className="actions">
           <a className="button" href="/docs/install">Get started free</a>

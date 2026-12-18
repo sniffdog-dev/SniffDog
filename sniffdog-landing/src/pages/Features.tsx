@@ -28,7 +28,7 @@ const STEPS = [
 
 const SECURITY = [
   { t: 'You approve every change', d: 'A person approves starting a test and every change to your cluster. The MCP tools have no approve operation, the approval commands need a person at a terminal, and the Claude Code plugin blocks Claude from running them.' },
-  { t: 'Read-only investigation', d: 'Sniffdog lists and reads pods, Deployments, events, logs and metrics, and never reads Secrets or environment values. Access follows the kubeconfig you provide, and we recommend a read-only one. Running a test also needs permission to create and delete Deployments.' },
+  { t: 'Read-only investigation', d: 'Sniffdog lists and reads pods, Deployments, events, logs and metrics. The agent is never given Secrets or environment values. When a change replaces a setting, the approval shows you its current value, unless it comes from a Secret or looks like one. Access follows the kubeconfig you provide, and we recommend a read-only one. Running a test also needs permission to create and delete Deployments.' },
   { t: 'Scoped changes', d: 'Protected namespaces, limits on change size and no scale-downs. A fix can modify just the workload linked to the incident.' },
   { t: 'Safer log reading', d: 'Log text is treated as data, and secrets are redacted before a model reads it. This lowers the risk of prompt injection. It does not remove it.' },
   { t: 'Automatic rollback', d: 'A test stops as soon as a guardrail metric gets worse. If Sniffdog is interrupted mid-test, the next sniffdog command on that machine removes leftover test copies and rolls back an in-flight change. Until then, the copies stay.' },
