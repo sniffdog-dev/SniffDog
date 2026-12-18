@@ -146,6 +146,7 @@ These need no incident and no model.
 
 ```bash
 sniffdog brief                  # what died and why, what is on an undo timer, what was changed
+sniffdog brief --all            #   everything found wrong in the cluster itself, with the evidence
 sniffdog brief --timeline       #   everything in order
 sniffdog brief --live           #   stay open and record each death as it happens (its logs are kept for 14 days)
 
@@ -166,6 +167,12 @@ than they use, priced per month (set `SNIFFDOG_PRICE_VCPU_HOUR` and `SNIFFDOG_PR
 with the `tune` command that tests a smaller size. Options: `--since 24h`, `-n NAMESPACE`, `--json`, `--html FILE`,
 `--slack app|URL` (`--slack-logs` to include log lines), `--schedule 08:30` (prints the cron or Task Scheduler line),
 `--handover` and `--postmortem ns/workload` (Markdown, `--out FILE`).
+
+It also checks the cluster itself, read-only and without a model: DNS, nodes, scheduling, networking, the control plane,
+storage, certificates and access, rollouts, jobs and autoscaling. Each finding has its likely cause and one next step, and
+what follows from it is listed under it. What could not be read is shown as not checked, never as fine. Some checks need
+Prometheus. It needs a reachable API server, and never reads Secrets. The chat agent and MCP clients can ask for the same
+checks (`check_cluster`).
 
 **`try`** runs any command, compares the namespace's Deployments, StatefulSets, DaemonSets, ConfigMaps, Services and
 autoscalers before and after, and arms an undo for what changed. The undo is armed in the cluster, so it fires even if
