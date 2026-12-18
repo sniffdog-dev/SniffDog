@@ -113,6 +113,7 @@ class Plan:
     blocked: list[dict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     recurred_attempts: list[str] = field(default_factory=list)
+    hints: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -130,6 +131,7 @@ class Plan:
             "blocked": self.blocked,
             "notes": self.notes,
             "recurred_attempts": self.recurred_attempts,
+            **({"hints": self.hints} if self.hints else {}),
         }
 
 
@@ -175,6 +177,7 @@ class _PlanState(TypedDict, total=False):
     kept: list
     blocked: list
     suppressed: list
+    held_back: dict[str, str]  # an add-on's fix classes not to propose, and why
     plan: Plan
 
 
@@ -286,6 +289,9 @@ class FixHarness:
         self.runbooks = runbooks or []  # catalogue shown to the model as context
         self.causal = causal  # None: before/after verification only
         self.hooks: list[HarnessHook] = []  # lifecycle side-effects, e.g. gitops.GitOpsHook
+        # An add-on's planning hints: planning_hints(signature, {namespace, deployment, version}) returns
+        # (sentences for the model, {fix class not to propose: why}). None: no hints.
+        self.advisor: Any | None = None
         self.memory = memory
         self.proposers = proposers
         self.metrics = metrics
@@ -426,7 +432,22 @@ class FixHarness:
             runbooks=runbooks_for(self.runbooks, signature.failure_type, (prediction.get("entity_type") or "").lower()),
             recent_logs=sanitize_log_lines(prediction.get("recent_logs")),
         )
-        return {"ctx": ctx, "recurred": recurred, "notes": notes, "events": events}
+        ctx.hints, held_back = await self._hints(ctx)
+        if ctx.hints:
+            events.append(_ev("hints", f"{len(ctx.hints)} planning hint(s)", incident_id=incident_id, hints=ctx.hints))
+        return {"ctx": ctx, "recurred": recurred, "notes": notes, "events": events, "held_back": held_back}
+
+    async def _hints(self, ctx: ProposalContext) -> tuple[list[str], dict[str, str]]:
+        if self.advisor is None:
+            return [], {}
+        try:
+            hints, held_back = self.advisor.planning_hints(ctx.signature, {
+                "namespace": ctx.namespace, "deployment": ctx.deployment,
+                "version": await self._workload_version(ctx.namespace, ctx.deployment)})
+            return [str(h) for h in hints], {str(k): str(v) for k, v in held_back.items()}
+        except Exception:  # noqa: BLE001 - an add-on's fault must never stop a plan
+            logger.exception("planning hints failed for %s", ctx.incident_id)
+            return [], {}
 
     def _p_fan_out(self, s: _PlanState):
         if not self.proposers:
@@ -469,6 +490,10 @@ class FixHarness:
                               f"({rec.refuted} refuted, {rec.aborted} aborted)",
                 })
                 continue
+            held_back = (s.get("held_back") or {}).get(c.fix_class)
+            if held_back:
+                suppressed.append({"fix_class": c.fix_class, "reason": held_back})
+                continue
             pr.score = self._blend(pr, rec)
             other = kept.get(c.fix_class)
             if other is None:
@@ -494,7 +519,7 @@ class FixHarness:
         context = build_user_message(ModelRequest(
             prediction=ctx.prediction, namespace=ctx.namespace, deployment=ctx.deployment,
             observable_metrics=ctx.observable_metrics or [], memory=[r.to_dict() for r in ctx.recalled],
-            runbooks=ctx.runbooks, recent_logs=ctx.recent_logs,
+            runbooks=ctx.runbooks, recent_logs=ctx.recent_logs, hints=ctx.hints,
         ))
         for pr in proposals:
             pr.backtest = self.memory.backtest(ctx.signature, pr.contract.fix_class)
@@ -504,6 +529,7 @@ class FixHarness:
         plan = Plan(
             ctx.incident_id, ctx.signature, ctx.recalled, proposals,
             s.get("suppressed", []), s.get("blocked", []), s.get("notes", []), s.get("recurred", []),
+            ctx.hints,
         )
         event = _ev(
             "plan",

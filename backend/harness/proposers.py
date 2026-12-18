@@ -56,6 +56,7 @@ class ProposalContext:
     memory: FixMemory
     runbooks: list[dict] = field(default_factory=list)  # runbook_view()s for this failure type
     recent_logs: list[str] = field(default_factory=list)  # sanitized
+    hints: list[str] = field(default_factory=list)  # from an add-on, for the model
 
 
 @dataclass
@@ -217,6 +218,7 @@ class ModelProposer:
             max_proposals=self._max,
             runbooks=ctx.runbooks,
             recent_logs=ctx.recent_logs,
+            hints=ctx.hints,
         )
         proposals = await self._client.propose(req)
         calibration = ctx.memory.source_calibration("model")
