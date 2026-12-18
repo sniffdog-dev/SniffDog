@@ -89,11 +89,12 @@ class Snapshot:
 METRICS: dict[str, str] = {
     "node_conntrack": "max by (instance, node) (node_nf_conntrack_entries / node_nf_conntrack_entries_limit)",
     "node_memory_available": "min by (instance, node) (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)",
-    "node_disk_available": 'min by (instance, node) (node_filesystem_avail_bytes{mountpoint="/"} / '
-                           'node_filesystem_size_bytes{mountpoint="/"} '
-                           'unless node_filesystem_readonly{mountpoint="/"} == 1)',
-    "node_inodes_free": 'min by (instance, node) (node_filesystem_files_free{mountpoint="/"} / '
-                        'node_filesystem_files{mountpoint="/"} unless node_filesystem_readonly{mountpoint="/"} == 1)',
+    # image-based systems (Talos, Bottlerocket) have a / that is always full. node_filesystem_readonly can't tell: the
+    # exporter sees the host through a read-only mount, so it says 1 for every disk
+    "node_disk_available": 'min by (instance, node) (node_filesystem_avail_bytes{mountpoint="/",fstype!~"squashfs|erofs"} / '
+                           'node_filesystem_size_bytes{mountpoint="/",fstype!~"squashfs|erofs"})',
+    "node_inodes_free": 'min by (instance, node) (node_filesystem_files_free{mountpoint="/",fstype!~"squashfs|erofs"} / '
+                        'node_filesystem_files{mountpoint="/",fstype!~"squashfs|erofs"})',
     "volume_free": "min by (namespace, persistentvolumeclaim) "
                    "(kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes)",
     "volume_inodes_free": "min by (namespace, persistentvolumeclaim) "

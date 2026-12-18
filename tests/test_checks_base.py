@@ -184,10 +184,11 @@ def test_secrets_in_what_the_cluster_said_never_leave_the_report(checks):
     assert "hunter2secret" not in str(run(Snapshot()).to_dict())
 
 
-def test_a_read_only_root_filesystem_is_not_a_full_disk():
-    """Talos and other image-based systems mount / read-only and always 100% full."""
+def test_a_read_only_system_image_is_not_a_full_disk():
+    """Talos and other image-based systems have a / that is always 100% full. The metric node_filesystem_readonly can't
+    tell them apart: a real kube-prometheus-stack says 1 for every disk, which made this check blind everywhere."""
     for q in ("node_disk_available", "node_inodes_free"):
-        assert 'unless node_filesystem_readonly{mountpoint="/"} == 1' in base.METRICS[q]
+        assert base.METRICS[q].count('fstype!~"squashfs|erofs"') == 2 and "readonly" not in base.METRICS[q]
 
 
 def test_a_check_can_find_out_that_it_cannot_judge(checks):
