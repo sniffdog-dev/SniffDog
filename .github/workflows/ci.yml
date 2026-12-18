@@ -57,6 +57,39 @@ jobs:
         env: {SNIFFDOG_BREAK_CLUSTER: "1"}  # disposable: the test breaks DNS and stops a node
         run: python -m pytest tests/integration/test_cluster_checks.py -q -rs -s
 
+  kind-cluster-metrics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - name: a cluster whose etcd can be measured
+        run: |
+          cat > kind.yaml <<'YAML'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+              kubeadmConfigPatches:
+                - |
+                  kind: ClusterConfiguration
+                  etcd:
+                    local:
+                      extraArgs:
+                        listen-metrics-urls: http://0.0.0.0:2381
+          YAML
+      - uses: helm/kind-action@v1
+        with: {cluster_name: sniffdog-test, version: v0.24.0, config: kind.yaml}
+      - name: install kube-prometheus-stack, with machine metrics
+        run: |
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm install kps prometheus-community/kube-prometheus-stack -n monitoring --create-namespace --set grafana.enabled=false --set alertmanager.enabled=false --set kubeScheduler.enabled=false --set kubeControllerManager.enabled=false --set kubeProxy.enabled=false --set prometheus.prometheusSpec.scrapeInterval=10s --wait --timeout 10m
+      - run: pip install -e ".[dev]"
+      - name: every query of the cluster checks is valid, answered, and silent on a healthy cluster
+        env: {SNIFFDOG_TEST_CHECK_METRICS: "1"}
+        run: python -m pytest tests/integration/test_cluster_checks_metrics.py -q -rs -s
+
   kind-prometheus:
     runs-on: ubuntu-latest  # Sniffdog finds a real kube-prometheus-stack by itself: no URL, no port-forward
     steps:
