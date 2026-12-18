@@ -10,37 +10,38 @@ import { FAQ, FEATURES, SOURCE_REPO, type Feature } from '../content';
 const STEPS = [
   {
     t: 'Investigate',
-    d: 'Sniffdog starts from an alert you paste or a question in your terminal, and reads pods, events, logs and Prometheus metrics with read-only tools.',
+    d: 'Paste an alert or ask a question in your terminal. Sniffdog reads pods, events, logs and Prometheus metrics with read-only access.',
   },
   {
     t: 'Propose a testable fix',
-    d: 'Each fix states the change, the metric it should move, by how much and within what time, and the conditions that stop the test.',
+    d: 'Each fix states the change, the metric it should move, by how much and by when, and when the test should stop.',
   },
   {
-    t: 'Test against a control',
-    d: 'The fix runs on a copy of the workload alongside an identical, unchanged copy. Both carry the workload’s pod labels, so each serves a share of live traffic until the test completes or a guardrail stops it. The original Deployment is untouched, and the copies add pods only for the duration of the test. Workloads that cannot be safely copied are blocked or receive a clearly labelled before/after test.',
+    t: 'Test against an unchanged copy',
+    d: 'The fix runs on a copy of the workload next to an identical, unchanged copy. Each serves a share of live traffic until the test completes or a guardrail stops it. The original Deployment isn’t changed, and the copies add pods for the length of the test. A workload that isn’t safe to copy is blocked, or gets a before/after test that is clearly labelled.',
   },
   {
     t: 'Ship what is proven',
-    d: 'An approved fix is applied, or opened as a pull request with a tamper-evident receipt. A fix that fails is discarded with its test copies.',
+    d: 'Approve a proven fix and it is applied, or opened as a pull request with a tamper-evident receipt. A fix that fails is discarded along with its test copies.',
   },
 ];
 
 const SECURITY = [
-  { t: 'Human approval', d: 'Starting a test and changing production each require a person to approve. The MCP tools have no approve operation, the approval commands need a person at a terminal, and the Claude Code plugin blocks Claude from running them.' },
-  { t: 'Read-only investigation', d: 'Investigation tools only list and read pods, Deployments, events, logs and metrics, never Secrets or environment values. Access itself is governed by the kubeconfig you provide; running a test also requires permission to create and delete Deployments.' },
-  { t: 'Scoped changes', d: 'Protected namespaces, limits on change size, and no scale-downs. A fix can only modify the workload linked to the incident.' },
-  { t: 'Prompt-injection mitigation', d: 'Log lines are treated as data. A best-effort filter removes instruction-like lines and secrets are redacted by pattern before a model reads them. This reduces the risk of prompt injection; it does not eliminate it.' },
-  { t: 'Automatic rollback', d: 'Abort conditions stop a test as soon as a guardrail metric degrades. If Sniffdog is interrupted mid-test, the next sniffdog command on that machine removes leftover test copies, rolls back an in-flight change and says so. Until then, the copies stay.' },
-  { t: 'Runs in your environment', d: 'Fix history, receipts and notes stay in your environment, on your machine or in your team’s own database. Nothing about your cluster is sent to Sniffdog. Only the model provider you configure receives your questions and the context the agent reads to answer them: pod logs (with secrets redacted and output truncated), events, metric results and saved notes.' },
-  { t: 'Cost controls', d: 'Every answer reports its token usage and cost, and a per-session budget caps spending on model calls.' },
-  { t: 'Open source', d: 'The code is open source under Apache-2.0, so you can audit and change it before you give Sniffdog access to a cluster.', href: SOURCE_REPO, link: 'Read the source on GitHub' },
+  { t: 'You approve every change', d: 'A person approves starting a test and every change to your cluster. The MCP tools have no approve operation, the approval commands need a person at a terminal, and the Claude Code plugin blocks Claude from running them.' },
+  { t: 'Read-only investigation', d: 'Sniffdog lists and reads pods, Deployments, events, logs and metrics, and never reads Secrets or environment values. Access follows the kubeconfig you provide, and we recommend a read-only one. Running a test also needs permission to create and delete Deployments.' },
+  { t: 'Scoped changes', d: 'Protected namespaces, limits on change size and no scale-downs. A fix can modify just the workload linked to the incident.' },
+  { t: 'Safer log reading', d: 'Log text is treated as data, and secrets are redacted before a model reads it. This lowers the risk of prompt injection. It does not remove it.' },
+  { t: 'Automatic rollback', d: 'A test stops as soon as a guardrail metric gets worse. If Sniffdog is interrupted mid-test, the next sniffdog command on that machine removes leftover test copies and rolls back an in-flight change. Until then, the copies stay.' },
+  { t: 'Runs in your environment', d: 'We suggest starting on staging. Fix history, receipts and notes stay on your machine, or with your team if you use the Team plan. Nothing about your cluster is sent to Sniffdog. The model provider you choose receives your questions and the context the agent reads to answer them: pod logs (secrets redacted, output truncated), events, metric results and saved notes.' },
+  { t: 'Cost controls', d: 'Every answer shows its token usage and cost, and a per-session budget caps spending on model calls. You bring your own model key.' },
+  { t: 'Open source', d: 'The code is open source under Apache-2.0, so you can read and change it before you give Sniffdog access to a cluster.', href: SOURCE_REPO, link: 'Read the source on GitHub' },
 ];
 
+// Illustrative rows, not real results. The names are generic on purpose.
 const SCORECARD = [
-  { agent: 'agent:claude', proven: 7, notProven: 1, worse: 0, score: '0.53', effect: '+31%' },
-  { agent: 'agent:bits', proven: 11, notProven: 2, worse: 1, score: '0.52', effect: '+23%' },
-  { agent: 'agent:seer', proven: 4, notProven: 4, worse: 1, score: '0.19', effect: '+8%' },
+  { agent: 'agent:coder', proven: 7, notProven: 1, worse: 0, score: '0.53', effect: '+31%' },
+  { agent: 'agent:oncall-bot', proven: 11, notProven: 2, worse: 1, score: '0.52', effect: '+23%' },
+  { agent: 'agent:scripts', proven: 4, notProven: 4, worse: 1, score: '0.19', effect: '+8%' },
 ];
 
 const ON_PAGE: Array<[string, string]> = [
@@ -72,7 +73,7 @@ function Scorecard() {
   return (
     <figure className="ledger">
       <table>
-        <caption>Fixes by agent, tested against a control</caption>
+        <caption>Fixes by agent, tested on a copy</caption>
         <thead>
           <tr><th scope="col">Agent</th><th scope="col">Proven</th><th scope="col">Not proven</th><th scope="col">Worse</th><th scope="col">Score</th><th scope="col">Effect</th></tr>
         </thead>
@@ -86,9 +87,8 @@ function Scorecard() {
         </tbody>
       </table>
       <figcaption>
-        Example data. Score is the lower bound of a 95% Wilson interval on the proven rate. In a 2026 benchmark of
-        language models on microservice incident recovery, 39.5% to 62% of correctly diagnosed incidents still received
-        an invalid recovery action.<sup><a href="#source-1" aria-label="Source">1</a></sup>
+        Illustrative example, not real results. In a 2026 benchmark of language models on microservice incident
+        recovery, 39.5% to 62% of correctly diagnosed incidents still received an invalid recovery action.<sup><a href="#source-1" aria-label="Source">1</a></sup>
       </figcaption>
     </figure>
   );
@@ -98,11 +98,15 @@ export function Features() {
   return (
     <>
       <section className="frame hero features-hero">
-        <h1>Features</h1>
+        <h1>Everything you need to ship fixes with proof</h1>
         <p className="lead">
-          Everything Sniffdog does, from the first question about an incident to a verified fix in Git. Every feature here is
-          free and open source.
+          From the first question about an incident to a verified fix in Git. Every feature on this page is free and
+          open source.
         </p>
+        <div className="actions">
+          <a className="button" href="/docs/install">Get started free</a>
+          <a className="link" href="/pricing">See pricing</a>
+        </div>
         <nav className="toc" aria-label="On this page">
           {ON_PAGE.map(([id, t]) => <a key={id} href={`#${id}`}>{t}</a>)}
         </nav>
@@ -114,7 +118,7 @@ export function Features() {
           <p>
             Incidents often resolve for reasons unrelated to the fix: traffic drops, caches warm up, an upstream
             dependency recovers. A before-and-after comparison credits the fix with all of it. Sniffdog compares the
-            fixed copy with an unchanged copy under the same traffic, so it measures the effect of the fix alone.
+            fixed copy with an unchanged copy under the same traffic, so you see what the fix itself did.
           </p>
           <p>
             <a className="link" href="/docs/verification">How verification works</a>
@@ -164,10 +168,10 @@ export function Features() {
       </section>
 
       <section className="frame block cta" aria-labelledby="features-cta">
-        <h2 id="features-cta">Try it on your cluster</h2>
+        <h2 id="features-cta">Ship your next fix with proof</h2>
         <p>Install Sniffdog in one line and run your first verified fix.</p>
         <div className="actions">
-          <a className="button" href="/docs/install">Install Sniffdog</a>
+          <a className="button" href="/docs/install">Get started free</a>
           <a className="link" href="/pricing">See pricing</a>
         </div>
       </section>
@@ -175,7 +179,7 @@ export function Features() {
       <aside className="frame sources" aria-label="Sources">
         <p id="source-1">
           1. R2Act (Qi et al., 2026), as cited in Incident-Arena, arXiv 2610.00648. Scorecard figures on this page are
-          example data.
+          illustrative.
         </p>
       </aside>
     </>

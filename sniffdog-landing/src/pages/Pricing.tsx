@@ -3,8 +3,8 @@ import { checkoutOptions, type CheckoutOptions } from '../checkout';
 import { CHECKOUT_FROM, FOUNDING, PADDLE, PRICING_FAQ, TEAM_PRICE } from '../content';
 
 const INCLUDED = [
-  'The on-call agent: read-only investigation and fix proposals',
-  'Fix verification against an unchanged control copy, where the workload can be copied',
+  'Read-only incident investigation with fix proposals',
+  'Fix verification on a copy of your workload, next to an unchanged copy',
   'Claude Code plugin and MCP server for Cursor, VS Code and Windsurf',
   'GitOps pull requests with tamper-evident receipts',
   'Fix memory and notes, stored in your environment',
@@ -13,12 +13,12 @@ const INCLUDED = [
 ];
 
 const TEAM = [
-  'Everything in the open-source product',
-  'One shared record of fixes, verdicts, receipts, comments and history',
-  'A teammate approves and runs a fix with their own cluster access',
-  'Each person’s planner learns from the whole team’s verdicts',
+  'Everything in Free',
+  'One shared history of fixes, verdicts, receipts, comments and approvals',
+  'Teammates approve and run each other’s fixes with their own cluster access',
+  'Suggestions that get better with your whole team’s history',
   'Change values encrypted with a key only your team holds',
-  'Proof, not promises: see every request sent; staff read only with your passkey approval, logged',
+  'See every request your machine sends; staff can read your records only with your admin’s approval, and every read is logged',
   'Incident rooms, hand-offs and questions between people and AI agents',
   'Team guard policy and shared fix history for your agents',
   'Agent scorecard across the team; agent keys free',
@@ -29,6 +29,7 @@ const COMMITMENTS = [
   { t: 'At least 30 days’ notice', d: 'Prices are published on this page at least 30 days before any charge applies.' },
   { t: 'No automatic charges', d: 'A trial needs no card, and you are never billed without choosing a plan.' },
   { t: 'Open source stays open', d: 'What has been released under Apache-2.0 remains available under it.' },
+  { t: 'Your data stays yours', d: 'After a trial or cancellation, your team is read-only for 30 days so an admin can export everything.' },
 ];
 
 const opens = new Date(`${CHECKOUT_FROM}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
@@ -40,7 +41,7 @@ function TrialForm({ days }: { days: number }) {
     <form className="trial-form" method="post" action={TRIAL_ACTION}>
       <label>Team name<input name="team" required maxLength={60} autoComplete="organization" placeholder="Acme SRE" /></label>
       <label>Work email<input name="email" type="email" required maxLength={254} autoComplete="email" placeholder="you@company.com" /></label>
-      <button className="button" type="submit">Start a free {days}-day trial</button>
+      <button className="button" type="submit">Start a {days}-day Team trial</button>
     </form>
   );
 }
@@ -103,16 +104,16 @@ function TeamCard() {
         <button type="button" aria-pressed={yearly} onClick={() => setYearly(true)}>Yearly (2 months free)</button>
       </div>
       <p className="plan-for">
-        {TEAM_PRICE.people} people included, then ${TEAM_PRICE.extraPerson} a month per person. For teams that want one
-        shared record of incidents and fixes.
+        {TEAM_PRICE.people} people included, then ${TEAM_PRICE.extraPerson} a month per extra person. Put your whole team
+        on one fix history.
       </p>
       {checkoutReady && <button className="button" type="button" onClick={subscribe}>Subscribe</button>}
       <TrialForm days={TEAM_PRICE.trialDays} />
       {problem && <p className="plan-note" role="alert">{problem}</p>}
       <p className="plan-note">
         {checkoutReady
-          ? `Or start with a free ${TEAM_PRICE.trialDays}-day trial: we email you a link, and the team is ready when you open it. No card.`
-          : `No card needed: we email you a link, and the team is ready when you open it. Subscriptions open on ${opens}.`}
+          ? `Or start with a ${TEAM_PRICE.trialDays}-day free trial, no card required: we email you a link, and your team is ready when you open it.`
+          : `${TEAM_PRICE.trialDays}-day free trial, no card required: we email you a link, and your team is ready when you open it. Subscriptions open on ${opens}.`}
       </p>
       <ul>
         {TEAM.map((i) => <li key={i}>{i}</li>)}
@@ -128,19 +129,19 @@ export function Pricing() {
   return (
     <>
       <section className="frame hero pricing-hero">
-        <h1>Pricing</h1>
+        <h1>Free for you. Shared for your team.</h1>
         <p className="lead">
-          Sniffdog is free and open source. The Team plan adds a hosted service that shares fixes, approvals and
-          receipts across your team: ${TEAM_PRICE.monthly} a month for {TEAM_PRICE.people} people.
+          Start free with the open-source product. Move your team to one fix history with Team: ${TEAM_PRICE.monthly} a
+          month for {TEAM_PRICE.people} people, with a {TEAM_PRICE.trialDays}-day free trial and no card required.
         </p>
       </section>
 
       <section className="frame plans" aria-label="Plans">
         <div className="plan plan-current">
-          <p className="plan-name">Open source</p>
-          <p className="plan-price"><span>$0</span> Apache-2.0</p>
+          <p className="plan-name">Free</p>
+          <p className="plan-price"><span>$0</span> open source, Apache-2.0</p>
           <p className="plan-for">For anyone running Kubernetes, including in production.</p>
-          <a className="button" href="/docs/install">Install Sniffdog</a>
+          <a className="button" href="/docs/install">Get started free</a>
           <ul>
             {INCLUDED.map((i) => <li key={i}>{i}</li>)}
           </ul>

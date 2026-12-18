@@ -22,7 +22,7 @@ export function DiffBlock() {
           </span>
         ))}
       </pre>
-      <figcaption>Comments and formatting are preserved. Only the verified value changes.</figcaption>
+      <figcaption>Comments and formatting are kept. The verified value is the one thing that changes.</figcaption>
     </figure>
   );
 }

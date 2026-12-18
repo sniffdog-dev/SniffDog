@@ -40,13 +40,13 @@ function Next({ links }: { links: Array<[string, string, string]> }) {
 export function DocsHome({ path }: Page) {
   return (
     <DocsLayout path={path} title="Sniffdog documentation"
-      lead="Install Sniffdog, connect it to your cluster and your AI agents, and learn how it tests a fix on a control copy.">
+      lead="Get started in minutes: install Sniffdog, connect it to your cluster and your AI agents, and ship fixes with proof.">
       <Next links={[
-        ['/docs/install', 'Install and first run', 'Install the CLI on macOS, Linux or Windows and run your first investigation.'],
-        ['/docs/claude-code', 'Claude Code plugin', 'Send Claude’s fixes for verification and guard live clusters.'],
+        ['/docs/install', 'Install and first run', 'Get started free: install the CLI on macOS, Linux or Windows and run your first investigation.'],
+        ['/docs/claude-code', 'Claude Code plugin', 'Have Claude’s fixes tested, and guard your live clusters.'],
         ['/docs/mcp', 'Cursor, VS Code, Codex and more', 'Add Sniffdog as an MCP server in any MCP client.'],
-        ['/docs/verification', 'How verification works', 'Control copies, the statistical test, and when Sniffdog falls back.'],
-        ['/docs/memory', 'Memory', 'Fix history and the notes the agent keeps between sessions.'],
+        ['/docs/verification', 'How verification works', 'What can be tested, what each verdict means, and what happens when a fix can’t be tested on a copy.'],
+        ['/docs/memory', 'Memory', 'Fix history and notes that carry over between sessions.'],
         ['/docs/cli', 'CLI reference', 'Every command and the environment variables Sniffdog reads.'],
       ]} />
       <p>
@@ -73,7 +73,7 @@ export function DocsHome({ path }: Page) {
 export function InstallDoc({ path }: Page) {
   return (
     <DocsLayout path={path} title="Install and first run"
-      lead="Install the Sniffdog CLI with one command, connect a model and run your first investigation. It takes about five minutes.">
+      lead="Get started free. Install the Sniffdog CLI with one command, connect a model and run your first investigation in about five minutes.">
       <Section id="install" title="1. Install the CLI">
         <p>Run the installer for your operating system:</p>
         <Code label="macOS and Linux" code={INSTALL_UNIX} />
@@ -140,7 +140,10 @@ export function InstallDoc({ path }: Page) {
         </p>
       </Section>
       <Section id="permissions" title="Kubernetes permissions">
-        <p>Investigation needs read access. Testing fixes on a copy needs permission to create test copies:</p>
+        <p>
+          Investigation needs read access, so a read-only kubeconfig is recommended, and we suggest starting on staging.
+          Testing fixes on a copy needs permission to create test copies:
+        </p>
         <Table head={['Task', 'Access']} rows={[
           ['Investigate', <>get and list on pods, deployments, events and services; get on pods/log</>],
           ['Test a fix on a copy', <>create and delete on deployments; get on deployments/status</>],
@@ -164,7 +167,7 @@ export function InstallDoc({ path }: Page) {
 export function ClaudeCodeDoc({ path }: Page) {
   return (
     <DocsLayout path={path} title="Claude Code plugin for Kubernetes"
-      lead="The Sniffdog plugin sends Claude’s fixes for verification, and flags kubectl and Helm write commands that Claude runs against live clusters.">
+      lead="Ship Claude’s Kubernetes fixes with proof. The Sniffdog plugin sends each fix to be tested, and flags kubectl and Helm write commands that Claude runs against live clusters.">
       <Section id="install" title="Install">
         <ol>
           <li>Install the Sniffdog CLI (<a href="/docs/install">installation guide</a>).</li>
@@ -185,7 +188,7 @@ export function ClaudeCodeDoc({ path }: Page) {
           [<code>/sniffdog:verdict &lt;id&gt;</code>, 'Shows the result: the verdict, the measured effect with its 95% interval, and any check that could not run.'],
           [<code>/sniffdog:scorecard</code>, 'Shows how each agent’s fixes have performed when tested.'],
           [<code>/sniffdog:setup</code>, 'Runs sniffdog doctor --plugin and explains how to fix anything that is not connected.'],
-          ['Cluster guard', 'A hook that inspects the shell commands Claude Code runs and catches kubectl, oc and Helm write commands, including when wrapped in timeout, xargs, watch, a subshell or sh -c, and Claude approving its own fix. Read commands, such as kubectl get secret, and dry runs pass. A change Sniffdog can test is redirected to verification with the submission prepared. Other changes ask for your confirmation. The guard is a safety net, not a security boundary: it cannot see changes made through scripts, other tools or API calls. The boundary is a read-only kubeconfig for the agent (see the safeguards in the Claude Code guide).'],
+          ['Cluster guard', 'A hook that catches kubectl, oc and Helm write commands Claude runs from its shell, and stops Claude from approving its own fix. Read commands, such as kubectl get secret, and dry runs pass. A change Sniffdog can test is redirected to verification with the submission prepared. Other changes ask for your confirmation. The guard is a safety net, not a security boundary: it cannot see changes made through scripts, other tools or API calls. The real limit is a read-only kubeconfig for the agent (see the safeguards in the Claude Code guide).'],
         ]} />
       </Section>
       <Section id="approvals" title="Approvals stay with you">
@@ -263,7 +266,7 @@ const TEAM = `{
 export function McpDoc({ path }: Page) {
   return (
     <DocsLayout path={path} title="Kubernetes MCP server for Cursor, VS Code, Codex, Gemini CLI and more"
-      lead="Sniffdog includes an MCP server, so any MCP client can submit fixes for verification and read the results.">
+      lead="Sniffdog includes an MCP server. Any MCP client can submit fixes for testing and read the verdicts.">
       <Section id="setup" title="Add the server">
         <p>
           Install the Sniffdog CLI first (<a href="/docs/install">installation guide</a>), then add the server to your
@@ -285,7 +288,7 @@ export function McpDoc({ path }: Page) {
           [<code>get_verdict</code>, 'Returns the verdict, the measured effect and its 95% interval, the guardrail checks, and whether the deployment was changed.'],
           [<code>scorecard</code>, 'Returns each agent’s proven, not proven and made-worse counts.'],
           [<code>history</code>, 'What was already tried on a workload and how it went: each fix’s changes, verdict, who and when. On the Team plan, the whole team’s. submit_fix also reports fixes like this one that were refuted (already_tried) and fixes running now on the workload (running).'],
-          [<code>sandbox_up</code>, <><code>sandbox_status</code>, <code>sandbox_submit</code>, <code>sandbox_down</code>: a walled virtual cluster with a copy of one Deployment, where the agent may try anything, then submit what worked.</>],
+          [<code>sandbox_up</code>, <><code>sandbox_status</code>, <code>sandbox_submit</code>, <code>sandbox_down</code>: a safe practice copy of one Deployment, where the agent can try anything, then submit what worked.</>],
           [<code>rooms</code>, 'Team plan. The open incident rooms, or one room: its hypotheses, open questions and whole story.'],
           [<code>room_open</code>, 'Team plan. Opens an incident room.'],
           [<code>room_post</code>, 'Team plan. Adds a note, a finding, a hypothesis or its status, a fix it submitted, or hands the room back to a person.'],
@@ -321,8 +324,8 @@ export function McpDoc({ path }: Page) {
 export function VerificationDoc({ path }: Page) {
   return (
     <DocsLayout path={path} title="How verification works"
-      lead="Where a workload can be safely copied, Sniffdog tests a fix as a controlled experiment: one copy of the workload with the fix, one without, on the same traffic at the same time.">
-      <Section id="why" title="Why a control copy">
+      lead="Know a fix worked before you ship it. Where a workload can be safely copied, Sniffdog tests a fix as a controlled experiment: one copy with the fix, one without, on the same traffic at the same time.">
+      <Section id="why" title="Why an unchanged copy">
         <p>
           A before-and-after comparison cannot separate the effect of a fix from everything else that changed at the
           same time, such as a traffic drop, a cache warming up or an upstream service recovering. Sniffdog runs two
@@ -330,62 +333,57 @@ export function VerificationDoc({ path }: Page) {
           copies cancels out, and the difference between them is the effect of the fix.
         </p>
         <p>
-          Test copies carry the workload’s pod labels, so the Service sends them a share of live traffic alongside the
-          original pods. The copy with the fix serves real requests with the unproven change until the test ends or a
-          guardrail stops it. The copies also add pods, so they count against quota and cost for the duration of the test.
+          Both test copies take a share of live traffic alongside the original pods. The copy with the fix serves real
+          requests with the unproven change until the test ends or a guardrail stops it. The copies also add pods, so
+          they count against quota and cost for the duration of the test.
         </p>
       </Section>
-      <Section id="arms" title="Test copies by fix type">
-        <Table head={['Fix', 'Copy with the fix', 'Control']} rows={[
-          ['Pod template change, such as a memory limit or image', 'New copy with the change', 'New copy without the change, so a fresh restart cannot pass as a fix'],
-          ['Restart', 'New copy of the unchanged template', 'The existing pods'],
-          ['Capacity change (scaling)', 'Not testable on a copy; never copied', 'Sniffdog’s own fix is measured before and after and labelled as weaker evidence. A fix from another agent is blocked'],
+      <Section id="arms" title="What can be tested">
+        <Table head={['Change', 'What Sniffdog does']} rows={[
+          ['Container changes to a single Deployment that a Service routes traffic to: image, environment variables, resources', 'Tests the fix on a copy next to an unchanged copy'],
+          ['Restart', 'Tests a fresh copy against the existing pods'],
+          ['Capacity change (scaling)', 'Can’t test on a copy. Sniffdog’s own fix is measured before and after and labelled as weaker evidence. A fix from another agent is blocked'],
+          ['Anything else, such as ConfigMaps, Services, StatefulSets and DaemonSets', 'Reported as “can’t test on a copy”. You decide how to roll it out'],
         ]} />
         <p>
-          The original Deployment is not changed until a fix is proven and approved. If a fix is not proven, the test
-          copies are deleted. Test copies carry the labels <code>sniffdog.io/arm</code> and{' '}
-          <code>sniffdog.io/contract</code>. If Sniffdog is interrupted mid-test, the next <code>sniffdog</code> command
-          on that machine removes leftover test copies and rolls back an in-flight change, and says so. Until that next
-          run, the copies stay. Only Deployments are supported, not StatefulSets or DaemonSets.
+          The original Deployment is not changed until a fix is proven and you approve it. If a fix is not proven, the
+          test copies are deleted. If Sniffdog is interrupted mid-test, the next <code>sniffdog</code> command on that
+          machine removes leftover test copies and rolls back an in-flight change, and says so. Until then, the
+          copies stay.
         </p>
       </Section>
-      <Section id="statistics" title="The statistical test">
+      <Section id="statistics" title="How a verdict is decided">
         <p>
-          Sniffdog measures the difference between the two copies with a sequential test that uses a confidence
-          sequence, so the result can be checked continuously as data arrives. The variance is estimated from the data,
-          with a correction for the autocorrelation of Prometheus metrics that are averaged over time. In simulation,
-          false confirmations stay within the 5% error budget, and a real 22% effect is confirmed in every run. That
-          budget has been checked in simulation, not yet on a large set of production incidents, and Sniffdog does not
-          claim a formal guarantee.
+          A statistical test decides whether the difference between the two copies is real, and stops early if things
+          get worse. False “proven” verdicts are kept under 5%. This is checked in simulation and on live traffic in
+          our CI, not yet on a large set of production incidents, and Sniffdog does not claim a formal guarantee.
         </p>
       </Section>
       <Section id="verdicts" title="Verdicts">
         <Table head={['Verdict', 'Meaning']} rows={[
-          ['Proven', 'The fix moved the claimed metric by at least the claimed amount, and no guardrail degraded.'],
-          ['Not proven', 'The effect was smaller than claimed, or the interval still includes no effect.'],
-          ['Made things worse', 'The claimed metric or a guardrail (error rate, p99 latency, restarts) degraded.'],
+          ['Proven', 'The fix moved the claimed metric by at least the claimed amount, and no guardrail got worse.'],
+          ['Not proven', 'The effect was smaller than claimed, or the result could still be no effect.'],
+          ['Made things worse', 'The claimed metric or a guardrail (error rate, p99 latency, restarts) got worse.'],
           ['Couldn’t tell', 'There was not enough data in the time allowed.'],
           ['Blocked', 'The fix could not be tested safely, for example because the metric has no data or the workload is not safe to copy.'],
         ]} />
       </Section>
       <Section id="clone-safety" title="Workloads that are not copied">
         <p>
-          A test copy runs the real workload, so a queue consumer or a job runner would process work twice. The
-          clone-safety check is a heuristic. Sniffdog refuses to copy a Deployment when no Service routes traffic to it,
-          when only headless or metrics and health-only Services select it, when its name, labels or environment look
-          like a queue worker, consumer or scheduler, when it mounts a PersistentVolumeClaim, uses host ports or
-          hostNetwork, or has no replicas.
+          A test copy runs the real workload, so a queue consumer or a job runner would process work twice. Sniffdog
+          does not copy workloads like that, or workloads that cannot safely run two at once, such as ones with
+          persistent volumes or host networking. It tells you when it skips one, and why.
         </p>
         <p>
           Annotate a Deployment with <code>sniffdog.io/clone-safe: "false"</code> to forbid copies, or{' '}
           <code>"true"</code> to vouch for a workload you know is safe to copy. Set <code>SNIFFDOG_CLONE=annotated</code>{' '}
-          so that nothing is copied without the annotation. A workload with side effects that looks like a web service
-          can still be copied, which is why the approval prompt names the workload.
+          to copy only annotated Deployments. A workload with side effects can look like an ordinary web service, so
+          check the workload named in the approval prompt before you approve.
         </p>
         <p>
           When a workload cannot be copied, or has no per-workload metrics, a fix submitted by another agent is blocked.
           For Sniffdog’s own proposed fix, it falls back to a before/after test that changes the Deployment directly after
-          your approval. The verdict is labelled before/after, not proven against a control, and states why.
+          your approval. The verdict is labelled before/after, not proven against an unchanged copy, and states why.
         </p>
       </Section>
       <Section id="metrics" title="Metrics">
@@ -403,8 +401,8 @@ export function VerificationDoc({ path }: Page) {
           [<code>p99_latency</code>, '99th percentile from http_request_duration_seconds'],
         ]} />
         <p>
-          Missing, stale or ambiguous data counts as no data, never as a stable value, so a broken scrape cannot confirm
-          a fix. Override or add queries with a JSON file in <code>SNIFFDOG_PROM_QUERIES</code>.
+          Missing or stale data never counts as proof, so a broken scrape cannot confirm a fix. Override or add queries
+          with a JSON file in <code>SNIFFDOG_PROM_QUERIES</code>.
         </p>
       </Section>
       <Section id="gitops" title="Git and Argo CD">
@@ -428,13 +426,12 @@ export function VerificationDoc({ path }: Page) {
 export function MemoryDoc({ path }: Page) {
   return (
     <DocsLayout path={path} title="Memory"
-      lead="Sniffdog keeps two kinds of memory: the history of every fix and its verdict, and notes about your systems that persist between sessions.">
+      lead="Sniffdog remembers what worked: the history of every fix and its verdict, and notes about your systems that carry over between sessions.">
       <Section id="fix-memory" title="Fix memory">
         <p>
           Every fix is recorded with its hypothesis, change, prediction, verdict and approver. When a similar incident
-          occurs, Sniffdog recalls the fixes that held on similar incidents and proposes them first, ranked by how
-          often they worked and how similar the incidents were. A fix that was tried twice on similar incidents and
-          never proven is no longer suggested.
+          occurs, Sniffdog recalls the fixes that held on similar incidents and proposes them first. A fix that was tried
+          twice on similar incidents and never proven is no longer suggested.
         </p>
         <Code label="Terminal" code={'sniffdog fixes                 # every fix and where it is in its lifecycle\nsniffdog fix <id>              # one fix: the change, the proof, the discussion\nsniffdog report <id> -o fix.html   # a tamper-evident receipt for change review'} />
       </Section>
@@ -451,7 +448,7 @@ export function MemoryDoc({ path }: Page) {
         <ul>
           <li>Notes are scoped to the kubeconfig context they were saved on. Notes added with <code>--everywhere</code> apply to all clusters.</li>
           <li>Secrets such as passwords in connection strings and API tokens are redacted before a note is written.</li>
-          <li>Notes and fix history are stored locally in <code>~/.sniffdog</code>, or in your team’s own database when you use a team server. Nothing is sent to Sniffdog. Notes are loaded into each session, so they are sent to your model provider like anything else the agent reads.</li>
+          <li>Notes and fix history are stored locally in <code>~/.sniffdog</code>, or with your team when you use the Team plan. Nothing about your cluster is sent to Sniffdog. Notes are loaded into each session, so they are sent to your model provider like anything else the agent reads.</li>
         </ul>
       </Section>
     </DocsLayout>
@@ -496,7 +493,7 @@ export function CliDoc({ path }: Page) {
           [<code>sniffdog fix &lt;id&gt;</code>, 'Shows the hypothesis, change, proof and discussion for one fix.'],
           [<code>sniffdog review &lt;id&gt; --approve</code>, 'Approves a fix and starts its test. Needs a person at a terminal. --reject --reason "..." declines it.'],
           [<code>sniffdog report &lt;id&gt; -o fix.html</code>, 'Writes the receipt as HTML, Markdown or JSON.'],
-          [<code>sniffdog verify [file]</code>, 'Checks a receipt, or the integrity of the whole receipt ledger.'],
+          [<code>sniffdog verify [file]</code>, 'Checks a receipt, or your whole receipt history.'],
         ]} />
       </Section>
       <Section id="referee" title="Verifying other agents’ fixes">
@@ -559,7 +556,7 @@ export function CliDoc({ path }: Page) {
           [<code>SNIFFDOG_EMAIL</code>, 'Registers this install without the first-run prompt, for CI and scripted installs.'],
           [<code>SNIFFDOG_CLONE</code>, 'Set to annotated to copy only Deployments annotated sniffdog.io/clone-safe: "true".'],
           [<code>SNIFFDOG_UNATTENDED_APPROVE</code>, 'Set to 1 to let the approval commands run without a person at a terminal. Off by default; set it deliberately.'],
-          [<code>SNIFFDOG_RECEIPT_KEY</code>, 'When set, receipts are also signed with HMAC. Without it, receipts are hash-chained and tamper-evident but not signed.'],
+          [<code>SNIFFDOG_RECEIPT_KEY</code>, 'When set, receipts are also signed. Without it, receipts are tamper-evident but not signed.'],
           [<code>SNIFFDOG_SERVER_URL</code>, 'Your team’s address on the Team plan, with SNIFFDOG_TOKEN for a person or SNIFFDOG_AGENT_KEY for an agent.'],
         ]} />
       </Section>

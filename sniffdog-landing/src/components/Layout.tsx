@@ -25,7 +25,7 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
               <a key={href} href={href} aria-current={current(href) ? 'page' : undefined}>{label}</a>
             ))}
           </nav>
-          <a className="button" href="/docs/install">Install</a>
+          <a className="button" href="/docs/install">Get started</a>
         </div>
       </header>
       <main id="content">{children}</main>
@@ -33,7 +33,7 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
         <div className="frame foot-in">
           <div className="foot-brand">
             <a href="/" className="brand"><Logo /> Sniffdog</a>
-            <p>Know whether a Kubernetes fix worked, before you ship it. Free and open source.</p>
+            <p>Know a Kubernetes fix worked before you ship it. Free to start, open source.</p>
           </div>
           <nav aria-label="Product" className="foot-col">
             <h2>Product</h2>

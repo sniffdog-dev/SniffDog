@@ -113,7 +113,7 @@ export function Privacy() {
             The service never receives kubeconfigs, cluster credentials, model API keys or Git credentials, and never
             runs anything against your systems: fixes run on your team members’ machines, with their own access.
           </p>
-          <h3>Proof, not promises</h3>
+          <h3>Check it yourself</h3>
           <p>
             Sniffdog Team is closed source, so you should not have to take our word for the above. Instead:
           </p>

@@ -12,7 +12,7 @@ function Article({ path, title, lead, children }: { path: string; title: string;
       </nav>
       <h1>{title}</h1>
       <p className="doc-lead">{lead}</p>
-      <p className="byline">Sniffdog · Updated November 2026</p>
+      <p className="byline">Sniffdog · Updated December 2026</p>
       <div className="terms-body">{children}</div>
       <nav className="next" aria-label="More guides">
         {others.map((g) => <a key={g.path} href={g.path}><strong>{g.title}</strong><span>{g.summary}</span></a>)}
@@ -96,11 +96,11 @@ export function WhatIsAiSre({ path }: { path: string }) {
       <section>
         <H id="sniffdog">How Sniffdog approaches it</H>
         <p>
-          Sniffdog is an AI SRE agent for Kubernetes built around the verification step. It investigates read-only,
+          Sniffdog is an AI SRE agent for Kubernetes that proves a fix before you ship it. It investigates read-only,
           proposes each fix with a prediction it can fail, and, where the workload can be safely copied, tests the fix
           on a copy next to an unchanged copy under the same traffic before the original Deployment is changed. It can
           also test fixes proposed by other agents, such as Claude Code or Cursor. See <a href="/features">all features</a> or{' '}
-          <a href="/docs/install">install it</a>; it is free and open source.
+          <a href="/docs/install">get started free</a>.
         </p>
       </section>
     </Article>
@@ -144,10 +144,9 @@ export function VerifyFix({ path }: { path: string }) {
       <section>
         <H id="statistics">Decide with statistics, not a glance</H>
         <p>
-          Metrics are noisy, and Prometheus rates are averaged over time, so consecutive samples are correlated. Checking
-          a chart repeatedly until it looks good inflates false positives. Use a test that stays valid when you look at
-          the data more than once, such as a sequential test with a confidence sequence, and set the minimum effect
-          you care about before you start.
+          Metrics are noisy, and checking a chart repeatedly until it looks good inflates false positives. Use a
+          statistical test that stays valid when you look at the data more than once, and set the minimum effect you
+          care about before you start.
         </p>
       </section>
       <section>
@@ -162,9 +161,8 @@ export function VerifyFix({ path }: { path: string }) {
       <section>
         <H id="automate">Automate it</H>
         <p>
-          Sniffdog runs this whole procedure for each fix: it creates both copies behind the same Service, measures them
-          with a sequential test, stops on guardrails, cleans up, and returns a verdict with the measured effect and
-          its 95% interval. The original Deployment is not changed until the fix is proven and approved, but the test
+          Sniffdog runs this whole procedure for each fix: it creates both copies behind the same Service, measures them,
+          stops on guardrails, cleans up, and returns a verdict with the measured effect and its 95% interval. The original Deployment is not changed until the fix is proven and approved, but the test
           copies receive a share of live traffic while the test runs, so the copy with the fix serves real requests.
           Workloads it cannot safely copy, such as ones with no Service routing to them, are not tested this way. Read{' '}
           <a href="/docs/verification">how verification works</a> or <a href="/docs/install">install Sniffdog</a>.
