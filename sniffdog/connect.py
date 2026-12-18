@@ -66,7 +66,44 @@ def ran_before() -> bool:
     return _path().is_file()
 
 
-_OURS: dict[str, str] = {}  # variables Sniffdog set in this process; one the person set is never changed
+CONTEXT, FILE = "SNIFFDOG_KUBE_CONTEXT", "KUBECONFIG"
+# variables Sniffdog set itself, here or in the Sniffdog that started this one; one the person set is never changed
+_OURS: dict[str, str] = {n: os.environ[n] for n in os.getenv("SNIFFDOG_PINNED", "").split(",") if n and n in os.environ}
+CLUSTER_CHOICE = ("kube_context", "kubeconfig", "prometheus_url")
+
+
+def for_a_child() -> dict[str, str]:
+    """The environment of a Sniffdog command started from this one: it works on the same cluster, and knows who chose it."""
+    return {**os.environ, "SNIFFDOG_PINNED": ",".join(_OURS)}
+
+
+def _theirs(name: str) -> str:
+    """The value the person gave this variable; empty when there is none or Sniffdog set it."""
+    value = os.getenv(name, "")
+    return "" if value == _OURS.get(name) else value
+
+
+def _in_their_file(file: str) -> bool:
+    """Does the person's own KUBECONFIG (one file or several) include this one?"""
+    def same(p: str) -> str:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(p)))
+
+    return same(file) in [same(p) for p in _theirs(FILE).split(os.pathsep) if p]
+
+
+def choose(context: str, file: str) -> str:
+    """Use this context of this kubeconfig from now on: here, and in every later run. Returns what stands in the way, if
+    the person's own variables do (they win, so nothing is changed)."""
+    if _theirs(CONTEXT):
+        return f"not changed: {CONTEXT} is set to {_theirs(CONTEXT)} in this terminal, and what you set there wins"
+    if _theirs(FILE) and not _in_their_file(file):
+        return f"not changed: {FILE} is set in this terminal to a file without this cluster, and what you set there wins"
+    file = os.path.abspath(file)
+    save(kube_context=context, kubeconfig=file)
+    use(CONTEXT, context)
+    if not _theirs(FILE):
+        use(FILE, file)  # with the file: two files may use one name for two clusters
+    return ""
 
 
 def use(name: str, value: str) -> None:
@@ -93,7 +130,10 @@ def stay_on_this_cluster(context: str = "") -> None:
 def apply_saved() -> None:
     """Called before every command: what `connect` chose, unless the person set the variable themselves."""
     s = saved()
-    if s.get("kubeconfig") and Path(s["kubeconfig"]).is_file() and not os.getenv("KUBECONFIG"):
+    file = s.get("kubeconfig") or ""
+    if file and (not Path(file).is_file() or (_theirs(FILE) and not _in_their_file(file))):
+        s = {**s, "kube_context": ""}  # a name from a file that isn't used here may mean another cluster
+    elif file and not os.getenv(FILE):
         use("KUBECONFIG", s["kubeconfig"])
     if s.get("kube_context") and not os.getenv("SNIFFDOG_KUBE_CONTEXT"):
         use("SNIFFDOG_KUBE_CONTEXT", s["kube_context"])

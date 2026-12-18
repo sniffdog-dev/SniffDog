@@ -17,8 +17,8 @@ from dataclasses import dataclass
 
 
 def _kubeconfig() -> str | None:
-    """$KUBECONFIG as it is now (the client library only reads it once, when imported)."""
-    return os.getenv("KUBECONFIG") or None
+    """$KUBECONFIG as it is now, else the default file. The client library decides both only once, when it is imported."""
+    return os.getenv("KUBECONFIG") or os.path.join(os.path.expanduser("~"), ".kube", "config")
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,17 @@ def current_context(context: str | None = None) -> str:
         _, active = config.list_kube_config_contexts(config_file=_kubeconfig())
         return (active or {}).get("name", "")
     except Exception:  # noqa: BLE001 - a missing or broken kubeconfig is reported by whoever connects
+        return ""
+
+
+def file_context(path: str) -> str:
+    """The current context written in one kubeconfig file, whatever the environment says; empty when it can't be read."""
+    try:
+        from kubernetes import config
+
+        _, active = config.list_kube_config_contexts(config_file=path)
+        return (active or {}).get("name", "")
+    except Exception:  # noqa: BLE001
         return ""
 
 

@@ -605,6 +605,7 @@ class Home(App[None]):
         from .looks import clean_all
 
         records = clean_all(records)
+        lessons = clean_all(lessons or [])
         from backend.harness import undo as U
 
         from . import try_cli
@@ -945,10 +946,13 @@ class Home(App[None]):
     def run_cli(self, *args: str, pause: bool = True, title: str = "") -> None:
         """Run a Sniffdog command in the plain terminal (the chat, a canary, `try` need all of it), then come back."""
         # by function, not `-m sniffdog`: in the release build the package is one compiled module
+        from . import connect
+
         cmd = [sys.executable, "-c", "import sys; from sniffdog.cli import main; sys.exit(main())", *args]
+        chosen = [connect.saved().get(k) for k in connect.CLUSTER_CHOICE]
         with self.suspend():
             print(f"\n  \033[2m─ sniffdog {' '.join(shlex.quote(a) for a in args)}\033[0m\n", flush=True)
-            env = {**os.environ, "SNIFFDOG_RECOVER": "off", "SNIFFDOG_HOME_SCREEN": "off"}
+            env = {**connect.for_a_child(), "SNIFFDOG_RECOVER": "off", "SNIFFDOG_HOME_SCREEN": "off"}
             try:
                 code = subprocess.call(cmd, env=env)
             except KeyboardInterrupt:
@@ -958,9 +962,7 @@ class Home(App[None]):
                     input(f"\n  \033[2m{'done' if code == 0 else 'finished'} · press Enter to go back to sniffdog\033[0m ")
                 except (EOFError, KeyboardInterrupt):
                     pass
-        if args[:1] == ("connect",):  # it chose in its own process: take that over here, or the chat stays on the old cluster
-            from . import connect
-
+        if [connect.saved().get(k) for k in connect.CLUSTER_CHOICE] != chosen:  # chosen in that process: take it over here
             connect.start_over()
             connect.stay_on_this_cluster()
         self.refresh_all()

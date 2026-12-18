@@ -214,6 +214,8 @@ class Recorder:
         self.case.answer = redact(text)[:6000]
 
     def on_decision(self, request: dict, decision: dict) -> None:
+        if decision.get("asked") is False:
+            return  # nobody was there to ask: not a correction to learn from
         self.case.decisions.append({"tool": request.get("name") or request.get("action", ""),
                                     "decision": decision.get("type", ""),
                                     "message": redact(str(decision.get("message") or ""))[:400]})

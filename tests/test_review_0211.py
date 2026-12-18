@@ -266,7 +266,7 @@ def test_every_list_of_the_home_screen_is_cleaned(monkeypatch):
         async with app.run_test(size=(120, 40)):
             app._show_lists({"fixes": [{"id": "f1", "status": "proposed", "workload": TRICKS}], "inbox": [{"id": "m", "kind": "share", "contract_id": "f1", "note": TRICKS}],
                              "story": [], "roster": []})
-            app._show_changes([{"id": "c1", "status": "kept", "by": TRICKS, "changes": []}], [])
+            app._show_changes([{"id": "c1", "status": "kept", "by": TRICKS, "changes": []}], [{"version": 1, "lesson": TRICKS}])
             return app.fixes_, app.inbox_, app.records
 
     for shown in asyncio.run(go()):

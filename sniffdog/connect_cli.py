@@ -152,13 +152,10 @@ def choose_cluster(con, f: C.Found, ask: bool) -> str:
     if kind == "cloud":
         return _fetch_cloud(con, item)
     c: C.Cluster = item
-    same_file = os.path.normcase(os.path.abspath(c.file)) == os.path.normcase(os.path.abspath(_default_file()))
     if c.current:
         return ""
-    C.save(kube_context=c.context, kubeconfig="" if same_file else c.file)
-    os.environ["SNIFFDOG_KUBE_CONTEXT"] = c.context
-    if not same_file:
-        os.environ["KUBECONFIG"] = c.file
+    if problem := C.choose(c.context, c.file):
+        return escape(problem)
     return f"Sniffdog now uses cluster [bold]{escape(c.context)}[/] (your kubectl context is unchanged)"
 
 
@@ -169,10 +166,12 @@ def _fetch_cloud(con, cc: C.CloudCluster) -> str:
     if r.returncode != 0:
         con.print(f"  [bad]✗[/] {escape((r.stderr or r.stdout).strip()[-300:])}")
         return ""
-    C.save(kube_context="", kubeconfig="")  # the cloud CLI made it kubectl's current context: follow that
-    os.environ.pop("SNIFFDOG_KUBE_CONTEXT", None)
     from backend.harness import kube
 
+    file = _default_file()  # the cloud CLI wrote to the kubeconfig in use, and made the new cluster its current context
+    name = kube.file_context(file)
+    if problem := (C.choose(name, file) if name else ""):
+        return f"added {cc.cloud}/{escape(cc.name)} to your kubeconfig; {escape(problem)}"
     st = kube.cluster_status()
     if st.ok:
         return f"added [bold]{cc.cloud}/{escape(cc.name)}[/] to your kubeconfig, and it answers ({escape(st.version)})"
@@ -243,7 +242,7 @@ def choose_metrics(con, f: C.Found, ask: bool) -> str:
     if not yes:
         return ""
     C.save(prometheus_url=f.metrics_local)
-    os.environ["SNIFFDOG_PROMETHEUS_URL"] = f.metrics_local
+    C.use("SNIFFDOG_PROMETHEUS_URL", f.metrics_local)
     return f"metrics from {escape(f.metrics_local)}"
 
 
