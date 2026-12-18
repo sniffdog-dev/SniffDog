@@ -18,8 +18,11 @@ def mine(snap: Snapshot) -> list:
     out = []
     for c in base._CHECKS.values():
         if c.fn.__module__ == network.__name__ and not [n for n in c.needs if n not in snap.objects]:
-            out += list(c.fn(snap))
-    return out
+            try:
+                out += list(c.fn(snap))
+            except base.NotChecked:
+                pass
+    return base._fold(out)  # as the runner does: what follows from a root cause is listed under it
 
 
 def by(found, check):
@@ -51,6 +54,7 @@ def pod(
     hostnet=False,
     deleting=False,
     owner="web-6d9f",
+    sidecars=(),
 ):
     cports = [({"containerPort": p, "name": nm} if nm else {"containerPort": p}) for p, nm in ports]
     app = {"name": "app", "image": "shop/web:1.4", "ports": cports}
@@ -65,7 +69,7 @@ def pod(
             "labels": labels if labels is not None else {"app": "web"},
             "ownerReferences": [{"kind": "ReplicaSet", "name": owner}],
         },
-        "spec": {"nodeName": node, "containers": [app], **({"hostNetwork": True} if hostnet else {})},
+        "spec": {"nodeName": node, "containers": [app, *sidecars], **({"hostNetwork": True} if hostnet else {})},
         "status": {
             "phase": phase,
             "conditions": [
@@ -596,7 +600,11 @@ def test_a_gateway_that_is_not_accepted_or_programmed():
         and "InvalidParameters" in " ".join(f.evidence)
     )
     (g,) = mine(healthy(objects={"gateways": [gateway(programmed="False")]}))
-    assert "AddressNotAssigned" in " ".join(g.evidence)
+    assert "AddressNotAssigned" in " ".join(g.evidence) and g.severity == "notice"  # as loadbalancer_pending says it
+    other = gateway(programmed="False")
+    other["status"]["conditions"][1]["reason"] = "Invalid"
+    (h,) = mine(healthy(objects={"gateways": [other]}))
+    assert h.severity == "broken" and "not programmed" in h.title
 
 
 def test_a_gateway_listener_that_cannot_resolve_its_certificate():
@@ -745,7 +753,10 @@ def test_a_cni_that_is_not_ready_on_the_node_is_a_different_cause_from_no_ips():
         ),
     ]
     found = mine(healthy(objects={"pods": [a, b], "events": evs}))
-    assert len(found) == 2 and all(f.check == "pods_stuck_creating_sandbox" for f in found)
+    found = by(
+        found, "pods_stuck_creating_sandbox"
+    )  # (two causes behind one Service: its finding stays, partly explained)
+    assert len(found) == 2
     assert sum("IP address" in f.title for f in found) == 1 and sum("CNI" in f.title for f in found) == 1
 
 
@@ -942,3 +953,272 @@ def test_a_service_is_not_called_empty_when_some_workloads_could_not_be_read():
     assert "gateways" in base._CHECKS["gateway_not_accepted"].needs
     assert "httproutes" in base._CHECKS["httproute_not_accepted"].needs
     assert base._CHECKS["conntrack_near_full"].metrics == ("node_conntrack",)
+
+
+# ── review round ─────────────────────────────────────────────────────────────
+
+QUEUE_PROXY = {
+    "name": "queue-proxy",
+    "ports": [
+        {"name": "http-queueadm", "containerPort": 8022},
+        {"name": "http-autometric", "containerPort": 9090},
+        {"name": "http-usermetric", "containerPort": 9091},
+        {"name": "queue-port", "containerPort": 8012},
+    ],
+}
+
+
+def test_knative_private_service_targets_the_queue_proxys_named_ports():
+    """Knative's private Service sends to ports the queue-proxy sidecar declares by name (queue-port, http-autometric:
+    knative/serving pkg/reconciler/serverlessservice/resources/services.go and revision/resources/queue.go)."""
+    rev = {"rev": "1"}
+    pods = [pod("hello-1", rev, ports=((8080, "user-port"),), sidecars=[QUEUE_PROXY])]
+    named = svc(
+        "hello-00001-private",
+        selector=rev,
+        ports=[
+            {"name": "http", "port": 80, "targetPort": "queue-port"},
+            {"name": "http-autometric", "port": 9090, "targetPort": "http-autometric"},
+        ],
+    )
+    assert mine(healthy(objects={"pods": pods, "services": [svc(), named]})) == []
+    numeric = svc("hello-private", selector=rev, ports=[{"port": 80, "targetPort": 8012}])
+    assert mine(healthy(objects={"pods": pods, "services": [svc(), numeric]})) == []
+    gone = svc("hello-x", selector=rev, ports=[{"port": 80, "targetPort": "no-such-port"}])
+    (f,) = mine(healthy(objects={"pods": pods, "services": [svc(), gone]}))
+    assert f.check == "service_target_port_unmatched" and "no-such-port" in f.title
+
+
+def test_a_pod_declaring_only_metrics_ports_proves_nothing_about_the_service_port():
+    only_metrics = [
+        pod("api-1", {"a": "1"}, ports=((9090, "metrics"),)),
+        pod("api-2", {"a": "1"}, ports=((9090, "metrics"),)),
+    ]
+    api = svc("api", selector={"a": "1"}, ports=[{"port": 80, "targetPort": 8080}])
+    assert mine(healthy(objects={"pods": only_metrics, "services": [svc(), api]})) == []
+    exporter = {"name": "exporter", "ports": [{"containerPort": 9187}]}
+    two = [pod("db-1", {"a": "2"}, ports=((5432, ""),), sidecars=[exporter])]
+    db = svc("db", selector={"a": "2"}, ports=[{"port": 5432, "targetPort": 5432}])
+    assert mine(healthy(objects={"pods": two, "services": [svc(), db]})) == []
+
+
+def test_a_multus_pod_naming_a_missing_attachment_is_not_a_dead_cni_agent():
+    msg = (
+        'Failed to create pod sandbox: rpc error: code = Unknown desc = failed to setup network for sandbox "ab12": '
+        'plugin type="multus" name="multus-cni-network" failed (add): cannot find a network-attachment-definition '
+        '(macvlan) in namespace (shop): network-attachment-definitions.k8s.cni.cncf.io "macvlan" not found'
+    )
+    pods = [stuck("vm-1"), stuck("vm-2")]
+    evs = [event("Pod", p["metadata"]["name"], "FailedCreatePodSandBox", msg, ago=30) for p in pods]
+    (f,) = by(mine(healthy(objects={"pods": pods, "events": evs})), "pods_stuck_creating_sandbox")
+    assert "NetworkAttachmentDefinition" in f.title and "macvlan" in " ".join(f.evidence)
+    assert "not running" not in f.cause and "agent" not in f.cause
+
+
+def test_a_cni_plugin_that_refuses_is_quoted_not_blamed_on_the_agent():
+    msg = (
+        'Failed to create pod sandbox: plugin type="calico" name="k8s-pod-network" failed (add): error getting '
+        "ClusterInformation: connection is unauthorized: Unauthorized"
+    )
+    (f,) = mine(
+        healthy(
+            objects={"pods": [stuck("a-1")], "events": [event("Pod", "a-1", "FailedCreatePodSandBox", msg, ago=30)]}
+        )
+    )
+    assert "calico" in " ".join(f.evidence) and "Unauthorized" in " ".join(f.evidence)
+    assert "not ready on their node" not in f.title and "not running" not in f.cause
+    refused = (
+        'Failed to create pod sandbox: plugin type="aws-cni" failed (add): add cmd: Error received from AddNetwork '
+        "gRPC call: rpc error: code = Unavailable desc = connection error: dial tcp 127.0.0.1:50051: connect: "
+        "connection refused"
+    )
+    (g,) = mine(
+        healthy(objects={"pods": [stuck("a-1")], "events": [event("Pod", "a-1", "FailedCreatePodSandBox", refused)]})
+    )
+    assert "CNI" in g.title  # the agent behind that socket really is down
+
+
+def test_a_gateway_with_one_bad_listener_names_it_and_says_only_it_is_affected():
+    listeners = [
+        {"name": "http", "conditions": [{"type": "ResolvedRefs", "status": "True", "reason": "ResolvedRefs"}]},
+        {
+            "name": "admin-https",
+            "conditions": [
+                {"type": "ResolvedRefs", "status": "False", "reason": "InvalidCertificateRef", "message": "not found"}
+            ],
+        },
+    ]
+    (f,) = mine(healthy(objects={"gateways": [gateway(listeners=listeners)]}))
+    assert "admin-https" in f.title and "only" in f.title and "no traffic reaches its routes" not in f.title
+    assert f.severity == "broken"
+
+
+def test_an_ingress_that_already_has_an_address_is_being_served_whatever_its_class_object_says():
+    served = ingress(cls="contour")
+    served["status"] = {"loadBalancer": {"ingress": [{"ip": "34.1.1.1"}]}}
+    assert mine(healthy(objects={"ingresses": [served, ingress("b", cls="contour", host="b.example.com")]}))[
+        0
+    ].title.startswith("Ingress shop/b")
+    assert by(mine(healthy(objects={"ingresses": [served]})), "ingress_class_missing") == []
+
+
+def test_a_role_service_with_no_pod_of_that_role_is_a_notice_not_a_typo():
+    """Zalando postgres-operator creates <cluster>-repl with a spilo-role=replica selector even with one instance
+    (pkg/cluster/k8sres.go generateService); Patroni sets the role label on the pods at run time."""
+    labels = {"application": "spilo", "cluster-name": "acid-db"}
+    master = pod("acid-db-0", {**labels, "spilo-role": "master"}, ns="db")
+    repl = svc("acid-db-repl", ns="db", selector={**labels, "spilo-role": "replica"})
+    sts = workload("StatefulSet", "acid-db", ns="db", labels=labels, replicas=1)
+    (f,) = by(
+        mine(healthy(objects={"pods": [master], "services": [svc(), repl], "statefulsets": [sts]})),
+        "service_selects_no_pods",
+    )
+    assert f.severity == "notice" and "role" in f.cause
+    typo = svc("acid-db-x", ns="db", selector={**labels, "cluster-name": "acid-dbb"})
+    (g,) = by(
+        mine(healthy(objects={"pods": [master], "services": [svc(), typo], "statefulsets": [sts]})),
+        "service_selects_no_pods",
+    )
+    assert g.severity in ("broken", "at_risk")
+
+
+def test_conntrack_only_says_connections_are_dropped_when_the_table_is_full():
+    (f,) = mine(healthy(metrics={"node_conntrack": metric(0.81, node="node-1")}))
+    assert "81%" in f.title and "dropped" not in f.title and "reset" not in f.title and f.severity == "at_risk"
+    (g,) = mine(healthy(metrics={"node_conntrack": metric(0.97, node="node-1")}))
+    assert "dropped" in g.title
+    rows = [{"metric": {"node": f"n{i}"}, "value": [NOW, "0.9"]} for i in range(8)]
+    (h,) = mine(healthy(metrics={"node_conntrack": rows}))
+    assert "3 more" in " ".join(h.evidence)
+
+
+def test_cni_pods_in_openshift_ovn_kubernetes_are_looked_at():
+    pods = [
+        ds_pod("ovnkube-node", f"node-{i}", ns="openshift-ovn-kubernetes", ready=False, ready_since=3600)
+        for i in (1, 2, 3)
+    ]
+    ds = daemonset("ovnkube-node", ns="openshift-ovn-kubernetes", ready_n=0)
+    (f,) = mine(healthy(objects={"pods": pods, "daemonsets": [ds]}))
+    assert f.check == "network_daemonset_not_ready" and f.severity == "broken" and "ovnkube-node" in f.title
+
+
+def aws_node(enforcing):
+    ds = daemonset("aws-node")
+    agent = {"name": "aws-eks-nodeagent", "args": [f"--enable-network-policy={'true' if enforcing else 'false'}"]}
+    ds["spec"] = {"template": {"spec": {"containers": [{"name": "aws-node"}, agent]}}}
+    return ds
+
+
+def test_network_policy_is_only_trusted_where_the_cni_enforces_it():
+    """aws-node enforces only with --enable-network-policy=true (docs.aws.amazon.com/eks/latest/userguide/
+    cni-network-policy-configure.html; the shipped manifest has it false); kindnet's manifest reads NetworkPolicies
+    (kubernetes-sigs/kind pkg/build/nodeimage/const_cni.go); flannel enforces nothing."""
+    deny = {"networkpolicies": [netpol()]}
+    assert mine(healthy(objects={**deny, "daemonsets": [aws_node(False)]})) == []
+    (f,) = mine(healthy(objects={**deny, "daemonsets": [aws_node(True)]}))
+    assert f.check == "networkpolicy_blocks_service"
+    (g,) = mine(healthy(objects={**deny, "daemonsets": [daemonset("kindnet")]}))
+    assert g.check == "networkpolicy_blocks_service"
+    (h,) = mine(healthy(objects={**deny, "daemonsets": [daemonset("anetd")]}))
+    assert h.check == "networkpolicy_blocks_service"
+    assert mine(healthy(objects={**deny, "daemonsets": [daemonset("kube-flannel-ds")]})) == []
+
+
+def test_findings_that_are_cut_say_how_many_more_there_are():
+    missing = [ingress(f"i{i}", service=f"gone-{i}", host=f"h{i}.example.com") for i in range(7)]
+    found = mine(healthy(objects={"ingresses": missing}))
+    assert len(found) == 1 and "7" in found[0].title and "more" in " ".join(found[0].evidence)
+    bad_ports = [svc(f"s{i}", selector={"app": f"a{i}"}, ports=[{"port": 80, "targetPort": "nope"}]) for i in range(6)]
+    pods = [pod(f"p{i}", {"app": f"a{i}"}) for i in range(6)]
+    found = mine(healthy(objects={"services": [svc(), *bad_ports], "pods": pods}))
+    assert len(found) == 1 and "6" in found[0].title and "more" in " ".join(found[0].evidence)
+    gws = [gateway(f"g{i}", accepted="False", reason="InvalidParameters") for i in range(6)]
+    found = mine(healthy(objects={"gateways": gws}))
+    assert len(found) == 1 and "6" in found[0].title
+    waiting = {"reason": "CrashLoopBackOff", "message": "back-off"}
+    crashing = [pod(f"web-6d9f-{i}", ready=False, restarts=9, waiting=waiting, ready_since=3600) for i in range(7)]
+    (f,) = mine(healthy(objects={"pods": crashing}))
+    assert "3 more" in " ".join(f.evidence)
+    many = [
+        pod(f"c{i}", {"app": f"c{i}"}, ready=False, restarts=9, waiting=waiting, ready_since=3600) for i in range(8)
+    ]
+    svcs = [svc(f"c{i}", selector={"app": f"c{i}"}) for i in range(8)]
+    (g,) = mine(healthy(objects={"pods": many, "services": svcs, "ingresses": []}))
+    assert "8 Services have no ready pods" in g.title and "CrashLoopBackOff" in g.title and len(g.covers) == 8
+    assert "3 more" in " ".join(g.evidence)
+
+
+def test_service_findings_cover_the_unready_pods_and_fold_under_the_pod_network():
+    waiting = {"reason": "CrashLoopBackOff", "message": "back-off"}
+    crashing = [pod(f"web-6d9f-{i}", ready=False, restarts=9, waiting=waiting, ready_since=3600) for i in range(6)]
+    raw = list(network.service_pods_not_ready(healthy(objects={"pods": crashing})))
+    (f,) = raw
+    assert f.covers == {f"shop/pod/web-6d9f-{i}" for i in range(6)} and f.namespaces == ["shop"]
+    # the same pods stuck for want of an IP: the sandbox finding is the root, the Service finding is listed under it
+    stuck_pods = [stuck(f"web-6d9f-{i}") for i in range(3)]
+    evs = [event("Pod", p["metadata"]["name"], "FailedCreatePodSandBox", IP, ago=30) for p in stuck_pods]
+    (g,) = mine(healthy(objects={"pods": stuck_pods, "events": evs}))
+    assert g.check == "pods_stuck_creating_sandbox" and [a["check"] for a in g.also] == ["service_pods_not_ready"]
+    assert g.covers == {f"shop/pod/web-6d9f-{i}" for i in range(3)}
+
+
+def test_a_down_cni_pod_covers_the_pods_it_strands_and_they_fold_under_it():
+    waiting = {"reason": "CrashLoopBackOff", "message": "back-off"}
+    pods = [
+        ds_pod("aws-node", "node-1"),
+        ds_pod("aws-node", "node-2", ready=False, ready_since=3600, waiting=waiting, restarts=9),
+        ds_pod("aws-node", "node-3"),
+        pod("web-6d9f-aaaaa", node="node-2", ready=False, ready_since=3600),
+    ]
+    snap = healthy(objects={"pods": pods, "daemonsets": [daemonset("aws-node", ready_n=2)]})
+    (f,) = mine(snap)
+    assert f.check == "network_daemonset_not_ready" and f.namespaces == []
+    assert f.covers == {"kube-system/pod/aws-node-node-2", "shop/pod/web-6d9f-aaaaa"}
+    assert [a["check"] for a in f.also] == ["service_pods_not_ready"]
+
+
+def test_network_ranks_and_namespaces():
+    ranks = {n: c.rank for n, c in base._CHECKS.items() if c.fn.__module__ == network.__name__}
+    assert ranks["network_daemonset_not_ready"] == ranks["pods_stuck_creating_sandbox"] == 20
+    assert {
+        ranks[n] for n in ("service_selects_no_pods", "service_pods_not_ready", "service_target_port_unmatched")
+    } == {80}
+    assert ranks["ingress_backend_missing"] == ranks["conntrack_near_full"] == ranks["loadbalancer_pending"] == 50
+    (f,) = mine(healthy(objects={"ingresses": [ingress(service="gone")]}))
+    assert f.namespaces == ["shop"]
+    (g,) = mine(healthy(metrics={"node_conntrack": metric(0.97, node="node-1")}))
+    assert g.namespaces == []
+    evs = [event("Service", "web-lb", "SyncLoadBalancerFailed", "quota", ago=200)]
+    (h,) = mine(healthy(objects={"services": [svc(), lb()], "events": evs}))
+    assert h.namespaces == ["shop"]
+
+
+def test_the_service_checks_are_fast_with_ten_thousand_pods_and_five_thousand_services():
+    """The reviewer's figures: 10,000 pods and 5,000 Services in one namespace took 10, 54 and 55 seconds."""
+    import time
+
+    big = {
+        "pods": [pod(f"p{i}", {"app": f"a{i % 5000}"}, ns="big") for i in range(10000)],
+        "services": [svc(f"s{i}", ns="big", selector={"app": f"a{i}"}) for i in range(5000)],
+        "deployments": [],
+        "statefulsets": [],
+        "ingresses": [],
+        "events": [],
+    }
+    snap = healthy(objects=big)
+    for fn in (
+        network.service_selects_no_pods,
+        network.service_pods_not_ready,
+        network.service_target_port_unmatched,
+        network.networkpolicy_blocks_service,
+    ):
+        started = time.perf_counter()
+        list(fn(snap))
+        assert time.perf_counter() - started < 2.0, fn.__name__
+
+
+def test_a_pending_loadbalancer_says_its_age_in_a_unit_a_person_reads():
+    (f,) = mine(healthy(objects={"services": [svc(), lb(age=5 * DAY)]}))
+    assert "5 days" in f.title
+    (g,) = mine(healthy(objects={"services": [svc(), lb(age=7200)]}))
+    assert "2 hours" in g.title

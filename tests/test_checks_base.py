@@ -233,3 +233,12 @@ def test_two_causes_can_explain_a_finding_together(checks):
     found = run(Snapshot()).findings
     assert sorted(f.ref for f in found) == ["api", "one", "two"]
     assert [a["ref"] for f in found if f.ref == "two" for a in f.also] == ["web"]  # under the one that explains most
+
+
+def test_every_metric_a_check_reads_is_one_we_ask_prometheus_for():
+    import pathlib
+    import re
+
+    source = "".join(p.read_text(encoding="utf-8") for p in pathlib.Path(base.__file__).parent.glob("*.py"))
+    read = set(re.findall(r'samples\(\s*snap,\s*"(\w+)"', source)) | set(re.findall(r'metrics\.get\("(\w+)"', source))
+    assert read and read <= set(base.METRICS), read - set(base.METRICS)

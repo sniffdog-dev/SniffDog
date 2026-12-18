@@ -2,6 +2,8 @@
 
 import datetime as dt
 
+import pytest
+
 from backend.harness.checks import base, dns
 from backend.harness.checks.base import Snapshot
 
@@ -17,8 +19,11 @@ def mine(snap: Snapshot) -> list:
     out = []
     for c in base._CHECKS.values():
         if c.fn.__module__ == dns.__name__ and not [n for n in c.needs if n not in snap.objects]:
-            out += list(c.fn(snap))
-    return out
+            try:
+                out += list(c.fn(snap))
+            except base.NotChecked:
+                pass
+    return base._fold(out)  # as the runner does: what follows from a root cause is listed under it
 
 
 def by(findings, check):
@@ -367,13 +372,14 @@ def test_one_dns_pod_on_a_multi_node_cluster_is_a_notice():
 
 
 def test_servfail_rate_and_slow_answers_from_metrics():
-    broken = mine(healthy(metrics={"dns_servfail": metric(0.35)}))
+    busy = {"dns_qps": metric(300)}
+    broken = mine(healthy(metrics={"dns_servfail": metric(0.35), **busy}))
     assert [f.check for f in broken] == ["dns_errors"] and broken[0].severity == "broken" and "35%" in broken[0].title
-    (f,) = mine(healthy(metrics={"dns_servfail": metric(0.07)}))
+    (f,) = mine(healthy(metrics={"dns_servfail": metric(0.07), **busy}))
     assert f.severity == "at_risk"
-    (g,) = mine(healthy(metrics={"dns_p99": metric(1.8)}))
+    (g,) = mine(healthy(metrics={"dns_p99": metric(1.8), **busy}))
     assert g.severity == "at_risk" and "1.8" in g.title
-    (both,) = mine(healthy(metrics={"dns_servfail": metric(0.08), "dns_p99": metric(2.0)}))
+    (both,) = mine(healthy(metrics={"dns_servfail": metric(0.08), "dns_p99": metric(2.0), **busy}))
     assert "SERVFAIL" in " ".join(both.evidence) and "p99" in " ".join(both.evidence)
 
 
@@ -492,3 +498,156 @@ def test_outage_preply_stale_conntrack_after_a_coredns_scale_down_is_not_visible
         objects={"events": [event], "deployments": [coredns_deploy(2, 2), coredns_deploy(1, 1, "coredns-autoscaler")]}
     )
     assert mine(snap) == []
+
+
+# ── review round: what a lifetime restart count, GKE, OpenShift and thin traffic looked like in the field ──
+
+
+def test_a_ready_pod_with_a_lifetime_restart_count_is_not_a_loop():
+    """minikube started four times, kubeadm after reboots: restartCount counts every stop of the container's life, and
+    the last one was a node stopping (exit 255), not a crash. A loop shows as short runs, not as a count."""
+    rebooted = {"terminated": {"reason": "Unknown", "exitCode": 255, "finishedAt": iso(120)}}
+    pods = [dns_pod(statuses=[container(True, 4, rebooted)], ready_since=60), dns_pod("coredns-5d78c9869d-bbbbb")]
+    assert mine(healthy(objects={"pods": pods})) == []
+    ran_for_days = {
+        "terminated": {"reason": "Error", "exitCode": 255, "startedAt": iso(86400 * 3), "finishedAt": iso(120)}
+    }
+    pods[0] = dns_pod(statuses=[container(True, 6, ran_for_days)], ready_since=60)
+    assert mine(healthy(objects={"pods": pods})) == []
+
+
+def test_a_ready_pod_that_really_loops_is_at_risk_and_a_lone_pod_has_no_others_to_lean_on():
+    short_runs = {"terminated": {"reason": "Error", "exitCode": 1, "startedAt": iso(150), "finishedAt": iso(120)}}
+    lone = healthy(
+        objects={
+            "pods": [dns_pod(statuses=[container(True, 5, short_runs)], ready_since=60)],
+            "deployments": [coredns_deploy(1, 1)],
+            "nodes": nodes(1),
+        }
+    )
+    (f,) = mine(lone)
+    assert f.check == "dns_pods_down" and f.severity == "at_risk" and "5 restarts" in " ".join(f.evidence)
+    assert "other pods" not in f.cause and "between restarts" in f.cause
+
+
+def test_kube_dns_scaled_to_zero_on_gke_is_a_notice_elsewhere_it_is_broken():
+    """GKE documents scaling kube-dns (and its autoscaler) to zero once Cloud DNS serves the cluster
+    (docs.cloud.google.com/kubernetes-engine/docs/how-to/cloud-dns): a notice, because the API cannot show which
+    resolver the pods use."""
+    objs = {"pods": [], "deployments": [coredns_deploy(0, 0, "kube-dns")]}
+    (f,) = mine(healthy(objects=objs, version="v1.33.2-gke.1234"))
+    assert f.severity == "notice" and "Cloud DNS" in f.cause and f.check == "dns_pods_down"
+    gke_nodes = nodes(2)
+    gke_nodes[0]["metadata"]["labels"] = {"cloud.google.com/gke-nodepool": "default-pool"}
+    (f,) = mine(healthy(objects={**objs, "nodes": gke_nodes}))
+    assert f.severity == "notice"
+    named = [
+        {"metadata": {"name": "gke-prod-default-pool-1a2b3c4d-xyz1"}},
+        {"metadata": {"name": "gke-prod-default-pool-1a2b3c4d-abc2"}},
+    ]
+    (f,) = mine(healthy(objects={**objs, "nodes": named}))
+    assert f.severity == "notice"  # GKE names its nodes gke-<cluster>-<pool>-...
+    (g,) = mine(healthy(objects=objs, version="v1.33.2"))
+    assert g.severity == "broken"
+    wants_two = {"pods": [], "deployments": [coredns_deploy(2, 0, "kube-dns")]}
+    (h,) = mine(healthy(objects=wants_two, version="v1.33.2-gke.1234"))
+    assert h.severity == "broken"  # wanting pods and having none is never intended
+
+
+def openshift_pod(n, *, ready=True, crash=False):
+    waiting = {"reason": "CrashLoopBackOff", "message": "back-off 5m0s restarting failed container=dns"}
+    p = dns_pod(
+        n,
+        ns="openshift-dns",
+        ready=ready,
+        labels={"dns.operator.openshift.io/daemonset-dns": "default"},
+        statuses=[
+            container(False, 9, {"terminated": {"reason": "Error", "exitCode": 1, "finishedAt": iso(60)}}, waiting)
+        ]
+        if crash
+        else None,
+    )
+    p["metadata"]["ownerReferences"] = [{"kind": "DaemonSet", "name": "dns-default"}]
+    return p
+
+
+def openshift(pods) -> Snapshot:
+    return Snapshot(
+        objects={
+            "pods": pods,
+            "deployments": [],
+            "services": [],
+            "endpointslices": [],
+            "nodes": nodes(3),
+            "events": [],
+        },
+        now=NOW,
+    )
+
+
+def test_openshift_dns_lives_in_openshift_dns_and_is_looked_at():
+    pods = [openshift_pod(f"dns-default-{s}", ready=False, crash=True) for s in "abc"]
+    (f,) = mine(openshift(pods))
+    assert f.check == "dns_pods_down" and f.severity == "broken" and f.ref == "openshift-dns/daemonset/dns-default"
+    assert "all 3" in f.title and "kubectl -n openshift-dns" in f.command
+    assert mine(openshift([openshift_pod(f"dns-default-{s}") for s in "abc"])) == []
+
+
+def test_a_cluster_where_no_dns_workload_is_recognised_is_not_checked_rather_than_fine():
+    bare = healthy(objects={"pods": [], "deployments": [], "services": [], "endpointslices": [], "daemonsets": []})
+    for fn in (dns.dns_pods_down, dns.dns_forwarding_loop, dns.dns_service_no_endpoints):
+        with pytest.raises(base.NotChecked):
+            list(fn(bare))
+    list(dns.dns_pods_down(healthy()))  # recognised: nothing raised
+    list(dns.dns_pods_down(openshift([openshift_pod("dns-default-a")])))
+
+
+def test_servfail_without_traffic_figures_is_at_most_a_soft_warning():
+    """A ratio says nothing without the traffic under it: 1 failure in 3 queries is 33%."""
+    (f,) = mine(healthy(metrics={"dns_servfail": metric(0.35)}))
+    assert f.severity == "at_risk" and "looks high" in f.title and "traffic" in f.cause
+    quiet = healthy(metrics={"dns_servfail": metric(0.35), "dns_qps": metric(0.2)})
+    assert mine(quiet) == []  # a handful of queries a minute
+    (busy,) = mine(healthy(metrics={"dns_servfail": metric(0.35), "dns_qps": metric(400)}))
+    assert busy.severity == "broken" and "35%" in busy.title
+
+
+def test_dns_error_metrics_defer_to_dns_pods_that_are_down_and_never_say_they_are_up():
+    waiting = {"reason": "CrashLoopBackOff", "message": "back-off"}
+    down = [dns_pod(ready=False, statuses=[container(False, 9, oom(), waiting)])]
+    found = mine(healthy(objects={"pods": down}, metrics={"dns_servfail": metric(0.5), "dns_qps": metric(300)}))
+    assert [f.check for f in found] == ["dns_pods_down"]
+    (f,) = mine(healthy(metrics={"dns_servfail": metric(0.5), "dns_qps": metric(300)}))
+    assert "are Ready" in f.cause
+    nothing_known = healthy(objects={"pods": [], "deployments": []}, metrics={"dns_p99": metric(2.0)})
+    (g,) = mine(nothing_known)
+    assert "pods themselves are up" not in g.cause
+
+
+def test_every_dns_finding_names_all_it_explains_its_namespaces_and_its_rank():
+    waiting = {"reason": "CrashLoopBackOff", "message": "back-off"}
+    pods = [
+        dns_pod(f"coredns-6cbb6646c9-{s}", ready=False, statuses=[container(False, 14, oom(), waiting)])
+        for s in "abcdefg"
+    ]
+    (f,) = mine(healthy(objects={"pods": pods}))
+    assert f.covers == {f"kube-system/pod/coredns-6cbb6646c9-{s}" for s in "abcdefg"}  # all seven, not the four shown
+    assert "3 more" in " ".join(f.evidence) and f.namespaces == []  # cluster-wide
+    (zero,) = mine(healthy(objects={"pods": [], "deployments": [coredns_deploy(0, 0)]}))
+    assert zero.covers == {"kube-system/deployment/coredns"}
+    ranks = {n: c.rank for n, c in base._CHECKS.items() if c.fn.__module__ == dns.__name__}
+    assert ranks["dns_pods_down"] == ranks["dns_forwarding_loop"] == ranks["dns_nodelocal_down"] == 20
+    assert {ranks[n] for n in ranks if n not in ("dns_pods_down", "dns_forwarding_loop", "dns_nodelocal_down")} == {50}
+
+
+def test_loop_and_nodelocal_findings_cover_their_pods():
+    last = {"terminated": {"reason": "Error", "exitCode": 1, "message": LOOP, "finishedAt": iso(90)}}
+    waiting = {"reason": "CrashLoopBackOff", "message": "back-off"}
+    pods = [
+        dns_pod(f"coredns-5d78c9869d-{s}", ready=False, statuses=[container(False, 6, last, waiting)]) for s in "ab"
+    ]
+    (f,) = mine(healthy(objects={"pods": pods}))
+    assert f.covers == {"kube-system/pod/coredns-5d78c9869d-a", "kube-system/pod/coredns-5d78c9869d-b"}
+    local = [local_pod("node-1"), local_pod("node-2", False, ready_since=3600), local_pod("node-3")]
+    (g,) = mine(healthy(objects={"pods": healthy().get("pods") + local}))
+    assert g.covers == {"kube-system/pod/node-local-dns-node-2"}

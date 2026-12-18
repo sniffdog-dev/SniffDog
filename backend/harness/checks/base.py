@@ -100,6 +100,7 @@ METRICS: dict[str, str] = {
                           "(kubelet_volume_stats_inodes_free / kubelet_volume_stats_inodes)",
     "dns_servfail": 'sum(rate(coredns_dns_responses_total{rcode="SERVFAIL"}[5m])) / '
                     "sum(rate(coredns_dns_responses_total[5m]))",
+    "dns_qps": "sum(rate(coredns_dns_requests_total[5m]))",
     "dns_p99": "histogram_quantile(0.99, sum by (le) (rate(coredns_dns_request_duration_seconds_bucket[5m])))",
     "api_errors": 'sum(rate(apiserver_request_total{code=~"5.."}[5m])) / sum(rate(apiserver_request_total[5m]))',
     "api_p99": 'histogram_quantile(0.99, sum by (le, verb) (rate(apiserver_request_duration_seconds_bucket'

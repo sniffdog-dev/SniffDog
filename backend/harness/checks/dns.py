@@ -11,6 +11,7 @@ from collections import Counter
 from ..casualties import ts
 from .base import (
     Finding,
+    NotChecked,
     Snapshot,
     check,
     condition,
@@ -32,6 +33,10 @@ DEFAULT_LIMIT_MI = 170  # the memory limit CoreDNS ships with: much less, and a 
 LOOP = re.compile(r"plugin/loop|Loop \(\S+ -> \S+\) detected for zone", re.I)
 CRASH_WAITING = {"CrashLoopBackOff", "Error", "RunContainerError", "CreateContainerError", "CreateContainerConfigError"}
 _DNS_NAME = re.compile(r"(rke2-)?(coredns|kube-dns)-[a-z0-9]")
+OPENSHIFT_DNS = "dns.operator.openshift.io/daemonset-dns"  # on the pods of openshift-dns (cluster-dns-operator)
+LOOP_RUN = 600  # a container that lived this long before it stopped did not crash-loop
+MIN_QPS = 1.0  # below this many queries a second a rate or a percentile is a handful of queries
+BUSY_QPS = 5.0  # an outage is only called one from a ratio when this much traffic stands under it
 
 
 # ── reading DNS objects ──────────────────────────────────────────────────────
@@ -56,15 +61,15 @@ def _live(pod: dict) -> bool:
     return status(pod).get("phase") not in ("Succeeded", "Failed") and not meta(pod).get("deletionTimestamp")
 
 
+def _is_dns_pod(p: dict) -> bool:
+    n = name(p)
+    if namespace(p) == "kube-system":
+        return _labels(p).get("k8s-app") == "kube-dns" or bool(_DNS_NAME.match(n) and "autoscaler" not in n)
+    return namespace(p) == "openshift-dns" and (OPENSHIFT_DNS in _labels(p) or n.startswith("dns-default-"))
+
+
 def _dns_pods(snap: Snapshot) -> list[dict]:
-    out = []
-    for p in snap.get("pods"):
-        if namespace(p) != "kube-system" or not _live(p):
-            continue
-        n = name(p)
-        if _labels(p).get("k8s-app") == "kube-dns" or (_DNS_NAME.match(n) and "autoscaler" not in n):
-            out.append(p)
-    return out
+    return [p for p in snap.get("pods") if _live(p) and _is_dns_pod(p)]
 
 
 def _dns_deployments(snap: Snapshot) -> list[dict]:
@@ -77,17 +82,58 @@ def _dns_deployments(snap: Snapshot) -> list[dict]:
     ]
 
 
+def _dns_services(snap: Snapshot) -> list[dict]:
+    return [
+        s
+        for s in snap.get("services")
+        if (namespace(s) == "kube-system" and (name(s) == "kube-dns" or _labels(s).get("k8s-app") == "kube-dns"))
+        or (namespace(s) == "openshift-dns" and name(s) == "dns-default")
+    ]
+
+
+def _recognised(snap: Snapshot) -> bool:
+    return bool(_dns_pods(snap) or _dns_deployments(snap) or _dns_services(snap))
+
+
+def _need_dns(snap: Snapshot) -> None:
+    """No DNS workload recognised: the checks cannot tell a healthy cluster from one whose DNS they cannot see."""
+    if not _recognised(snap):
+        raise NotChecked(
+            "no CoreDNS, kube-dns or OpenShift DNS workload was recognised (looked in kube-system and openshift-dns)"
+        )
+
+
+def _gke(snap: Snapshot) -> bool:
+    """GKE: its version string says so, and so do its nodes."""
+    return "-gke." in (snap.version or "") or any(
+        any(k.startswith("cloud.google.com/gke-") for k in _labels(n))
+        or "-gke." in str((status(n).get("nodeInfo") or {}).get("kubeletVersion") or "")
+        or name(n).startswith("gke-")
+        for n in snap.get("nodes")
+    )
+
+
+def _ref(pod: dict) -> str:
+    return f"{namespace(pod)}/pod/{name(pod)}"
+
+
 def _flavour(pods: list[dict]) -> str:
     return "kube-dns" if pods and all(name(p).startswith("kube-dns") for p in pods) else "CoreDNS"
 
 
 def _owner(pod: dict) -> str:
+    ns = namespace(pod) or "kube-system"
     for o in meta(pod).get("ownerReferences") or []:
         if o.get("kind") == "ReplicaSet" and o.get("name"):
-            return f"kube-system/deployment/{o['name'].rsplit('-', 1)[0]}"
+            return f"{ns}/deployment/{o['name'].rsplit('-', 1)[0]}"
         if o.get("kind") and o.get("name"):
-            return f"kube-system/{o['kind'].lower()}/{o['name']}"
-    return f"kube-system/pod/{name(pod)}"
+            return f"{ns}/{o['kind'].lower()}/{o['name']}"
+    return f"{ns}/pod/{name(pod)}"
+
+
+def _more(lines: list[str], limit: int) -> list[str]:
+    """The first ``limit`` lines, and how many more there are when some are cut."""
+    return lines[:limit] + ([f"{len(lines) - limit} more"] if len(lines) > limit else [])
 
 
 def _mi(quantity) -> float | None:
@@ -153,12 +199,16 @@ def _trouble(pod: dict, now: float) -> dict | None:
                 "down": False,
                 "line": f"{name(pod)}: was OOMKilled {ago}, {restarts} restart(s), memory limit {lim or 'unknown'}",
             }
-        if restarts >= 3 and finished and now - finished <= RECENT:
+        started = ts(last.get("startedAt"))
+        lived = finished - started if finished and started else None
+        # restartCount is the container's whole life (a node reboot adds one): a loop shows as short runs, lately
+        if restarts >= 3 and finished and now - finished <= RECENT and lived is not None and lived < LOOP_RUN:
             return {
                 **base,
                 "kind": "restarting",
                 "down": False,
-                "line": f"{name(pod)}: {restarts} restarts, last {ago} ({last.get('reason') or 'exited'}{code})",
+                "line": f"{name(pod)}: {restarts} restarts, the last run lasted {round(lived)}s and ended {ago} "
+                f"({last.get('reason') or 'exited'}{code})",
             }
         return None
     if st.get("phase") == "Pending" and condition(pod, "PodScheduled").get("reason") == "Unschedulable":
@@ -210,7 +260,7 @@ def _loop_blob(snap: Snapshot, pod: dict) -> str:
         for state in (cs.get("state") or {}, cs.get("lastState") or {}):
             for key in ("waiting", "terminated"):
                 parts.append(str((state.get(key) or {}).get("message") or ""))
-    for e in events_about(snap, kind="Pod", name=name(pod), namespace="kube-system"):
+    for e in events_about(snap, kind="Pod", name=name(pod), namespace=namespace(pod)):
         parts.append(str(e.get("message") or e.get("note") or ""))
     return " ".join(parts)
 
@@ -231,46 +281,14 @@ def _loops(snap: Snapshot, pods: list[dict]) -> dict[str, str]:
 # ── the checks ───────────────────────────────────────────────────────────────
 
 
-@check("dns", needs=("pods",))
+@check("dns", needs=("pods",), rank=20)
 def dns_pods_down(snap: Snapshot):
     """CoreDNS or kube-dns pods that are down, crash-looping or OOMKilled; also DNS scaled to zero or without pods.
     A pod stopped by a forwarding loop belongs to dns_forwarding_loop."""
+    _need_dns(snap)
     pods = _dns_pods(snap)
-    deploys = _dns_deployments(snap)
     if not pods:
-        for d in deploys:
-            want = spec(d).get("replicas")
-            created = ts(meta(d).get("creationTimestamp"))
-            if want is None or (created and snap.now - created < SETTLE):
-                continue
-            flavour = name(d)
-            if want == 0:
-                yield Finding(
-                    "dns_pods_down",
-                    "dns",
-                    "broken",
-                    f"kube-system/deployment/{name(d)}",
-                    f"Cluster DNS is down: the {flavour} Deployment is scaled to 0",
-                    "No DNS pod is running, so every name lookup in the cluster fails.",
-                    f"Scale the {flavour} Deployment back up (usually 2 replicas), and find out who scaled it down.",
-                    f"kubectl -n kube-system get deployment {name(d)} -o wide",
-                    [f"spec.replicas = 0, ready replicas {status(d).get('readyReplicas') or 0}"],
-                    affects=len(snap.get("pods")),
-                )
-            else:
-                yield Finding(
-                    "dns_pods_down",
-                    "dns",
-                    "broken",
-                    f"kube-system/deployment/{name(d)}",
-                    f"Cluster DNS is down: there are no DNS pods although {flavour} wants {want}",
-                    "The Deployment has no live pod, so no name lookup in the cluster is answered; likely its "
-                    "ReplicaSet cannot create pods (quota, admission webhook) or they were all evicted.",
-                    f"Look at the {flavour} ReplicaSet's events for why no pod was created.",
-                    f"kubectl -n kube-system describe deployment {name(d)}",
-                    [f"spec.replicas = {want}, ready replicas {status(d).get('readyReplicas') or 0}, 0 DNS pods exist"],
-                    affects=len(snap.get("pods")),
-                )
+        yield from _no_dns_pods(snap)
         return
     loops = _loops(snap, pods)
     troubles = {name(p): t for p in pods if (t := _trouble(p, snap.now))}
@@ -284,10 +302,11 @@ def dns_pods_down(snap: Snapshot):
     kinds = Counter(troubles[name(p)]["kind"] for p in shown)
     kind = next(iter(kinds)) if len(kinds) == 1 else "failing (" + ", ".join(kinds) + ")"
     first = name(shown[0])
+    ns = namespace(shown[0])
     lim = next((_limit(p) for p in shown if _limit(p)), "")
     low = (_mi(lim) or DEFAULT_LIMIT_MI) < DEFAULT_LIMIT_MI
+    serving = total - len(down) - len(loops)
     if down:
-        serving = total - len(down) - len(loops)
         if serving <= 0:
             severity = "broken"
             title = (
@@ -321,27 +340,27 @@ def dns_pods_down(snap: Snapshot):
     if "not ready" in kinds:
         parts.append("the pods are running but not ready, so they take no traffic; likely a readiness probe is failing")
     if "restarting" in kinds:
-        parts.append("the pod keeps restarting and is serving only between restarts")
+        parts.append("the pod keeps restarting after short runs and is serving only between restarts")
     cause = "; ".join(parts) + ("." if parts else "")
     if severity == "broken":
         cause += " While none is serving, every name lookup in the cluster fails."
-    else:
+    elif serving - len(risky) > 0 or (down and serving > 0):
         cause += " The other pods still answer, with less capacity and no spare."
     if "OOMKilled" in kinds:
         step = (
-            f"Raise the memory limit of the {_owner(shown[0]).rsplit('/', 1)[-1]} Deployment (now {lim or 'unset'}) "
+            f"Raise the memory limit of the {_owner(shown[0]).rsplit('/', 1)[-1]} workload (now {lim or 'unset'}) "
             "and find which clients flood DNS."
         )
-        command = f"kubectl -n kube-system describe pod {first}"
+        command = f"kubectl -n {ns} describe pod {first}"
     elif "unschedulable" in kinds:
         step = "Free capacity or fix the scheduling constraint named in the evidence so a DNS pod can start."
-        command = f"kubectl -n kube-system describe pod {first}"
+        command = f"kubectl -n {ns} describe pod {first}"
     else:
         step = f"Read why {first} fails and fix that."
         command = (
-            f"kubectl -n kube-system logs {first} --previous"
+            f"kubectl -n {ns} logs {first} --previous"
             if "crash-looping" in kinds
-            else f"kubectl -n kube-system describe pod {first}"
+            else f"kubectl -n {ns} describe pod {first}"
         )
     since = min((troubles[name(p)]["since"] for p in shown), default=None)
     yield Finding(
@@ -353,39 +372,91 @@ def dns_pods_down(snap: Snapshot):
         cause,
         step,
         command,
-        [troubles[name(p)]["line"] for p in shown[:4]] + ([f"{len(shown) - 4} more"] if len(shown) > 4 else []),
+        _more([troubles[name(p)]["line"] for p in shown], 4),
         since=since,
         affects=_everyone(snap, pods) if severity == "broken" else 0,
+        covers={_ref(p) for p in shown},
     )
+
+
+def _no_dns_pods(snap: Snapshot):
+    """DNS workloads that exist but have no pod: scaled to zero (on GKE a documented way to hand DNS to Cloud DNS), or
+    wanting pods and not getting them."""
+    for d in _dns_deployments(snap):
+        want = spec(d).get("replicas")
+        created = ts(meta(d).get("creationTimestamp"))
+        if want is None or (created and snap.now - created < SETTLE):
+            continue
+        flavour = name(d)
+        ref = f"kube-system/deployment/{name(d)}"
+        if want == 0 and _gke(snap):
+            yield Finding(
+                "dns_pods_down",
+                "dns",
+                "notice",
+                ref,
+                f"The {flavour} Deployment is scaled to 0: fine if Cloud DNS serves this cluster, DNS is down if not",
+                "GKE documents scaling kube-dns to zero once Cloud DNS for GKE answers the cluster's lookups; the API "
+                "cannot show which resolver the pods use, so this is only worth a look.",
+                "Confirm the cluster uses Cloud DNS for GKE; if it does not, scale kube-dns back up.",
+                f"kubectl -n kube-system get deployment {name(d)} -o wide",
+                [f"spec.replicas = 0 on a GKE cluster ({snap.version or 'GKE nodes'})"],
+                covers={ref},
+                affects=0,
+            )
+        elif want == 0:
+            yield Finding(
+                "dns_pods_down",
+                "dns",
+                "broken",
+                ref,
+                f"Cluster DNS is down: the {flavour} Deployment is scaled to 0",
+                "No DNS pod is running, so every name lookup in the cluster fails.",
+                f"Scale the {flavour} Deployment back up (usually 2 replicas), and find out who scaled it down.",
+                f"kubectl -n kube-system get deployment {name(d)} -o wide",
+                [f"spec.replicas = 0, ready replicas {status(d).get('readyReplicas') or 0}"],
+                affects=len(snap.get("pods")),
+                covers={ref},
+            )
+        else:
+            yield Finding(
+                "dns_pods_down",
+                "dns",
+                "broken",
+                ref,
+                f"Cluster DNS is down: there are no DNS pods although {flavour} wants {want}",
+                "The Deployment has no live pod, so no name lookup in the cluster is answered; likely its "
+                "ReplicaSet cannot create pods (quota, admission webhook) or they were all evicted.",
+                f"Look at the {flavour} ReplicaSet's events for why no pod was created.",
+                f"kubectl -n kube-system describe deployment {name(d)}",
+                [f"spec.replicas = {want}, ready replicas {status(d).get('readyReplicas') or 0}, 0 DNS pods exist"],
+                affects=len(snap.get("pods")),
+                covers={ref},
+            )
 
 
 @check("dns", needs=("services", "endpointslices", "pods"))
 def dns_service_no_endpoints(snap: Snapshot):
-    """The DNS Service (kube-dns) has no ready endpoints although DNS pods are meant to back it. When the pods are the
-    problem, dns_pods_down says so; this one speaks when the pods look fine or the Service selects the wrong ones."""
-    for svc in snap.get("services"):
-        labels = _labels(svc)
+    """The DNS Service (kube-dns, or dns-default on OpenShift) has no ready endpoints although DNS pods are meant to
+    back it. When the pods are the problem, dns_pods_down says so; this one speaks when the pods look fine or the
+    Service selects the wrong ones."""
+    _need_dns(snap)
+    for svc in _dns_services(snap):
         sel = spec(svc).get("selector")
-        if (
-            namespace(svc) != "kube-system"
-            or not sel
-            or (name(svc) != "kube-dns" and labels.get("k8s-app") != "kube-dns")
-            or _age(svc, snap.now) < SETTLE
-        ):
+        ns = namespace(svc)
+        if not sel or _age(svc, snap.now) < SETTLE:
             continue
         slices = [
             s
             for s in snap.get("endpointslices")
-            if namespace(s) == "kube-system" and _labels(s).get("kubernetes.io/service-name") == name(svc)
+            if namespace(s) == ns and _labels(s).get("kubernetes.io/service-name") == name(svc)
         ]
         if any((e.get("conditions") or {}).get("ready") is not False for s in slices for e in s.get("endpoints") or []):
             continue
-        backing = [
-            p for p in snap.get("pods") if namespace(p) == "kube-system" and _live(p) and selects(sel, _labels(p))
-        ]
-        ref = f"kube-system/service/{name(svc)}"
+        backing = [p for p in snap.get("pods") if namespace(p) == ns and _live(p) and selects(sel, _labels(p))]
+        ref = f"{ns}/service/{name(svc)}"
         want = ",".join(f"{k}={v}" for k, v in sel.items())
-        command = f"kubectl -n kube-system get endpointslices -l kubernetes.io/service-name={name(svc)}"
+        command = f"kubectl -n {ns} get endpointslices -l kubernetes.io/service-name={name(svc)}"
         if backing:
             if not any(ready(p) for p in backing):
                 continue  # the pods are what is wrong: dns_pods_down
@@ -403,8 +474,17 @@ def dns_service_no_endpoints(snap: Snapshot):
                 command,
                 [f"{len(backing)} pods match selector {want} and are Ready, 0 ready endpoints"],
                 affects=len(snap.get("pods")),
+                covers={_ref(p) for p in backing},
             )
         elif _dns_pods(snap):
+            carried = sorted(
+                {
+                    f"{k}={v}"
+                    for p in _dns_pods(snap)
+                    for k, v in _labels(p).items()
+                    if k.endswith("k8s-app") or k == OPENSHIFT_DNS
+                }
+            )
             yield Finding(
                 "dns_service_no_endpoints",
                 "dns",
@@ -415,19 +495,9 @@ def dns_service_no_endpoints(snap: Snapshot):
                 "every name lookup fails; likely the labels or the selector were changed.",
                 f"Make the Service selector and the DNS pods' labels agree (selector is {want}).",
                 command,
-                [
-                    f"selector {want}",
-                    "DNS pods carry "
-                    + (
-                        ", ".join(
-                            sorted(
-                                {f"{k}={v}" for p in _dns_pods(snap) for k, v in _labels(p).items() if k == "k8s-app"}
-                            )
-                        )
-                        or "no k8s-app label"
-                    ),
-                ],
+                [f"selector {want}", "DNS pods carry " + (", ".join(carried) or "no DNS label")],
                 affects=len(snap.get("pods")),
+                covers={_ref(p) for p in _dns_pods(snap)},
             )
 
 
@@ -438,11 +508,11 @@ def _ready_for(pod: dict, now: float) -> float:
 @check("dns", needs=("pods",), metrics=("pod_memory_of_limit",))
 def dns_memory_near_limit(snap: Snapshot):
     """DNS pods using over 90% of their memory limit: the next burst of queries kills them (needs Prometheus)."""
-    pods = {name(p): p for p in _dns_pods(snap)}
+    pods = {(namespace(p), name(p)): p for p in _dns_pods(snap)}
     rows = []
     for labels, v in samples(snap, "pod_memory_of_limit"):
-        p = pods.get(labels.get("pod", ""))
-        if labels.get("namespace") != "kube-system" or p is None or v < 0.9:
+        p = pods.get((labels.get("namespace", ""), labels.get("pod", "")))
+        if p is None or v < 0.9:
             continue
         t = _trouble(p, snap.now)
         if t and t["kind"] == "OOMKilled":
@@ -468,8 +538,9 @@ def dns_memory_near_limit(snap: Snapshot):
         "A burst of DNS queries (a retry storm, an application without DNS caching) grows CoreDNS's memory, "
         "so the pod is likely OOMKilled next, and the others follow because they get its traffic.",
         "Raise the DNS memory limit before it is hit, and look for the clients that send the most queries.",
-        "kubectl -n kube-system top pod -l k8s-app=kube-dns",
-        [f"{name(q)}: {round(x * 100)}% of {_limit(q, c) or _limit(q) or 'its limit'}" for x, q, c in rows[:5]],
+        f"kubectl -n {namespace(p)} top pod -l k8s-app=kube-dns",
+        _more([f"{name(q)}: {round(x * 100)}% of {_limit(q, c) or _limit(q) or 'its limit'}" for x, q, c in rows], 5),
+        covers={_ref(q) for _, q, _ in rows},
     )
 
 
@@ -498,6 +569,7 @@ def dns_single_replica(snap: Snapshot):
         f"Run at least 2 replicas of the {name(deploys[0])} Deployment, spread across nodes.",
         f"kubectl -n kube-system get deployment {name(deploys[0])}",
         [f"1 DNS pod ({name(p)} on {spec(p).get('nodeName') or 'a node'}), {n} nodes"],
+        covers={_ref(p)},
     )
 
 
@@ -507,49 +579,86 @@ def _percent(v: float) -> str:
 
 @check("dns", metrics=("dns_servfail", "dns_p99"))
 def dns_errors(snap: Snapshot):
-    """A high SERVFAIL rate or slow answers in CoreDNS's own metrics (needs Prometheus)."""
+    """A high SERVFAIL rate or slow answers in CoreDNS's own metrics (needs Prometheus). A ratio or a percentile over a
+    handful of queries means little, so with the traffic known (``dns_qps``) a quiet cluster is left alone and an
+    outage is only called one over real traffic; without it the wording is soft and the severity stops at at_risk.
+    Silent when DNS pods are down: dns_pods_down is the cause."""
+    pods = _dns_pods(snap)
+    troubles = [_trouble(p, snap.now) for p in pods]
+    if any(t and t["down"] for t in troubles) or _loops(snap, pods):
+        return
+    qps = max((v for _, v in samples(snap, "dns_qps")), default=None)
+    if qps is not None and qps < MIN_QPS:
+        return
     fail = max((v for _, v in samples(snap, "dns_servfail")), default=None)
     p99 = max((v for _, v in samples(snap, "dns_p99")), default=None)
     bad_fail = fail is not None and fail >= 0.05
     bad_slow = p99 is not None and p99 >= 1.0
     if not (bad_fail or bad_slow):
         return
-    severity = "broken" if (fail or 0) >= 0.2 or (p99 or 0) >= 4.0 else "at_risk"
+    firm = qps is not None and qps >= BUSY_QPS
+    severity = "broken" if firm and ((fail or 0) >= 0.2 or (p99 or 0) >= 4.0) else "at_risk"
     evidence = []
     if bad_fail:
         evidence.append(f"SERVFAIL: {_percent(fail)} of answers over the last 5 min")
     if bad_slow:
         evidence.append(f"p99 answer time: {p99:.1f}s over the last 5 min")
+    evidence.append(f"traffic: {qps:.0f} queries a second" if qps is not None else "traffic: not known")
+    soft = qps is None  # without the traffic under them, the numbers only look bad
     if bad_fail and bad_slow:
-        title = f"Cluster DNS is struggling: {_percent(fail)} of answers are SERVFAIL and the p99 is {p99:.1f}s"
+        title = (
+            f"Cluster DNS {'looks to be struggling' if soft else 'is struggling'}: {_percent(fail)} of answers are "
+            f"SERVFAIL and the p99 is {p99:.1f}s"
+        )
     elif bad_fail:
-        title = f"Cluster DNS is failing lookups: {_percent(fail)} of answers are SERVFAIL"
+        title = (
+            f"SERVFAIL looks high in cluster DNS: {_percent(fail)} of answers"
+            if soft
+            else f"Cluster DNS is failing lookups: {_percent(fail)} of answers are SERVFAIL"
+        )
     else:
-        title = f"Cluster DNS is slow: the slowest 1% of lookups take {p99:.1f}s or more"
+        title = (
+            f"Cluster DNS looks slow: the slowest 1% of lookups take {p99:.1f}s or more"
+            if soft
+            else f"Cluster DNS is slow: the slowest 1% of lookups take {p99:.1f}s or more"
+        )
+    cause = (
+        "CoreDNS answers SERVFAIL when its upstream resolvers do not answer, and slows down when it is "
+        "overloaded or throttled; likely one of those"
+        + (", as the DNS pods are Ready." if pods and not any(troubles) else ".")
+        + (
+            " No traffic figures were available, so a few failed lookups could look like a large share."
+            if qps is None
+            else ""
+        )
+    )
     yield Finding(
         "dns_errors",
         "dns",
         severity,
         "kube-system/service/kube-dns",
         title,
-        "CoreDNS answers SERVFAIL when its upstream resolvers do not answer, and slows down when it is "
-        "overloaded or throttled; likely one of those, as the pods themselves are up.",
+        cause,
         "Read the CoreDNS log for upstream timeouts, and test the upstream resolver from a node.",
         "kubectl -n kube-system logs -l k8s-app=kube-dns --tail=50",
         evidence,
         affects=len(snap.get("pods")) if severity == "broken" else 0,
+        covers={_ref(p) for p in pods},
     )
 
 
-@check("dns", needs=("pods",))
+@check("dns", needs=("pods",), rank=20)
 def dns_forwarding_loop(snap: Snapshot):
     """CoreDNS exits because its loop plugin found the Corefile forwarding queries back to itself."""
+    _need_dns(snap)
     pods = _dns_pods(snap)
     loops = _loops(snap, pods)
     if not loops:
         return
     serving = len(pods) - len(loops)
     first = next(iter(loops))
+    ns = namespace(next(p for p in pods if name(p) == first))
+    cm = "dns-default" if ns == "openshift-dns" else "coredns"
     yield Finding(
         "dns_forwarding_loop",
         "dns",
@@ -561,13 +670,14 @@ def dns_forwarding_loop(snap: Snapshot):
         "that the pod then uses as its upstream.",
         "Point `forward` in the coredns ConfigMap at the real upstream servers, or start kubelet with "
         "--resolv-conf pointing at the real resolv.conf, then restart CoreDNS.",
-        "kubectl -n kube-system get configmap coredns -o yaml",
-        [f"{n}: {line}" for n, line in list(loops.items())[:4]],
+        f"kubectl -n {ns} get configmap {cm} -o yaml",
+        _more([f"{n}: {line}" for n, line in loops.items()], 4),
         affects=len(snap.get("pods")) if serving <= 0 else 0,
+        covers={_ref(p) for p in pods if name(p) in loops},
     )
 
 
-@check("dns", needs=("pods", "nodes"))
+@check("dns", needs=("pods", "nodes"), rank=20)
 def dns_nodelocal_down(snap: Snapshot):
     """NodeLocal DNS pods that are down on nodes that are themselves fine: pods there lose their local resolver."""
     pods = [
@@ -595,5 +705,6 @@ def dns_nodelocal_down(snap: Snapshot):
         "pod down, their lookups likely time out until it is back.",
         "Read why the node-local-dns pod fails on these nodes and fix that.",
         f"kubectl -n kube-system describe pod {name(down[0])}",
-        [(_trouble(p, snap.now) or {}).get("line", name(p)) for p in down[:4]],
+        _more([(_trouble(p, snap.now) or {}).get("line", name(p)) for p in down], 4),
+        covers={_ref(p) for p in down},
     )
