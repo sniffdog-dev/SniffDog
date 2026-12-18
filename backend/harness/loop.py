@@ -984,7 +984,7 @@ class FixHarness:
         evidence = Evidence(s["evidence"])
         self._record(contract, outcome, evidence, detail, baselines=s.get("baselines"),
                      timeline=s.get("timeline"), rollbacks=s.get("rollbacks"), approved_by=s.get("approved_by"),
-                     causal=s.get("causal"))
+                     causal=s.get("causal"), workload_version=await self._version_after(contract))
         events = [self._verdict_event(contract, outcome, evidence, detail)]
         for hook in self.hooks:  # e.g. open a GitOps PR for a confirmed fix, or restore self-heal
             try:
@@ -1004,12 +1004,30 @@ class FixHarness:
 
     # helpers ----------------------------------------------------------------
 
+    async def _workload_version(self, namespace: str, name: str) -> str | None:
+        reader = getattr(self.executor, "workload_version", None)
+        if reader is None:
+            return None
+        try:
+            return await reader(namespace, name)
+        except Exception as exc:  # noqa: BLE001 - a missing tag must never cost a verdict or a plan
+            logger.debug("no version for %s/%s: %s", namespace, name, exc)
+            return None
+
+    async def _version_after(self, contract: FixContract) -> str | None:
+        """What the fix's workload runs once the attempt is over: the fixed version if the fix was kept."""
+        if not contract.actions:
+            return None
+        return await self._workload_version(contract.actions[0].namespace, contract.actions[0].target)
+
     def _record(self, contract, outcome, evidence, detail, *, baselines=None, timeline=None, rollbacks=None,
-                approved_by=None, causal=None) -> None:
+                approved_by=None, causal=None, workload_version=None) -> None:
         record = {"detail": detail, "baselines": baselines or {}, "timeline": timeline or [],
                   "rollbacks": rollbacks or []}
         if causal:
             record["causal"] = causal  # effect sizes and confidence bounds per metric
+        if workload_version:
+            record["workload_version"] = workload_version
         self.memory.record_outcome(contract.id, outcome, evidence, record, approved_by=approved_by)
 
     @staticmethod

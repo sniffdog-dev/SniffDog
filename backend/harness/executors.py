@@ -19,6 +19,7 @@ from typing import Callable, Protocol
 from .causal import FRESH_VS_AGED, TWO_ARM, arm_names, clone_blockers
 from .container_patch import apply_container_patch
 from .contract import AUTOMATABLE_KINDS, Action, ActionKind, FixContract
+from .workload import version_of
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,15 @@ class K8sDeploymentExecutor:
             lim = getattr(getattr(c, "resources", None), "limits", None) or {}
             limits[c.name] = lim.get("memory")
         return {"replicas": dep.spec.replicas, "memory_limits": limits}
+
+    async def workload_version(self, namespace: str, name: str) -> str | None:
+        """The version tag of what the Deployment runs now; None when it can't be read."""
+        try:
+            dep = await self._call(self._apps.read_namespaced_deployment, name, namespace)
+            return version_of(_api_dict(dep)["spec"]["template"]["spec"].get("containers") or [])
+        except Exception as exc:  # noqa: BLE001 - a missing tag must never cost a verdict or a plan
+            logger.debug("no version for %s/%s: %s", namespace, name, exc)
+            return None
 
     def _patch_body(self, action: Action, snap: dict) -> tuple[str, dict]:
         """('scale'|'deployment', body) for an action, raising ValueError when it cannot be built."""
