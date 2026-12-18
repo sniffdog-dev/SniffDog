@@ -70,6 +70,11 @@ test and fell 82.4%. Run it yourself from the Actions tab with your own model ke
 ## What it can test, and what it can't
 
 - Only Deployments that a Service routes traffic to can be tested on a copy.
+- If the problem sits in something both copies share, such as a database, one copy can affect the other and the verdict
+  can mislead. Check that kind of fix on the shared system too.
+- A verdict needs enough traffic. Quiet services often get "couldn't tell", which is not a pass.
+- Comparing with an unchanged copy is an established idea for releases (Kayenta, Flagger, Argo Rollouts). Sniffdog applies
+  it to incident fixes.
 - Image, environment, resources and restart changes can be tested. Scaling and other changes are reported as "can't test
   on a copy", and you decide how to roll them out.
 - Both test copies take a share of live traffic while the test runs. The copy with the fix serves real requests until

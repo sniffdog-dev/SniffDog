@@ -346,6 +346,15 @@ export function VerificationDoc({ path }: Page) {
           ['Anything else, such as ConfigMaps, Services, StatefulSets and DaemonSets', 'Reported as “can’t test on a copy”. You decide how to roll it out'],
         ]} />
         <p>
+          <strong>Shared dependencies.</strong> The two copies are separate, but what they call is not. If the problem
+          sits in something both use, such as a database, one copy can affect the other and the verdict can mislead in
+          either direction. Check that kind of fix on the shared system too.
+        </p>
+        <p>
+          <strong>Quiet services.</strong> A verdict needs enough traffic to tell the copies apart. A busy service can
+          get one in minutes. A quiet one often ends in “couldn’t tell”, which is not a pass.
+        </p>
+        <p>
           The original Deployment is not changed until a fix is proven and you approve it. If a fix is not proven, the
           test copies are deleted. If Sniffdog is interrupted mid-test, the next <code>sniffdog</code> command on that
           machine removes leftover test copies and rolls back an in-flight change, and says so. Until then, the

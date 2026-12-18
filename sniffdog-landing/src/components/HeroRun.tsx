@@ -15,8 +15,8 @@ type Line = { kind: 'cmd' | 'out' | 'ask' | 'run'; text: string; label?: string 
 const SESSION: Line[] = [
   { kind: 'cmd', text: 'sniffdog' },
   { kind: 'out', label: 'incident', text: 'checkout: 4.6% of requests failing since 14:02' },
-  { kind: 'out', label: 'cause', text: 'database pool exhausted (POOL_SIZE=10, 38 requests waiting)' },
-  { kind: 'out', label: 'fix', text: 'raise POOL_SIZE to 30; expect errors down at least 20% within 10 min' },
+  { kind: 'out', label: 'cause', text: 'cache fills the memory limit, so pods keep restarting (CACHE_MB=512)' },
+  { kind: 'out', label: 'fix', text: 'lower CACHE_MB to 128; expect errors down at least 20% within 10 min' },
   { kind: 'ask', text: 'Test it on a copy next to an unchanged copy? [y/N] y' },
   { kind: 'run', text: 'Both copies are taking a share of live traffic…' },
 ];

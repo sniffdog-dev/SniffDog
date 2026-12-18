@@ -36,6 +36,12 @@
     }
   ],
   "redirects": [
+    {"source": "/security", "destination": "/features#security", "permanent": false},
+    {"source": "/docs/security", "destination": "/features#security", "permanent": false},
+    {"source": "/how-it-works", "destination": "/#how", "permanent": false},
+    {"source": "/docs/how-it-works", "destination": "/docs/verification", "permanent": false},
+    {"source": "/faq", "destination": "/features#faq", "permanent": false},
+    {"source": "/changelog", "destination": "https://github.com/sniffdog-dev/SniffDog/releases", "permanent": false},
     {
       "source": "/source",
       "destination": "https://github.com/sniffdog-dev/SniffDog",

@@ -39,7 +39,7 @@ export const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'How is this different from canary deployments with Argo Rollouts or Flagger?',
-    a: 'Canary tools are built for releases. Sniffdog is built for incident fixes, such as a memory limit, an environment variable or an image rollback. It runs the fix on a copy of the workload next to an unchanged copy, and gives you a verdict. The original Deployment is not changed until the fix is proven and you approve it. The test copies do receive a share of live traffic while the test runs.',
+    a: 'Comparing a change with an unchanged copy is an established idea: Kayenta, Flagger and Argo Rollouts do it for releases. Sniffdog is built for incident fixes, such as a memory limit, an environment variable or an image rollback. It runs the fix on a copy of the workload next to an unchanged copy, and gives you a verdict. The original Deployment is not changed until the fix is proven and you approve it. The test copies do receive a share of live traffic while the test runs.',
   },
   {
     q: 'Does Sniffdog change my cluster without approval?',
