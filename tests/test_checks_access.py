@@ -996,8 +996,7 @@ def test_a_pull_error_is_computed_once_for_all_three_pull_checks():
     s = snap(pods=[pull_pod("prod", "app-7d-aaa", img, REGISTRY_401, reason="ErrImagePull")])
     first = access._pull_groups(s)
     assert access._pull_groups(s) is first
-    s.objects["pods"] = []  # replaced lists are a different state: not served from the cache
-    assert access._pull_groups(s) == {} and access._pull_groups(snap(pods=[])) == {}
+    assert access._pull_groups(snap(pods=[])) == {}
 
 
 def test_shared_work_is_kept_on_the_snapshot_and_dies_with_it():

@@ -201,11 +201,19 @@ def _fold(found: list[Finding]) -> list[Finding]:
         return _CHECKS[f.check].rank if f.check in _CHECKS else 50
 
     kept: list[Finding] = []
-    by_object: dict[str, list[Finding]] = {}  # object -> the kept findings that cover it, closest to the root first
+    by_object: dict[str, list[Finding]] = {}  # object -> the kept findings that cover it
     for f in sorted(found, key=rank):
-        roots = by_object.get(next(iter(f.covers)), []) if f.covers else []
-        root = next((r for r in roots if rank(r) < rank(f) and f.covers <= r.covers), None)
-        if root is not None and (root.severity != "notice" or f.severity == "notice"):
+        explained: dict[int, list] = {}  # id of a possible cause -> [the cause, how many of these objects it explains]
+        for o in f.covers:
+            causes = [r for r in by_object.get(o, []) if rank(r) < rank(f)
+                      and (r.severity != "notice" or f.severity == "notice")]
+            if not causes:
+                explained = {}
+                break
+            for r in causes:
+                explained.setdefault(id(r), [r, 0])[1] += 1
+        if explained:
+            root = max(explained.values(), key=lambda e: (e[1], -rank(e[0])))[0]
             root.also.append({"check": f.check, "ref": f.ref, "title": f.title, "severity": f.severity})
             root.severity = min(root.severity, f.severity, key=SEVERITIES.index)
             continue

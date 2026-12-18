@@ -218,3 +218,18 @@ def test_version_skew_is_not_checked_without_a_version():
     assert "version" in base.all_checks()["node_version_skew"].needs
     r = run(Snapshot(objects={k: [] for k in base.RESOURCES}), only=["nodes"])
     assert {"check": "node_version_skew", "area": "nodes", "why": "version: not read"} in r.not_checked
+
+
+def test_two_causes_can_explain_a_finding_together(checks):
+    @check("scheduling", rank=30)
+    def causes(snap):
+        return [finding(check="causes", ref="one", covers={"a/pod/1"}), finding(check="causes", ref="two", covers={"a/pod/2", "a/pod/3"})]
+
+    @check("rollouts", rank=70)
+    def stuck(snap):
+        return [finding(check="stuck", ref="web", covers={"a/pod/1", "a/pod/2", "a/pod/3"}),
+                finding(check="stuck", ref="api", covers={"a/pod/1", "a/pod/9"})]
+
+    found = run(Snapshot()).findings
+    assert sorted(f.ref for f in found) == ["api", "one", "two"]
+    assert [a["ref"] for f in found if f.ref == "two" for a in f.also] == ["web"]  # under the one that explains most
