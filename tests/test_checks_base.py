@@ -103,3 +103,17 @@ def test_a_check_that_lives_on_metrics_says_when_there_are_none(checks):
     assert run(Snapshot(metrics={"node_conntrack": []})).checked == {"network": 1}
     with pytest.raises(ValueError):
         check("network", metrics=("weather",))
+
+
+def test_every_check_that_only_reads_metrics_says_so():
+    """Without Prometheus these must count as not checked. A check with neither needs nor metrics can't say it was blind."""
+    assert [c.name for c in base.all_checks().values() if not c.needs and not c.metrics] == []
+
+
+def test_a_check_can_need_the_api_servers_own_health(checks):
+    @check("control_plane", needs=("health",))
+    def healthz(snap):
+        return []
+
+    assert run(Snapshot()).not_checked == [{"check": "healthz", "area": "control_plane", "why": "health: not read"}]
+    assert run(Snapshot(health={"ping": "ok"})).checked == {"control_plane": 1}

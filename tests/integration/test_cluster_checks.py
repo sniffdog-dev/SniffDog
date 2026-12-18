@@ -140,6 +140,9 @@ def test_the_checks_on_a_real_cluster():
 
     # a check may give a new object a few minutes before it calls it stuck
     end = wait_for(all_named, 660, lambda: f"not named: {waiting}")
+    print(f"{len(end['findings'])} findings for {len(FAULTS)} faults:")
+    for f in end["findings"]:
+        print(f"  {f['severity']} {f['area']}/{f['check']} {f['ref']}: {f['title']} | {f['cause'][:160]}")
     for ns in quiet:
         assert not [f for f in serious(end) if ns in json.dumps(f)], f"{ns} is healthy"
     kubectl("delete", "validatingwebhookconfiguration", "dead-policy")

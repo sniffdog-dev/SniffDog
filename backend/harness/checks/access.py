@@ -741,7 +741,7 @@ def _bundles(snap: Snapshot):
             yield f"apiservice/{name(a)}", spec(a)["caBundle"]
 
 
-@check(AREA)
+@check("access", needs=("validatingwebhookconfigurations", "mutatingwebhookconfigurations", "apiservices"))
 def ca_bundle_expiring(snap: Snapshot):
     """Webhooks and aggregated APIs whose CA has expired or will soon. A bundle that still holds one good CA is a
     rotation in progress and is fine."""
@@ -838,7 +838,7 @@ def _x509_kind(text: str) -> str:
     return "other"
 
 
-@check(AREA)
+@check("access", needs=("events",))
 def x509_errors(snap: Snapshot):
     """x509 errors in recent events or in the API server's own health output, grouped by what they mean."""
     groups: dict[str, list[tuple[str, str]]] = {}

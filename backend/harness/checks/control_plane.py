@@ -442,7 +442,7 @@ HEALTH_MEANING = {
 }
 
 
-@check(AREA)
+@check(AREA, needs=("health",))
 def apiserver_health_failing(snap: Snapshot):
     """Entries of /readyz that are not ok."""
     failing = {
@@ -855,7 +855,7 @@ def namespace_stuck_terminating(snap: Snapshot):
 # ── event storms ─────────────────────────────────────────────────────────────
 
 
-@check(AREA)
+@check(AREA, needs=("events",))
 def event_storm(snap: Snapshot):
     """One object writing most of the cluster's events, fast: each distinct event is an object in etcd."""
     total = 0

@@ -141,9 +141,9 @@ _CHECKS: dict[str, _Check] = {}
 
 
 def check(area: str, *, needs: tuple[str, ...] = (), metrics: tuple[str, ...] = ()):
-    """Register a check. ``needs``: the RESOURCES keys it cannot work without. ``metrics``: for a check that lives on
+    """Register a check. ``needs``: the RESOURCES keys (or "health") it cannot work without. ``metrics``: for a check that lives on
     metrics alone, the METRICS it reads, of which one is enough. Without them it is "not checked", never fine."""
-    unknown = [n for n in needs if n not in RESOURCES] + [m for m in metrics if m not in METRICS]
+    unknown = [n for n in needs if n not in RESOURCES and n != "health"] + [m for m in metrics if m not in METRICS]
     if area not in AREAS or unknown:
         raise ValueError(f"unknown area, resource or metric: {area}, {unknown}")
 
@@ -174,7 +174,7 @@ def run(snap: Snapshot, only: Iterable[str] | None = None) -> Report:
     for c in all_checks().values():
         if wanted is not None and c.area not in wanted:
             continue
-        unread = [n for n in c.needs if n not in snap.objects]
+        unread = [n for n in c.needs if (not snap.health if n == "health" else n not in snap.objects)]
         if unread:
             skipped.append({"check": c.name, "area": c.area,
                             "why": "; ".join(f"{n}: {snap.missing.get(n, 'not read')}" for n in unread)})
