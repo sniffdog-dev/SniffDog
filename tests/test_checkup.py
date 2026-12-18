@@ -175,3 +175,12 @@ def test_an_agent_can_ask_about_one_area(monkeypatch):
     assert len(look.check_cluster("dns")["findings"]) == 1 and look.check_cluster("nodes")["findings"] == []
     with pytest.raises(ValueError, match="no area"):
         look.check_cluster("weather")
+
+
+def test_what_needs_prometheus_is_said_apart():
+    from backend.harness.checks.base import NO_METRICS
+
+    r = Report([], {"dns": 4}, [{"check": "a", "area": "network", "why": NO_METRICS},
+                                {"check": "b", "area": "dns", "why": NO_METRICS}])
+    out = _shown(r)
+    assert "2 more need Prometheus" in out and "not checked: " not in out

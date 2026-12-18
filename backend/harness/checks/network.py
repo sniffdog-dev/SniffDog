@@ -1,0 +1,1001 @@
+"""Cluster networking: Services and what backs them, Ingress and Gateway API, the pod network (CNI, kube-proxy), pod
+sandboxes, conntrack, NetworkPolicy and LoadBalancers.
+
+Most of these leave a plain mark in the API (a selector that matches nothing, a backend that does not exist). Where the
+API cannot prove a fault (a numeric targetPort, a NetworkPolicy the CNI may not enforce) the check says "likely" and
+stays silent unless several facts agree.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter, defaultdict
+
+from ..casualties import ts
+from .base import (
+    Finding,
+    Snapshot,
+    check,
+    condition,
+    events_about,
+    meta,
+    name,
+    namespace,
+    ready,
+    samples,
+    selects,
+    spec,
+    status,
+)
+
+SETTLE = 300  # seconds a new object gets before it is called stuck
+LB_WAIT = 600  # a cloud load balancer takes a few minutes; past this, an error event means it failed
+LB_SILENT = 1800  # a pending LoadBalancer without any event this long likely has nothing provisioning it
+CONNTRACK_WARN, CONNTRACK_FULL = 0.8, 0.95
+SANDBOX_REASONS = ("FailedCreatePodSandBox", "FailedCreatePodSandbox")
+LB_FAIL_REASONS = ("SyncLoadBalancerFailed", "FailedBuildModel", "FailedDeployModel", "AllocationFailed")
+# The pod network and Service proxy DaemonSets, by name: a pod of one that is not ready breaks pods on its node
+NETWORK_DS = re.compile(
+    r"(rke2-)?(kube-proxy|aws-node|calico-node|cilium|kube-flannel(-ds.*)?|weave-net|antrea-agent|canal"
+    r"|kube-router|kindnet|azure-cns|ovnkube-node)"
+)
+NETWORK_NS = {"kube-system", "kube-flannel", "calico-system", "flannel", "cilium", "weave", "antrea", "kube-router"}
+ENFORCES = re.compile(r"(rke2-)?(calico-node|cilium|canal|weave-net|antrea-agent|kube-router|ovnkube-node|azure-npm)")
+OWN_POLICY_CRDS = re.compile(
+    r"(rke2-)?(calico-node|cilium|canal|antrea-agent|ovnkube-node)"
+)  # also allow by their own CRDs
+SIDECARS = {"istio-proxy", "istio-init", "linkerd-proxy", "linkerd-init", "queue-proxy"}
+SIDE_PORT = re.compile(
+    r"metric|prom|stat|health|debug|admin|pprof|jmx|probe", re.I
+)  # undeclared extra ports are normal here
+
+
+# ── reading objects ──────────────────────────────────────────────────────────
+
+
+def _short(text, n: int = 200) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _age(o: dict, now: float) -> float:
+    """Seconds since creation; 0 when unknown, so an object without a date is never called stuck."""
+    return max(0.0, now - (ts(meta(o).get("creationTimestamp")) or now))
+
+
+def _labels(o: dict) -> dict:
+    return meta(o).get("labels") or {}
+
+
+def _key(o: dict) -> tuple[str, str]:
+    return namespace(o), name(o)
+
+
+def _ref(o: dict, kind: str) -> str:
+    return f"{namespace(o)}/{kind}/{name(o)}"
+
+
+def _terminal(pod: dict) -> bool:
+    return status(pod).get("phase") in ("Succeeded", "Failed")
+
+
+def _leaving(pod: dict) -> bool:
+    return bool(meta(pod).get("deletionTimestamp"))
+
+
+def _ready_at(pod: dict, now: float) -> float:
+    """When the pod last changed readiness, else when it was created, else now (unknown means young)."""
+    return ts(condition(pod, "Ready").get("lastTransitionTime")) or ts(meta(pod).get("creationTimestamp")) or now
+
+
+def _settled(pod: dict, now: float) -> bool:
+    return _age(pod, now) >= SETTLE and now - _ready_at(pod, now) >= SETTLE
+
+
+def _pods_by_ns(snap: Snapshot) -> dict[str, list[dict]]:
+    out = defaultdict(list)
+    for p in snap.get("pods"):
+        if not _terminal(p):
+            out[namespace(p)].append(p)
+    return out
+
+
+def _is_dns_service(svc: dict) -> bool:
+    return namespace(svc) == "kube-system" and (name(svc) == "kube-dns" or _labels(svc).get("k8s-app") == "kube-dns")
+
+
+def _plain(svc: dict, now: float) -> bool:
+    """A Service that is meant to have pods behind it: a selector, not headless, not ExternalName, not brand new, and
+    not the DNS Service (the dns checks own that)."""
+    sp = spec(svc)
+    return (
+        bool(sp.get("selector"))
+        and sp.get("type") != "ExternalName"
+        and sp.get("clusterIP") != "None"
+        and not _is_dns_service(svc)
+        and _age(svc, now) >= SETTLE
+    )
+
+
+def _templates(snap: Snapshot) -> list[tuple[str, str, str, dict, int | None]]:
+    """(namespace, kind, name, pod-template labels, replicas) of every workload that makes pods."""
+    out = []
+    for key, kind in (
+        ("deployments", "Deployment"),
+        ("statefulsets", "StatefulSet"),
+        ("daemonsets", "DaemonSet"),
+        ("replicasets", "ReplicaSet"),
+        ("jobs", "Job"),
+        ("cronjobs", "CronJob"),
+    ):
+        for w in snap.get(key):
+            tpl = (
+                spec(w).get("template") or ((spec(w).get("jobTemplate") or {}).get("spec") or {}).get("template") or {}
+            )
+            out.append(
+                (namespace(w), kind, name(w), (tpl.get("metadata") or {}).get("labels") or {}, spec(w).get("replicas"))
+            )
+    return out
+
+
+def _ingress_backends(ing: dict):
+    """(service, port number, port name, host, path) of every Service backend of an Ingress. Resource backends and
+    ALB's `use-annotation` actions are not Service backends and are left out."""
+    sp = spec(ing)
+    found = []
+    for b, host, path in [((sp.get("defaultBackend") or {}), "", "(default)")] + [
+        ((p.get("backend") or {}), r.get("host") or "", p.get("path") or "/")
+        for r in sp.get("rules") or []
+        for p in (r.get("http") or {}).get("paths") or []
+    ]:
+        s = b.get("service") or {}
+        port = s.get("port") or {}
+        if s.get("name") and port.get("name") != "use-annotation":
+            found.append((s["name"], port.get("number"), port.get("name"), host, path))
+    return found
+
+
+def _route_backends(route: dict):
+    ns = namespace(route)
+    for r in spec(route).get("rules") or []:
+        for b in r.get("backendRefs") or []:
+            if b.get("name") and b.get("kind", "Service") == "Service":
+                yield b.get("namespace") or ns, b["name"]
+
+
+def _exposed(snap: Snapshot) -> set[tuple[str, str]]:
+    """Services that something outside them relies on: an Ingress or route backend, a LoadBalancer or NodePort."""
+    out = {(namespace(i), b[0]) for i in snap.get("ingresses") for b in _ingress_backends(i)}
+    out |= set(b for r in snap.get("httproutes") for b in _route_backends(r))
+    out |= {_key(s) for s in snap.get("services") if spec(s).get("type") in ("LoadBalancer", "NodePort")}
+    return out
+
+
+def _node_state(snap: Snapshot) -> dict[str, str]:
+    return {name(n): condition(n, "Ready").get("status") or "" for n in snap.get("nodes")}
+
+
+def _why(snap: Snapshot, pod: dict, nodes: dict[str, str]) -> tuple[str, str]:
+    """(short label, one-line detail) for a pod that is not ready."""
+    st = status(pod)
+    css = st.get("containerStatuses") or []
+    restarts = sum(int(cs.get("restartCount") or 0) for cs in css)
+    waiting = next((w for cs in css if (w := (cs.get("state") or {}).get("waiting")) and w.get("reason")), {})
+    last = next(
+        ((cs.get("lastState") or {}).get("terminated") for cs in css if (cs.get("lastState") or {}).get("terminated")),
+        {},
+    )
+    tail = (f", {restarts} restarts" if restarts else "") + (
+        f", last {last.get('reason') or 'exit'}"
+        + (f" (exit code {last['exitCode']})" if last.get("exitCode") is not None else "")
+        if last
+        else ""
+    )
+    node = spec(pod).get("nodeName") or ""
+    if st.get("phase") == "Pending" and condition(pod, "PodScheduled").get("reason") == "Unschedulable":
+        msg = condition(pod, "PodScheduled").get("message")
+        return "unschedulable", f"{name(pod)}: unschedulable: {_short(msg, 140)}"
+    if waiting:
+        label = "stuck in ContainerCreating" if waiting["reason"] == "ContainerCreating" else waiting["reason"]
+        return label, f"{name(pod)}: {waiting['reason']}{tail}" + (
+            f": {_short(waiting.get('message'), 100)}" if waiting.get("message") else ""
+        )
+    if node and nodes.get(node, "True") != "True":
+        return "on a node that is not Ready", f"{name(pod)}: its node {node} is not Ready"
+    for e in events_about(snap, kind="Pod", name=name(pod), namespace=namespace(pod), reasons=["Unhealthy"]):
+        if "probe failed" in str(e.get("message") or ""):
+            return "failing its readiness probe", f"{name(pod)}: {_short(e.get('message'), 160)}"
+    return "not ready", f"{name(pod)}: running but not ready{tail}"
+
+
+def _sandbox_class(message: str) -> str:
+    m = message.lower()
+    if re.search(r"failed to assign an? ip|no ip addresses available|failed to allocate for range|ipam", m):
+        return "ip"
+    if re.search(r"failed to get sandbox image|pause image|pause:\d", m):
+        return "image"
+    if re.search(
+        r"network plugin is not ready|cni plugin not initialized|cni config uninitialized|no networks found|"
+        r"failed to find plugin|connection refused|failed \(add\)",
+        m,
+    ):
+        return "cni"
+    return "other"
+
+
+def _sandbox_victims(snap: Snapshot) -> list[dict]:
+    """Pods that have been Pending in ContainerCreating for a while with a recent FailedCreatePodSandBox event."""
+    out = []
+    for p in snap.get("pods"):
+        st = status(p)
+        if (
+            st.get("phase") != "Pending"
+            or _terminal(p)
+            or _leaving(p)
+            or not spec(p).get("nodeName")
+            or _age(p, snap.now) < SETTLE
+        ):
+            continue
+        if any(
+            ((cs.get("state") or {}).get("waiting") or {}).get("reason")
+            not in (None, "ContainerCreating", "PodInitializing")
+            for cs in st.get("containerStatuses") or []
+        ):
+            continue
+        evs = events_about(snap, kind="Pod", name=name(p), namespace=namespace(p), reasons=SANDBOX_REASONS, within=1800)
+        if evs:
+            msg = str(evs[0].get("message") or evs[0].get("note") or "")
+            out.append({"pod": p, "cls": _sandbox_class(msg), "message": msg, "node": spec(p).get("nodeName")})
+    return out
+
+
+def _closest(selector: dict, candidates: list[tuple[str, dict]]) -> str:
+    """The workload or pod whose labels are nearest to a selector that matches nothing, as one sentence, or ''."""
+    best, score = None, 0
+    for who, labels in candidates:
+        s = sum(2 for k, v in selector.items() if labels.get(k) == v) + sum(
+            1 for k in selector if k in labels and labels[k] != selector[k]
+        )
+        if s > score:
+            best, score = (who, labels), s
+    if not best:
+        return ""
+    who, labels = best
+    diff = [
+        f"{k}={labels[k]} (selector says {k}={v})" if k in labels else f"no {k} label (selector says {k}={v})"
+        for k, v in selector.items()
+        if labels.get(k) != v
+    ]
+    return f"closest: {who} has " + "; ".join(diff[:2]) if diff else ""
+
+
+def _sel(selector: dict) -> str:
+    return ",".join(f"{k}={v}" for k, v in selector.items())
+
+
+# ── Services and their pods ──────────────────────────────────────────────────
+
+
+@check("network", needs=("services", "pods", "deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs"))
+def service_selects_no_pods(snap: Snapshot):
+    """A Service whose selector matches no pod and no workload's pod template: nothing can ever back it. A workload
+    scaled to zero, or one whose pods have not appeared yet, is normal and is not reported."""
+    pods = _pods_by_ns(snap)
+    temps = _templates(snap)
+    exposed = _exposed(snap)
+    bad = []
+    for svc in snap.get("services"):
+        if not _plain(svc, snap.now) or meta(svc).get("ownerReferences"):
+            continue  # an operator-owned Service (Argo Rollouts, KubeVirt) lives and dies with the pods it creates
+        sel, ns = spec(svc).get("selector"), namespace(svc)
+        if any(selects(sel, _labels(p)) for p in pods[ns]) or any(t[0] == ns and selects(sel, t[3]) for t in temps):
+            continue
+        near = _closest(
+            sel,
+            [(f"pod {name(p)}", _labels(p)) for p in pods[ns]]
+            + [(f"{t[1]} {t[2]}", t[3]) for t in temps if t[0] == ns],
+        )
+        bad.append((svc, sel, near, _key(svc) in exposed))
+    if not bad:
+        return
+    cause = (
+        "No pod in the namespace carries these labels, and no workload's pod template does either, so the Service has "
+        "no endpoints and callers are refused; likely a typo in the selector or in the workload's labels."
+    )
+    command = "kubectl -n {ns} get pods --show-labels"
+    if len(bad) > 3:
+        used = sum(1 for b in bad if b[3])
+        yield Finding(
+            "service_selects_no_pods",
+            "network",
+            "broken" if used else "at_risk",
+            "services/no-pods",
+            f"{len(bad)} Services select no pods: {', '.join(f'{namespace(b[0])}/{name(b[0])}' for b in bad[:3])}…",
+            cause,
+            "Fix each selector (or the labels of its workload) so they agree; start with the exposed ones.",
+            command.format(ns=namespace(bad[0][0])),
+            [f"{namespace(b[0])}/{name(b[0])}: selector {_sel(b[1])}" for b in bad[:5]],
+            affects=len(bad),
+        )
+        return
+    for svc, sel, near, used in bad:
+        yield Finding(
+            "service_selects_no_pods",
+            "network",
+            "broken" if used else "at_risk",
+            _ref(svc, "service"),
+            f"Service {namespace(svc)}/{name(svc)} selects no pods (selector {_sel(sel)})",
+            cause,
+            "Make the selector match the labels of the pods it should serve (or the workload's pod labels).",
+            command.format(ns=namespace(svc)),
+            [f"selector {_sel(sel)}: 0 pods and no workload template match"] + ([near] if near else []),
+        )
+
+
+@check("network", needs=("services", "pods"))
+def service_pods_not_ready(snap: Snapshot):
+    """A Service whose pods exist but none is Ready for several minutes. Pods leaving, young pods, and pods already
+    explained by a sandbox failure are not counted. One finding per set of pods, however many Services share them."""
+    pods = _pods_by_ns(snap)
+    nodes = _node_state(snap)
+    victims = {_key(v["pod"]) for v in _sandbox_victims(snap)}
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for svc in snap.get("services"):
+        if not _plain(svc, snap.now) or spec(svc).get("publishNotReadyAddresses"):
+            continue
+        backing = [p for p in pods[namespace(svc)] if selects(spec(svc)["selector"], _labels(p))]
+        live = [p for p in backing if not _leaving(p)]
+        if not backing or not live or any(ready(p) for p in backing) or not all(_settled(p, snap.now) for p in live):
+            continue
+        if all(_key(p) in victims for p in live):
+            continue  # pods_stuck_creating_sandbox says why
+        groups[(namespace(svc), tuple(sorted(name(p) for p in live)))].append(svc)
+    for (ns, names), svcs in groups.items():
+        live = [p for p in pods[ns] if name(p) in names]
+        why = [_why(snap, p, nodes) for p in live]
+        kinds = Counter(w[0] for w in why)
+        label = next(iter(kinds)) if len(kinds) == 1 else "not ready (" + ", ".join(kinds) + ")"
+        top = kinds.most_common(1)[0][0]
+        first = svcs[0]
+        n = len(live)
+        detail = {
+            "CrashLoopBackOff": "the containers keep crashing, so the Service has no one to send to",
+            "ImagePullBackOff": "the image cannot be pulled",
+            "ErrImagePull": "the image cannot be pulled",
+            "unschedulable": "the scheduler cannot place them",
+            "stuck in ContainerCreating": "they cannot start",
+            "failing its readiness probe": "they run but fail their readiness probe",
+            "on a node that is not Ready": "their node is not Ready",
+        }.get(top, "they are not passing readiness")
+        evidence = (
+            [f"Services sharing these pods: {', '.join(f'{namespace(s)}/{name(s)}' for s in svcs[:4])}"]
+            if len(svcs) > 1
+            else []
+        ) + [w[1] for w in why[:4]]
+        step = (
+            "Read why the pods fail and fix that: the Service has no endpoints until one is Ready."
+            if top != "unschedulable"
+            else "Free capacity or fix the scheduling constraint so a pod can start."
+        )
+        command = (
+            f"kubectl -n {ns} logs {names[0]} --previous"
+            if top == "CrashLoopBackOff"
+            else f"kubectl -n {ns} describe pod {names[0]}"
+        )
+        yield Finding(
+            "service_pods_not_ready",
+            "network",
+            "broken",
+            _ref(first, "service"),
+            f"Service {ns}/{name(first)} has no ready pods: "
+            + (f"its only pod is {label}" if n == 1 else f"all {n} are {label}"),
+            f"The pods exist but none is Ready, so the Service has no endpoints and callers get errors: {detail}.",
+            step,
+            command,
+            evidence[:5],
+            since=min(_ready_at(p, snap.now) for p in live),
+            affects=len(svcs),
+        )
+
+
+def _declared(pod: dict) -> tuple[set[int], set[str]]:
+    """(port numbers, port names) declared by the pod's containers, leaving out mesh sidecars."""
+    nums, names = set(), set()
+    for c in (spec(pod).get("containers") or []) + (spec(pod).get("initContainers") or []):
+        if c.get("name") in SIDECARS:
+            continue
+        for p in c.get("ports") or []:
+            if p.get("containerPort") is not None:
+                nums.add(int(p["containerPort"]))
+            if p.get("name"):
+                names.add(p["name"])
+    return nums, names
+
+
+def _probe_ports(pod: dict) -> set[int]:
+    out = set()
+    for c in spec(pod).get("containers") or []:
+        for probe in ("readinessProbe", "livenessProbe", "startupProbe"):
+            pr = c.get(probe) or {}
+            for kind in ("httpGet", "tcpSocket", "grpc"):
+                port = (pr.get(kind) or {}).get("port")
+                if isinstance(port, int):
+                    out.add(port)
+    return out
+
+
+@check("network", needs=("services", "pods"))
+def service_target_port_unmatched(snap: Snapshot):
+    """A Service port whose targetPort no container of its pods declares. A named port that no pod declares can never
+    get an endpoint. A numeric one is only reported when everything points one way (containerPort is optional)."""
+    pods = _pods_by_ns(snap)
+    bad = []
+    for svc in snap.get("services"):
+        if not _plain(svc, snap.now):
+            continue
+        backing = [p for p in pods[namespace(svc)] if selects(spec(svc)["selector"], _labels(p)) and not _leaving(p)]
+        ports = spec(svc).get("ports") or []
+        if not backing:
+            continue
+        decl = [_declared(p) for p in backing]
+        named, numeric = [], []
+        for sp in ports:
+            target = sp.get("targetPort", sp.get("port"))
+            if isinstance(target, str) and not target.isdigit():
+                if all(target not in d[1] for d in decl):
+                    named.append((sp.get("port"), target))
+                continue
+            if target is None or len(ports) != 1:
+                continue
+            target = int(target)
+            every = {n for d in decl for n in d[0]}
+            if (
+                all(d[0] for d in decl)
+                and len(every) == 1
+                and target not in every
+                and all(target not in _probe_ports(p) for p in backing)
+                and all(ready(p) for p in backing)
+                and not SIDE_PORT.search(f"{name(svc)} {sp.get('name') or ''}")
+            ):
+                numeric.append((sp.get("port"), target, every))
+        if named or numeric:
+            bad.append((svc, named, numeric, decl))
+    for svc, named, numeric, decl in bad[:3]:
+        names = sorted({n for d in decl for n in d[1]})
+        if named:
+            port, target = named[0]
+            yield Finding(
+                "service_target_port_unmatched",
+                "network",
+                "broken",
+                _ref(svc, "service"),
+                f"Service {namespace(svc)}/{name(svc)} sends port {port} to container port '{target}', "
+                "which no pod declares",
+                "A named targetPort is looked up in each pod's declared container ports; none has it, so the "
+                "Service has no endpoints for this port and every call fails.",
+                f"Name the container port '{target}' in the workload, or point the Service at a port that exists.",
+                f"kubectl -n {namespace(svc)} get pods -l {_sel(spec(svc)['selector'])} --show-labels",
+                [
+                    f"Service port {port} -> targetPort '{target}'",
+                    f"pods declare named ports: {', '.join(names) or 'none'}",
+                ],
+            )
+        else:
+            port, target, every = numeric[0]
+            yield Finding(
+                "service_target_port_unmatched",
+                "network",
+                "at_risk",
+                _ref(svc, "service"),
+                f"Service {namespace(svc)}/{name(svc)} sends port {port} to {target}, "
+                f"but its pods declare only {sorted(every)[0]}",
+                f"The Service likely sends to the wrong port: the pods declare one port ({sorted(every)[0]}), "
+                f"no probe uses {target}, and the Service sends to {target}. containerPort is optional, so this is "
+                "inferred, not proven.",
+                f"Check which port the app listens on, then set targetPort ({target} now) to it.",
+                f"kubectl -n {namespace(svc)} get svc {name(svc)} -o yaml",
+                [f"Service port {port} -> targetPort {target}", f"container ports declared: {sorted(every)[0]}"],
+            )
+
+
+# ── Ingress, IngressClass, Gateway API ───────────────────────────────────────
+
+
+@check("network", needs=("ingresses", "services"))
+def ingress_backend_missing(snap: Snapshot):
+    """Ingress backends that name a Service that does not exist, or a port the Service does not have."""
+    services = {_key(s): s for s in snap.get("services")}
+    groups: dict[tuple, list[str]] = defaultdict(list)
+    for ing in snap.get("ingresses"):
+        if _age(ing, snap.now) < SETTLE:
+            continue
+        for svc_name, number, pname, host, path in _ingress_backends(ing):
+            s = services.get((namespace(ing), svc_name))
+            port = number if number is not None else pname
+            where = f"{namespace(ing)}/{name(ing)}: {host or '*'}{path} -> {svc_name}:{port}"
+            if s is None:
+                groups[(namespace(ing), svc_name, None)].append(where)
+            elif spec(s).get("type") != "ExternalName" and port is not None:
+                have = spec(s).get("ports") or []
+                if not any(sp.get("port") == number or (pname and sp.get("name") == pname) for sp in have):
+                    groups[(namespace(ing), svc_name, port)].append(where)
+    for (ns, svc_name, port), wheres in list(groups.items())[:5]:
+        n = len({w.split(":")[0] for w in wheres})
+        who = f"{n} Ingresses" if n > 1 else f"Ingress {wheres[0].split(':')[0]}"
+        if port is None:
+            title = f"{who} {'point' if n > 1 else 'points'} at Service {ns}/{svc_name}, which does not exist"
+            cause = "The Ingress controller has no backend for these routes, so requests get a 503 or 404."
+            step = f"Create Service {svc_name} in {ns}, or change the Ingress backend to the Service that exists."
+            evidence = wheres[:4]
+        else:
+            have = (
+                ", ".join(
+                    str(sp.get("name") or sp.get("port")) for sp in spec(services[(ns, svc_name)]).get("ports") or []
+                )
+                or "none"
+            )
+            title = (
+                f"{who} {'ask' if n > 1 else 'asks'} for port {port} of Service {ns}/{svc_name}, which has no such port"
+            )
+            cause = "The Ingress backend names a port the Service does not expose, so the controller has no target."
+            step = f"Use one of the Service's ports ({have}) in the Ingress, or add the port to the Service."
+            evidence = wheres[:3] + [f"Service {svc_name} has ports: {have}"]
+        yield Finding(
+            "ingress_backend_missing",
+            "network",
+            "broken",
+            f"{ns}/service/{svc_name}",
+            title,
+            cause,
+            step,
+            f"kubectl -n {ns} get ingress,svc",
+            evidence[:5],
+            affects=n,
+        )
+
+
+@check("network", needs=("ingresses", "ingressclasses"))
+def ingress_class_missing(snap: Snapshot):
+    """An Ingress whose ingressClassName names an IngressClass that does not exist: no controller serves it."""
+    have = {name(c) for c in snap.get("ingressclasses")}
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for ing in snap.get("ingresses"):
+        cls = spec(ing).get("ingressClassName")
+        legacy = (meta(ing).get("annotations") or {}).get("kubernetes.io/ingress.class")
+        if not cls or cls in have or legacy or cls in ("gce", "gce-internal") or _age(ing, snap.now) < SETTLE:
+            continue
+        groups[cls].append(ing)
+    for cls, ings in groups.items():
+        n = len(ings)
+        first = ings[0]
+        yield Finding(
+            "ingress_class_missing",
+            "network",
+            "broken",
+            f"ingressclass/{cls}",
+            (
+                f"Ingress {namespace(first)}/{name(first)} asks for IngressClass '{cls}', which does not exist"
+                if n == 1
+                else f"{n} Ingresses ask for IngressClass '{cls}', which does not exist"
+            ),
+            "A controller only serves Ingresses of a class it owns, so no controller picks these up and they "
+            "route nothing; likely the controller is not installed, or was installed under another class name.",
+            f"Install the controller for '{cls}', or set ingressClassName to an existing class.",
+            "kubectl get ingressclass",
+            [f"existing IngressClasses: {', '.join(sorted(have)) or 'none'}"]
+            + [f"{namespace(i)}/{name(i)}" for i in ings[:3]],
+            affects=n,
+        )
+
+
+def _conditions(o: dict, conds: list[dict], types: tuple[str, ...]) -> list[dict]:
+    """Conditions of the given types that are False and not stale (the controller has seen the latest generation)."""
+    gen = meta(o).get("generation")
+    out = []
+    for c in conds or []:
+        seen = c.get("observedGeneration")
+        if c.get("type") in types and c.get("status") == "False" and not (gen and seen and seen < gen):
+            out.append(c)
+    return out
+
+
+def _bad_gateways(snap: Snapshot) -> dict[str, list[str]]:
+    """ "namespace/name" -> evidence lines, for Gateways not accepted, not programmed or with a bad listener."""
+    out = {}
+    for gw in snap.get("gateways"):
+        if _age(gw, snap.now) < SETTLE:
+            continue
+        lines = [
+            f"{c['type']}={c['status']} {c.get('reason') or ''}: {_short(c.get('message'), 120)}".replace(" :", ":")
+            for c in _conditions(gw, status(gw).get("conditions"), ("Accepted", "Programmed"))
+        ]
+        for ls in status(gw).get("listeners") or []:
+            lines += [
+                f"listener {ls.get('name')}: {c['type']}={c['status']} {c.get('reason') or ''}: "
+                f"{_short(c.get('message'), 100)}"
+                for c in _conditions(gw, ls.get("conditions"), ("Accepted", "Programmed", "ResolvedRefs"))
+            ]
+        if lines:
+            out["/".join(_key(gw))] = lines
+    return out
+
+
+@check("network", needs=("gateways",))
+def gateway_not_accepted(snap: Snapshot):
+    """A Gateway its controller did not accept or could not program (no address, a certificate it cannot resolve)."""
+    bad = _bad_gateways(snap)
+    for key, lines in list(bad.items())[:5]:
+        accepted = not any(line.startswith("Accepted=") for line in lines)
+        yield Finding(
+            "gateway_not_accepted",
+            "network",
+            "broken",
+            f"gateway/{key}",
+            f"Gateway {key} is not {'programmed' if accepted else 'accepted'}: no traffic reaches its routes",
+            "The Gateway controller reports the Gateway or one of its listeners as failed, so the routes attached "
+            "to it are not served.",
+            "Fix what the condition says (class, address, listener certificate) and let the controller reconcile.",
+            f"kubectl -n {key.split('/')[0]} describe gateway {key.split('/')[1]}",
+            [_short(line) for line in lines[:5]],
+        )
+
+
+@check("network", needs=("httproutes",))
+def httproute_not_accepted(snap: Snapshot):
+    """HTTPRoutes their Gateway did not accept, or whose backends it cannot resolve (grouped by Gateway and reason)."""
+    gone = set(_bad_gateways(snap))
+    groups: dict[tuple, list[tuple[dict, str]]] = defaultdict(list)
+    for r in snap.get("httproutes"):
+        for parent in status(r).get("parents") or []:
+            pref = parent.get("parentRef") or {}
+            pkey = f"{pref.get('namespace') or namespace(r)}/{pref.get('name') or ''}"
+            if pkey in gone:
+                continue
+            for c in _conditions(r, parent.get("conditions"), ("Accepted", "ResolvedRefs")):
+                groups[(pkey, c["type"], c.get("reason") or "")].append((r, _short(c.get("message"), 120)))
+    for (pkey, kind, reason), items in list(groups.items())[:5]:
+        n = len(items)
+        first = items[0][0]
+        if kind == "Accepted":
+            title = (
+                f"{n} HTTPRoutes are not accepted by Gateway {pkey}: {reason}"
+                if n > 1
+                else f"HTTPRoute {namespace(first)}/{name(first)} is not accepted by Gateway {pkey}: {reason}"
+            )
+            cause = "The Gateway refused the route, so nothing it describes is served."
+        else:
+            title = (
+                f"{n} HTTPRoutes have backends Gateway {pkey} cannot resolve: {reason}"
+                if n > 1
+                else f"HTTPRoute {namespace(first)}/{name(first)} has a backend Gateway {pkey} cannot resolve: {reason}"
+            )
+            cause = "A backend of the route is missing or not allowed, so requests to it fail."
+        yield Finding(
+            "httproute_not_accepted",
+            "network",
+            "broken",
+            _ref(first, "httproute"),
+            title,
+            cause,
+            "Fix what the condition's message says (parent, listener, allowed namespaces, or the backend Service).",
+            f"kubectl -n {namespace(first)} describe httproute {name(first)}",
+            [f"{namespace(r)}/{name(r)}: {reason}: {msg}" for r, msg in items[:4]],
+            affects=n,
+        )
+
+
+# ── the pod network ──────────────────────────────────────────────────────────
+
+
+@check("network", needs=("daemonsets", "pods"))
+def network_daemonset_not_ready(snap: Snapshot):
+    """CNI or kube-proxy DaemonSet pods not ready on some nodes (not counting nodes that are not reporting at all)."""
+    nodes = _node_state(snap)
+    for ds in snap.get("daemonsets"):
+        if not NETWORK_DS.fullmatch(name(ds)) or namespace(ds) not in NETWORK_NS:
+            continue
+        mine = [
+            p
+            for p in snap.get("pods")
+            if namespace(p) == namespace(ds)
+            and not _terminal(p)
+            and any(
+                o.get("kind") == "DaemonSet" and o.get("name") == name(ds) for o in meta(p).get("ownerReferences") or []
+            )
+        ]
+        down = [
+            p
+            for p in mine
+            if not ready(p)
+            and not _leaving(p)
+            and _settled(p, snap.now)
+            and nodes.get(spec(p).get("nodeName") or "", "True") != "Unknown"
+        ]
+        if not down:
+            continue
+        total = max(int(status(ds).get("desiredNumberScheduled") or 0), len(mine))
+        bad_nodes = sorted({spec(p).get("nodeName") or "?" for p in down})
+        proxy = "kube-proxy" in name(ds)
+        what = name(ds) if proxy else f"The pod network ({name(ds)})"
+        where = (
+            f"on all {total} nodes"
+            if len(down) >= total
+            else f"on {len(down)} of {total} nodes ({', '.join(bad_nodes[:3])}{'…' if len(bad_nodes) > 3 else ''})"
+        )
+        affected = sum(
+            1
+            for p in snap.get("pods")
+            if spec(p).get("nodeName") in bad_nodes
+            and not _terminal(p)
+            and not any(o.get("kind") == "DaemonSet" for o in meta(p).get("ownerReferences") or [])
+        )
+        why = [_why(snap, p, nodes) for p in down]
+        yield Finding(
+            "network_daemonset_not_ready",
+            "network",
+            "broken" if len(down) * 2 >= total else "at_risk",
+            _ref(ds, "daemonset"),
+            f"{what} is not ready {where}",
+            (
+                "Service addresses stop being programmed on those nodes, so new or changed Services fail from there."
+                if proxy
+                else "Pods starting on those nodes get no network (they stay in ContainerCreating) and the "
+                "node's pods lose changes to their routes."
+            ),
+            f"Read why {name(down[0])} is not ready and fix that.",
+            f"kubectl -n {namespace(ds)} describe pod {name(down[0])}",
+            [f"{spec(p).get('nodeName') or '?'}: {w[1]}" for p, w in zip(down[:4], why)],
+            since=min(_ready_at(p, snap.now) for p in down),
+            affects=affected,
+        )
+
+
+@check("network", needs=("pods", "events"))
+def pods_stuck_creating_sandbox(snap: Snapshot):
+    """Pods stuck in ContainerCreating with FailedCreatePodSandBox: no IP to give, the CNI not ready, the pause image
+    not pullable. One finding per cause, with the nodes and pods as evidence."""
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for v in _sandbox_victims(snap):
+        groups[v["cls"]].append(v)
+    why = {
+        "ip": (
+            "no IP address could be assigned",
+            "The pod network has no free IP for pods on those nodes (the node's pod "
+            "range or, with a cloud VPC CNI, the subnet or the node's per-instance address limit is used up).",
+            "Free or add IP addresses: on EKS check the subnet's free IPs and the node's ENI/IP limit (prefix "
+            "delegation raises it); elsewhere check the node's pod CIDR.",
+        ),
+        "cni": (
+            "the pod network (CNI) is not ready on their node",
+            "The CNI agent on the node is not running or has no configuration yet, so no pod there can get a network.",
+            "Check the CNI DaemonSet pod on those nodes (kube-system) and its log.",
+        ),
+        "image": (
+            "the pause image cannot be pulled",
+            "The container runtime cannot fetch the sandbox (pause) image, so no pod can start on the node.",
+            "Make the pause image reachable (registry access or a mirror).",
+        ),
+        "other": (
+            "their sandbox cannot be created",
+            "The container runtime fails to create the pod sandbox.",
+            "Read the event on one pod and the runtime's log on its node.",
+        ),
+    }
+    for cls, vs in groups.items():
+        n = len(vs)
+        title_why, cause, step = why[cls]
+        nodes = Counter(v["node"] for v in vs)
+        first = vs[0]["pod"]
+        yield Finding(
+            "pods_stuck_creating_sandbox",
+            "network",
+            "broken",
+            f"node/{next(iter(nodes))}" if len(nodes) == 1 else "pods/ContainerCreating",
+            f"{n} pod{'s are' if n > 1 else ' is'} stuck in ContainerCreating because {title_why}",
+            cause,
+            step,
+            f"kubectl -n {namespace(first)} describe pod {name(first)}",
+            [
+                _short(vs[0]["message"]),
+                "nodes: " + ", ".join(f"{k} ({c})" for k, c in nodes.most_common(4)),
+                "pods: " + ", ".join(f"{namespace(v['pod'])}/{name(v['pod'])}" for v in vs[:3]),
+            ],
+            affects=n,
+        )
+
+
+@check("network", metrics=("node_conntrack",))
+def conntrack_near_full(snap: Snapshot):
+    """Nodes whose connection-tracking table is nearly full (needs node_exporter). A full table drops packets."""
+    mem = {name(n): (status(n).get("capacity") or {}).get("memory") for n in snap.get("nodes")}
+    rows = []
+    for labels, v in samples(snap, "node_conntrack"):
+        node = labels.get("node") or (labels.get("instance") or "").rsplit(":", 1)[0]
+        if node and v >= CONNTRACK_WARN:
+            rows.append((v, node))
+    if not rows:
+        return
+    rows.sort(reverse=True)
+    top, node = rows[0]
+    pct = round(top * 100)
+    full = top >= CONNTRACK_FULL
+    yield Finding(
+        "conntrack_near_full",
+        "network",
+        "broken" if full else "at_risk",
+        f"node/{node}",
+        (
+            f"The connection-tracking table is {pct}% full on {node}: new connections are dropped or reset"
+            if len(rows) == 1
+            else f"The connection-tracking table is over {round(CONNTRACK_WARN * 100)}% full on {len(rows)} nodes "
+            f"({node}: {pct}%)"
+        ),
+        "The kernel tracks every connection in a table sized from the node's memory; when it is full, packets are "
+        "dropped, which shows as timeouts and resets. Likely a pod with very many short connections (a proxy or "
+        "aggregator) on a small node.",
+        "Spread connection-heavy pods over larger nodes, or raise net.netfilter.nf_conntrack_max on these nodes.",
+        f"kubectl get pods -A -o wide --field-selector spec.nodeName={node}",
+        [f"{n}: {round(v * 100)}% of nf_conntrack_max, node memory {mem.get(n) or 'unknown'}" for v, n in rows[:5]],
+        affects=len(rows),
+    )
+
+
+@check("network", needs=("nodes",))
+def node_network_unavailable(snap: Snapshot):
+    """Nodes that report NetworkUnavailable (the cloud route or the CNI is not set up for them), after a few minutes."""
+    groups: dict[str, list[tuple[dict, dict]]] = defaultdict(list)
+    for n in snap.get("nodes"):
+        c = condition(n, "NetworkUnavailable")
+        if c.get("status") == "True" and _age(n, snap.now) >= SETTLE:
+            groups[c.get("reason") or "unknown"].append((n, c))
+    for reason, items in groups.items():
+        n = len(items)
+        first, cond = items[0]
+        yield Finding(
+            "node_network_unavailable",
+            "network",
+            "broken",
+            f"node/{name(first)}",
+            (
+                f"{n} nodes report NetworkUnavailable ({reason}): pods on them have no network"
+                if n > 1
+                else f"Node {name(first)} reports NetworkUnavailable ({reason}): pods on it have no network"
+            ),
+            "The node's pod network is not set up: the CNI has not reported ready on it, or the cloud route for "
+            "its pod range was not created.",
+            "Check the CNI pod on the node and, on a cloud, the route controller's events.",
+            f"kubectl describe node {name(first)}",
+            [f"{name(x)}: {_short(c.get('message') or reason, 140)}" for x, c in items[:4]],
+            affects=n,
+        )
+
+
+# ── NetworkPolicy ────────────────────────────────────────────────────────────
+
+
+def _cni_names(snap: Snapshot) -> set[str]:
+    return {name(d) for d in snap.get("daemonsets") if NETWORK_DS.fullmatch(name(d)) and namespace(d) in NETWORK_NS}
+
+
+def _denies_ingress(policies: list[dict], pod: dict) -> list[str] | None:
+    """Names of the policies that deny all ingress to the pod, or None when it is not (provably) denied: some policy
+    allows something, or none restricts ingress at all."""
+    hit = []
+    for pol in policies:
+        sel = spec(pol).get("podSelector")
+        if namespace(pol) != namespace(pod) or sel is None or not selects(sel, _labels(pod)):
+            continue
+        types = spec(pol).get("policyTypes") or ["Ingress"]
+        if "Ingress" not in types:
+            continue
+        if spec(pol).get("ingress"):
+            return None
+        hit.append(name(pol))
+    return hit or None
+
+
+@check("network", needs=("networkpolicies", "services", "pods"))
+def networkpolicy_blocks_service(snap: Snapshot):
+    """A Service whose every pod is selected by NetworkPolicies that allow no ingress at all (and by none that does).
+    Only reported where the CNI enforces policies; host-network pods are not subject to them."""
+    cni = _cni_names(snap)
+    if (
+        cni
+        and not any(ENFORCES.fullmatch(c) for c in cni)
+        and all(c.startswith(("kube-flannel", "kindnet", "kube-proxy")) for c in cni)
+    ):
+        return  # flannel and friends accept NetworkPolicy objects and enforce nothing
+    pods = _pods_by_ns(snap)
+    pols = snap.get("networkpolicies")
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for svc in snap.get("services"):
+        if not _plain(svc, snap.now):
+            continue
+        backing = [p for p in pods[namespace(svc)] if selects(spec(svc)["selector"], _labels(p)) and not _leaving(p)]
+        if not backing or any(spec(p).get("hostNetwork") for p in backing):
+            continue
+        hits = [_denies_ingress(pols, p) for p in backing]
+        if all(hits):
+            groups[(namespace(svc), tuple(sorted({n for h in hits for n in h})))].append(svc)
+    for (ns, names), svcs in groups.items():
+        first = svcs[0]
+        yield Finding(
+            "networkpolicy_blocks_service",
+            "network",
+            "at_risk",  # never "broken": whether it is enforced, and meant, cannot be read from the cluster
+            _ref(first, "service"),
+            f"NetworkPolicy {', '.join(names)} blocks all incoming traffic to Service {ns}/{name(first)}"
+            + (f" and {len(svcs) - 1} more" if len(svcs) > 1 else ""),
+            "Every pod behind the Service is selected by policies that list no ingress rule, so likely nothing can "
+            "connect to it (this holds if the CNI enforces NetworkPolicy and none of the CNI's own policy kinds does).",
+            "Add an ingress rule to the policy (or a policy) that allows the clients of this Service.",
+            f"kubectl -n {ns} get networkpolicy {names[0]} -o yaml",
+            [f"policy {n}: podSelector selects the Service's pods, no ingress rules" for n in names[:3]]
+            + [f"Services: {', '.join(name(s) for s in svcs[:4])}"],
+            affects=len(svcs),
+        )
+
+
+# ── LoadBalancer ─────────────────────────────────────────────────────────────
+
+
+@check("network", needs=("services", "events"))
+def loadbalancer_pending(snap: Snapshot):
+    """LoadBalancer Services with no address: failed (an error event says why) or with nothing provisioning them."""
+    failed, silent = [], []
+    for svc in snap.get("services"):
+        sp = spec(svc)
+        if sp.get("type") != "LoadBalancer" or (status(svc).get("loadBalancer") or {}).get("ingress"):
+            continue
+        age = _age(svc, snap.now)
+        evs = [
+            e
+            for e in events_about(
+                snap, kind="Service", name=name(svc), namespace=namespace(svc), reasons=LB_FAIL_REASONS
+            )
+            if e.get("type") != "Normal"
+        ]
+        if evs and age >= LB_WAIT:
+            failed.append((svc, str(evs[0].get("message") or evs[0].get("note") or "")))
+        elif not evs and age >= LB_SILENT and not sp.get("loadBalancerClass"):
+            silent.append(svc)
+    if failed:
+        svc, msg = failed[0]
+        n = len(failed)
+        yield Finding(
+            "loadbalancer_pending",
+            "network",
+            "broken",
+            _ref(svc, "service"),
+            (
+                f"LoadBalancer Service {namespace(svc)}/{name(svc)} has no address: {_short(msg, 90)}"
+                if n == 1
+                else f"{n} LoadBalancer Services have no address: {_short(msg, 90)}"
+            ),
+            "The cloud provider or load balancer controller tried to create the load balancer and failed, so the "
+            "Service has no external address.",
+            "Fix what the event says (subnets, quota, permissions, annotations) and the controller retries.",
+            f"kubectl -n {namespace(svc)} describe service {name(svc)}",
+            [f"{namespace(s)}/{name(s)}: {_short(m, 160)}" for s, m in failed[:4]],
+            affects=n,
+        )
+    if silent:
+        svc = silent[0]
+        yield Finding(
+            "loadbalancer_pending",
+            "network",
+            "notice",
+            _ref(svc, "service"),
+            (
+                f"LoadBalancer Service {namespace(svc)}/{name(svc)} still has no address after "
+                f"{round(_age(svc, snap.now) / 60)} min"
+                if len(silent) == 1
+                else f"{len(silent)} LoadBalancer Services have had no address for over {LB_SILENT // 60} min"
+            ),
+            "Nothing has recorded an attempt to create it; likely nothing in this cluster provisions load balancers "
+            "(bare metal, kind and minikube need MetalLB, cloud-provider-kind or `minikube tunnel`).",
+            "Install a load balancer provider, or use NodePort or an Ingress.",
+            f"kubectl -n {namespace(svc)} describe service {name(svc)}",
+            [f"{namespace(s)}/{name(s)}" for s in silent[:4]],
+            affects=len(silent),
+        )

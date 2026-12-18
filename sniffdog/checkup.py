@@ -14,7 +14,7 @@ from rich.markup import escape
 
 from backend.harness import kube
 from backend.harness.casualties import is_system
-from backend.harness.checks.base import AREAS, METRICS, RESOURCES, Report, Snapshot, run
+from backend.harness.checks.base import AREAS, METRICS, NO_METRICS, RESOURCES, Report, Snapshot, run
 
 PAGE = 500
 TIMEOUT = 15.0
@@ -111,8 +111,10 @@ def render(console, report: dict, *, everything: bool = False) -> None:
     """What is wrong in the cluster, worst first: one thing, why, and the next step."""
     found, ran = report["findings"], sum(report["checked"].values())
     shown = found if everything else [f for f in found if f["severity"] != "notice"][:SHOWN]
-    skipped = list(dict.fromkeys(AREAS[n["area"]] for n in report["not_checked"]))
-    unchecked = f" · not checked: {', '.join(skipped)}" if skipped else ""
+    skipped = list(dict.fromkeys(AREAS[n["area"]] for n in report["not_checked"] if n["why"] != NO_METRICS))
+    blind = sum(n["why"] == NO_METRICS for n in report["not_checked"])
+    unchecked = (f" · not checked: {', '.join(skipped)}" if skipped else "") + (
+        f" · {blind} more need Prometheus" if blind else "")
     if not found:
         console.print(f"\n  [ok]✓[/] [muted]the cluster itself: {ran} checks found nothing wrong{unchecked}[/]")
         return

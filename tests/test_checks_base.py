@@ -91,3 +91,15 @@ def test_samples_skip_what_is_not_a_number():
     snap = Snapshot(metrics={"dns_p99": [{"metric": {"a": "b"}, "value": [0, "0.5"]}, {"metric": {}, "value": [0, "NaN"]},
                                          {"metric": {}}]})
     assert base.samples(snap, "dns_p99") == [({"a": "b"}, 0.5)] and base.samples(snap, "api_p99") == []
+
+
+def test_a_check_that_lives_on_metrics_says_when_there_are_none(checks):
+    @check("network", metrics=("node_conntrack",))
+    def conntrack(snap):
+        return []
+
+    r = run(Snapshot())
+    assert r.checked == {} and r.not_checked == [{"check": "conntrack", "area": "network", "why": base.NO_METRICS}]
+    assert run(Snapshot(metrics={"node_conntrack": []})).checked == {"network": 1}
+    with pytest.raises(ValueError):
+        check("network", metrics=("weather",))

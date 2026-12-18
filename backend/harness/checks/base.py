@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 AREAS = {"control_plane": "Control plane", "nodes": "Nodes", "dns": "Cluster DNS", "network": "Networking",
          "scheduling": "Scheduling", "storage": "Storage", "access": "Certificates and access", "rollouts": "Rollouts",
          "jobs": "Jobs and autoscaling"}
+NO_METRICS = "needs Prometheus"
 SEVERITIES = ("broken", "at_risk", "notice")  # failing now; will fail, or fails under load; worth knowing
 
 # What a snapshot can hold: key -> (API path, group is optional: absent on many clusters)
@@ -87,6 +88,7 @@ METRICS: dict[str, str] = {
                '{verb!~"WATCH|CONNECT",subresource!="proxy"}[5m])))',
     "etcd_fsync_p99": "histogram_quantile(0.99, sum by (le) (rate(etcd_disk_wal_fsync_duration_seconds_bucket[5m])))",
     "etcd_db_used": "max(etcd_mvcc_db_total_size_in_bytes / etcd_server_quota_backend_bytes)",
+    "storage_objects": "topk(5, max by (resource) (apiserver_storage_objects))",
     "webhook_p99": "histogram_quantile(0.99, sum by (le, name) "
                    "(rate(apiserver_admission_webhook_admission_duration_seconds_bucket[5m])))",
     "pod_memory_of_limit": 'max by (namespace, pod, container) (container_memory_working_set_bytes{container!=""}) / '
@@ -130,21 +132,24 @@ class _Check:
     name: str
     area: str
     needs: tuple[str, ...]
+    metrics: tuple[str, ...]
     fn: Callable[[Snapshot], Iterable[Finding]]
 
 
 _CHECKS: dict[str, _Check] = {}
 
 
-def check(area: str, *, needs: tuple[str, ...] = ()):
-    """Register a check. ``needs``: the RESOURCES keys it cannot work without; without them it is "not checked"."""
-    if area not in AREAS or (unknown := [n for n in needs if n not in RESOURCES]):
-        raise ValueError(f"unknown area or resource: {area}, {locals().get('unknown')}")
+def check(area: str, *, needs: tuple[str, ...] = (), metrics: tuple[str, ...] = ()):
+    """Register a check. ``needs``: the RESOURCES keys it cannot work without. ``metrics``: for a check that lives on
+    metrics alone, the METRICS it reads, of which one is enough. Without them it is "not checked", never fine."""
+    unknown = [n for n in needs if n not in RESOURCES] + [m for m in metrics if m not in METRICS]
+    if area not in AREAS or unknown:
+        raise ValueError(f"unknown area, resource or metric: {area}, {unknown}")
 
     def register(fn):
         if fn.__name__ in _CHECKS and _CHECKS[fn.__name__].fn.__module__ != fn.__module__:
             raise ValueError(f"two checks are called {fn.__name__}")
-        _CHECKS[fn.__name__] = _Check(fn.__name__, area, tuple(needs), fn)
+        _CHECKS[fn.__name__] = _Check(fn.__name__, area, tuple(needs), tuple(metrics), fn)
         return fn
 
     return register
@@ -172,6 +177,9 @@ def run(snap: Snapshot, only: Iterable[str] | None = None) -> Report:
         if unread:
             skipped.append({"check": c.name, "area": c.area,
                             "why": "; ".join(f"{n}: {snap.missing.get(n, 'not read')}" for n in unread)})
+            continue
+        if c.metrics and not any(m in snap.metrics for m in c.metrics):
+            skipped.append({"check": c.name, "area": c.area, "why": NO_METRICS})
             continue
         try:
             found += list(c.fn(snap))
