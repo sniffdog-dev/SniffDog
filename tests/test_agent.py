@@ -348,7 +348,7 @@ def test_the_agent_proposes_a_config_fix_and_testing_it_waits_for_a_person(backe
                        "claim": {"metric": "memory_usage", "direction": "down", "min_effect_pct": 30.0},
                        "incident": {"summary": "the cache is sized larger than the pod can hold"}}
     assert [r["name"] for r in asked] == ["test_change"]
-    assert "CACHE_MB=64" in asked[0]["description"] and "memory_usage" in asked[0]["description"]
+    assert "CACHE_MB: 64" in asked[0]["description"] and "memory usage" in asked[0]["description"]
     assert seen["approved"] == []  # rejected: no copy was made
     # and withdrawn, with the person's reason: the workload is free for the next fix (seen in review: it stayed locked)
     assert seen["rejected"] == [("sub_0000000000a1", "not during the sale")]

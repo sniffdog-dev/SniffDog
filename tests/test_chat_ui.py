@@ -110,8 +110,8 @@ def test_parallel_reads_are_shown_as_pairs_each_call_with_its_own_result():
     assert ui.activity() == "kubectl get pods -n shop"
     ui.result("k8s_get", "checkout-1  0/1  CrashLoopBackOff  restarts=12", "c1")
     lines = [ln.strip() for ln in console.export_text().splitlines() if ln.strip()]
-    assert lines == ["› kubectl get events -n shop", "└ no events",
-                     "› kubectl get pods -n shop", "└ checkout-1 0/1 CrashLoopBackOff restarts=12"]
+    assert lines == ["✓ kubectl get events -n shop", "└ no events",
+                     "✓ kubectl get pods -n shop", "└ checkout-1 0/1 CrashLoopBackOff restarts=12"]
     assert ui.activity() == "thinking"
 
 

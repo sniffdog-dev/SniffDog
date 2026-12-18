@@ -12,10 +12,11 @@ import json
 import os
 import time
 from datetime import datetime, timezone
+from typing import Callable
 
 from backend.harness import kube
 from backend.harness.model import sanitize_log_lines
-from backend.harness.redaction import redact
+from backend.harness.redaction import redact, redact_text
 
 MAX_CHARS = 6000
 DOWN_SECONDS = 20  # after a connection-level failure, answer the same way at once instead of trying again
@@ -82,6 +83,29 @@ class ClusterReader:
             self._api = kube.api_client()
             self._core, self._apps = client.CoreV1Api(self._api), client.AppsV1Api(self._api)
         return self._core, self._apps
+
+    def settings_now(self, namespace: str, deployment: str, container: str) -> Callable[[str, str], str]:
+        """(kind, name) -> what this container has now, for the person approving a change. Kinds: env, limit, image.
+        A value from a Secret is never read, and one that looks like a secret is never shown."""
+        _, apps = self._clients()
+        spec = apps.read_namespaced_deployment(deployment, namespace, _request_timeout=5).spec.template.spec
+        c = next(c for c in spec.containers if c.name == container)
+
+        def now(kind: str, name: str = "") -> str:
+            if kind == "image":
+                return c.image or "(not set)"
+            if kind == "limit":
+                return str(((c.resources.limits if c.resources else None) or {}).get(name) or "(no limit)")
+            e = next((e for e in c.env or [] if e.name == name), None)
+            if e is None:
+                return "(not set here)" if c.env_from else "(not set)"
+            if e.value_from:
+                return ("(from a Secret)" if e.value_from.secret_key_ref else
+                        "(from a ConfigMap)" if e.value_from.config_map_key_ref else "(from the pod)")
+            value = str(e.value or "")
+            return "(hidden)" if redact_text(f"{name}={value}")[1] else value or '""'
+
+        return now
 
     @_explained
     def get(self, kind: str, namespace: str = "default") -> str:

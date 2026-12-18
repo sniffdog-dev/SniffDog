@@ -395,6 +395,23 @@ def practice_description(tool_call, state, runtime) -> str:
             "is touched. Remove it any time by asking to stop the practice.")
 
 
+def _one_line(value) -> str:
+    """A value as it may appear in an approval: it can't start a row of its own."""
+    return " ".join(str(value).split())
+
+
+def in_words(e: dict) -> str:
+    """A prediction or an abort rule as a person would say it."""
+    n = f"{e['value']:g}"
+    how = {"drop_pct": f"at least {n}% lower", "rise_pct": f"at least {n}% higher", "lt": f"below {n}", "lte": f"at most {n}",
+           "gt": f"above {n}", "gte": f"at least {n}"}.get(str(e["comparator"]), f"{e['comparator']} {n}")
+    said, s = f"{e['metric'].replace('_', ' ')} {how}", e.get("within_seconds")
+    if not s:
+        return said
+    count, unit = (s // 60, "minute") if s % 60 == 0 else (s, "second")
+    return f"{said} within {count} {unit}{'' if count == 1 else 's'}"
+
+
 def change_description(session: Session, verb: str):
     """What the human sees before a proposed change is tested ("Test") or made permanent ("Ship")."""
 
@@ -402,15 +419,21 @@ def change_description(session: Session, verb: str):
         sid = tool_call["args"].get("submission_id", "?")
         try:
             c = session.backend.referee_contract(sid)
-            parts = []
+            rows = []
             for a in c["actions"]:
                 p = a.get("container_patch") or {}
-                bits = [f"{k}={'(unset)' if v is None else ' '.join(str(v).split())}" for k, v in (p.get("env") or {}).items()]
-                bits += [f"image {p['image']}"] if p.get("image") else []
-                bits += [f"{k} limit {v}" for k, v in ((p.get("resources") or {}).get("limits") or {}).items()]
-                parts.append(f"{a.get('namespace', '')}/{a['target']} {p.get('container', '')}: {', '.join(bits)}")
-            exps = "; ".join(f"{e['metric']} {e['comparator']} {e['value']:g} within {e['within_seconds']}s"
-                             for e in c["expectations"])
+                rows.append(f"  where:      {a.get('namespace', '')}/{a['target']} · {p.get('container', '')}\n")
+                new = [("env", k, k, "(unset)" if v is None else v) for k, v in (p.get("env") or {}).items()]
+                new += [("image", "", "image", p["image"])] if p.get("image") else []
+                new += [("limit", k, f"{k} limit", v) for k, v in ((p.get("resources") or {}).get("limits") or {}).items()]
+                try:
+                    now = session.cluster.settings_now(a.get("namespace", ""), a["target"], p.get("container", ""))
+                    old = [f"{_one_line(now(kind, name))} → " for kind, name, _, _ in new]
+                except Exception:  # noqa: BLE001 - the old value helps; not having it must not stop the question
+                    old = [""] * len(new)
+                for (_, _, label, value), was in zip(new, old):
+                    rows.append(f"  change:     {label}: {was}{_one_line(value)}\n")
+            exps = "; ".join(in_words(e) for e in c["expectations"])
             view = session.backend.referee_view(sid)
             if verb == "Test":
                 what = ("tested on a copy next to an unchanged copy, both taking live traffic; the deployment itself is "
@@ -420,7 +443,7 @@ def change_description(session: Session, verb: str):
             else:
                 what = "applied to the deployment itself: " + (view.get("sentence") or "it was tested first")
             hypothesis = " ".join(str(c.get("hypothesis", "")).split())
-            return (f"{verb} change {sid}\n  hypothesis: {hypothesis}\n  change:     {'; '.join(parts)}\n"
+            return (f"{verb} change {sid}\n  hypothesis: {hypothesis}\n{''.join(rows)}"
                     f"  predicts:   {exps}\n  {what}")
         except Exception:
             return f"{verb} change {sid}: {'a test on copies taking live traffic' if verb == 'Test' else 'changes the deployment'}"
@@ -433,11 +456,10 @@ def _describe_contract(session: Session, cid: str) -> str:
         d = session.backend.fix(cid)
         c = d["contract"]
         acts = "; ".join(f"{a['kind']}({a.get('namespace', '')}/{a['target']})" for a in c["actions"])
-        exps = "; ".join(f"{e['metric']} {e['comparator']} {e['value']:g} within {e['within_seconds']}s"
-                         for e in c["expectations"])
-        aborts = "; ".join(f"{a['metric']} {a['comparator']} {a['value']:g}" for a in c.get("abort_if", [])) or "none"
+        exps = "; ".join(in_words(e) for e in c["expectations"])
+        aborts = "; ".join(in_words(a) for a in c.get("abort_if", [])) or "none"
         return (f"Run canary {cid} ({d['fix_class']}) on {d['workload']}\n"
-                f"  hypothesis: {c['hypothesis']}\n  change:     {acts}\n  predicts:   {exps}\n"
+                f"  hypothesis: {_one_line(c['hypothesis'])}\n  change:     {acts}\n  predicts:   {exps}\n"
                 f"  aborts if:  {aborts}\n  {HOW_IT_RUNS}")
     except Exception:
         return f"Run canary {cid}: applies a change to the cluster. {HOW_IT_RUNS}"

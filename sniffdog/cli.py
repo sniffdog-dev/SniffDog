@@ -546,7 +546,7 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
                     engine["turn"] = agent_mod.turn
                 return engine["agent"], engine["turn"]
 
-            ui.banner()
+            ui.banner(opened_with_a_question=bool(first))
             interrupts, opening = 0, first
             while True:
                 try:

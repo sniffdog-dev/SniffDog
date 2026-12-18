@@ -10,6 +10,7 @@ import re
 from contextlib import contextmanager
 from typing import Callable
 
+from rich.box import ROUNDED
 from rich.console import Console, Group
 from rich.markdown import Markdown
 from rich.markup import escape
@@ -17,6 +18,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
+
+from .looks import AMBER, GREEN, RED, WIDE, keys
 
 # What approving a canary does to the cluster, said before the person approves it.
 HOW_IT_RUNS = ("A workload that can be copied is tested on copies that take live traffic next to it, and the "
@@ -51,6 +54,10 @@ SLASH_COMMANDS = {
 
 # the one tool that changes the cluster; everything else reads, plans or takes notes
 CHANGES = {"run_canary", "test_change", "ship_change", "practice"}
+# said after a yes: what is now happening, true of that action
+STARTED = {"run_canary": "running the canary; it rolls back by itself if the prediction fails",
+           "test_change": "testing it now", "ship_change": "applying it to the deployment now",
+           "practice": "the practice incident is next"}
 # shown the moment they start, because they run long or stop for a person
 SHOWN_AT_ONCE = CHANGES | {"task"}
 
@@ -199,7 +206,11 @@ class ChatUI:
 
     # ── framing ──────────────────────────────────────────────────────────
 
-    def banner(self) -> None:
+    def banner(self, opened_with_a_question: bool = False) -> None:
+        if opened_with_a_question:  # it was just told what is connected and what is wrong
+            self.console.print(Text.assemble(("  ◆ ", "accent"), (self.model or "default model", "bold"),
+                                             ("  ·  reads freely, changes always ask  ·  /help", "muted")))
+            return
         title = Text.assemble(("sniffdog", "accent"), ("  know whether a fix worked", "muted"))
         meta = Text.assemble(
             (f"@{self.handle}", "bold"), (f" ({self.mode})", "muted"),
@@ -299,9 +310,11 @@ class ChatUI:
         self._quiet(lambda: (self.console.print(), self.console.print(Markdown(text.strip())),
                              self.console.print()))
 
-    def _call(self, name: str, line: str) -> None:
-        style, mark = ("change", "▲") if name in CHANGES else ("read", "›")
-        self.console.print(f"  [{style}]{mark} {escape(line)}[/]", no_wrap=True, overflow="ellipsis")
+    def _call(self, name: str, line: str, went: bool | None = None) -> None:
+        """A step, with how it went at its start (None: not known yet)."""
+        style, mark = (("change", "▲") if name in CHANGES else
+                       ("read", "›") if went is None else ("ok", "✓") if went else ("bad", "✗"))
+        self.console.print(f"  [{style}]{mark}[/] {escape(line)}", no_wrap=True, overflow="ellipsis")
 
     def tool(self, name: str, args: dict, call_id: str | None = None) -> None:
         """A read is held until its result arrives, so each call is printed with what it found even when several
@@ -321,16 +334,17 @@ class ChatUI:
             return
 
         def show():
-            if line is not None:
-                self._call(name, line)
             problem = problem_of(text)
+            if line is not None:
+                self._call(name, line, problem is None)
+            cross = "" if line is not None else "[bad]✗[/] "  # its step was printed before it was known
             if problem is None:
                 self.console.print(f"    [muted]└ {escape(summarize_result(name, text))}[/]")
             elif problem == self._last_problem:
-                self.console.print("    [muted]└[/] [bad]✗[/] [muted]same problem[/]")
+                self.console.print(f"    [muted]└[/] {cross}[muted]same problem[/]")
             else:
                 self._last_problem = problem
-                self.console.print(f"    [muted]└[/] [bad]✗[/] {escape(problem)}")
+                self.console.print(f"    [muted]└[/] {cross}{escape(problem)}")
 
         self._quiet(show)
         self._relabel()
@@ -362,28 +376,42 @@ class ChatUI:
         table = Table(box=None, show_header=False, pad_edge=False, expand=True)
         table.add_column(style="muted", no_wrap=True, width=12)
         table.add_column(overflow="fold")
+        note = ""
         for label, value in rows:
-            style = "bad" if label == "aborts if" and value != "none" else ""
-            table.add_row(label, Text(value, style=style))
-        body = Group(Text(headline, style="bold"), Text(""), table) if rows else Text(headline)
-        return Panel(body, title="[change]approval needed[/]", title_align="left", border_style="yellow",
-                     padding=(1, 2))
+            if label == "note":
+                note = value
+                continue
+            setting, arrow, new = value.partition(" → ")
+            name, colon, old = setting.partition(": ")
+            if label == "change" and arrow and colon:
+                table.add_row(label, Text.assemble((f"- {name}: {old}", RED), "\n", (f"+ {name}: {new}", GREEN)))
+            else:
+                table.add_row(label, Text(value, style="bad" if label == "aborts if" and value != "none" else ""))
+        parts = [Text(headline, style="bold")] + ([Text(""), table] if table.row_count else [])
+        if note:
+            parts += [Text(""), Text(note, style="muted")]
+        return Panel(Group(*parts), title=f"[bold {AMBER}]▲ approval needed[/]", title_align="left", border_style=AMBER,
+                     box=ROUNDED, padding=(1, 2), width=min(self.console.width, WIDE))
 
     async def approve(self, req: dict, ask: Callable[[str], "object"]) -> dict:
         """`ask(prompt)` returns the typed answer (an awaitable): y / n / a reason to reject."""
         def show():
+            self.console.print()
             self.console.print(self.approval_card(req))
+            for row in keys(self.console, ("y", "yes, go ahead"), ("n", "no")):
+                self.console.print(row)
+            self.console.print("  [muted]or type why not, and it looks for another way[/]")
         self._quiet(show)
         if self._status is not None:
             self._status.stop()
-        answer = (await ask("approve?  [y]es · [n]o · or type a reason to reject › ")).strip()
+        answer = (await ask("approve? › ")).strip()
         if answer.lower() in ("y", "yes"):
-            self.console.print("[ok]approved[/]: running the canary; it rolls back by itself if the prediction fails\n")
+            self.console.print(f"  [ok]✓ approved[/]: {STARTED.get(req['name'], 'starting')}\n")
             if self._status is not None:
                 self._status.start()
             return {"type": "approve"}
         reason = answer if answer.lower() not in ("", "n", "no") else "not approved"
-        self.console.print(f"[bad]rejected[/]: {escape(reason)}\n")
+        self.console.print(f"  [bad]✗ rejected[/]: {escape(reason)}\n")
         if self._status is not None:
             self._status.start()
         return {"type": "reject", "message": reason}
