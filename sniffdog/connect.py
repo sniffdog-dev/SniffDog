@@ -134,6 +134,23 @@ def stay_on_this_cluster(context: str = "") -> None:
         use(FILE, kube.default_file())
 
 
+def in_your_shell(command: str) -> str:
+    """A kubectl or Helm command as the person can paste it: their own shell may be on another cluster than this screen."""
+    from backend.harness import kube
+
+    program, _, rest = command.partition(" ")
+    context = os.getenv(CONTEXT, "")
+    if program not in ("kubectl", "helm") or not context:
+        return command
+    own = _theirs(FILE) or kube.default_file()
+    file = os.getenv(FILE) or kube.default_file()
+    elsewhere = not _theirs(FILE) and not _same(file, own)
+    if not elsewhere and kube.current_in(own.split(os.pathsep)) == context:
+        return command
+    flags = [*(["--kubeconfig", file] if elsewhere else []), "--context" if program == "kubectl" else "--kube-context", context]
+    return " ".join([program, *(f'"{f}"' if " " in f else f for f in flags), rest])
+
+
 def _first_with(context: str, files: list[str]) -> str:
     """The first of several kubeconfig files that has this context: the one Kubernetes would use."""
     from backend.harness import kube

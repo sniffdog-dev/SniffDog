@@ -27,6 +27,7 @@ from backend.harness import casualties as C
 from . import blackbox as B
 
 from . import kit
+from .connect import in_your_shell
 
 NOW: Callable[[], float] = time.time
 CLIENTS: Callable[[], "kit.Kube"] = lambda: kit.kube(quiet=True)  # noqa: E731 - tests replace it; quiet: the brief
@@ -370,7 +371,7 @@ def render_casualty(console, c: dict, now: float, plain: bool = False) -> None:
     elif c["cause"] in ("OOMKilled", "Crash"):
         console.print("    [muted]last words: not captured (the pod is gone or Kubernetes dropped them)[/]")
     if c.get("next_step"):
-        console.print(f"    [muted]next:[/] [accent]{escape(c['next_step'])}[/]")
+        console.print(f"    [muted]next:[/] [accent]{escape(in_your_shell(c['next_step']))}[/]")
         if c.get("next_note"):
             console.print(f"          [muted]{escape(c['next_note'][:180])}[/]")
 
@@ -942,7 +943,7 @@ def render_heading(console, heading: list[dict], now: float, plain: bool = False
             console.print(f"      [muted]{h['kind']:<7}[/][read]{spark}[/] {h['now']:.0f}{h['unit']} now, peak "
                           f"{h['peak']:.0f}{h['unit']}")
         if h.get("next_step"):
-            console.print(f"      [muted]next:[/] [accent]{escape(h['next_step'])}[/]")
+            console.print(f"      [muted]next:[/] [accent]{escape(in_your_shell(h['next_step']))}[/]")
             if h.get("next_note"):
                 console.print(f"            [muted]{escape(h['next_note'])}[/]")
 

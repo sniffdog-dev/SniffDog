@@ -73,7 +73,7 @@ def desk(monkeypatch, tmp_path):
 def test_the_first_run_shows_something_true_before_it_asks_anything(desk):
     out = desk.go(brief([finding()]), "q")
     assert out.index("Cluster DNS is down") < out.index("explain it and plan a fix")
-    for said in ("OOMKilled", "raise the limit", "kubectl -n kube-system get pods", "12 workloads · 80 checks"):
+    for said in ("OOMKilled", "raise the limit", "-n kube-system get pods", "12 workloads · 80 checks"):
         assert said in out
     assert desk.connected == 0 and desk.asked == 1  # no setup; the email is offered once, at the end
     desk.go(brief([finding()]), "q")

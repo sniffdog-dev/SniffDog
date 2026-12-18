@@ -12,7 +12,10 @@ to do, because "ConfigException: Invalid kube-config file" helps nobody at 3am.
 from __future__ import annotations
 
 import json
+import contextlib
+import hashlib
 import os
+import tempfile
 from dataclasses import dataclass
 
 
@@ -25,15 +28,46 @@ def default_file() -> str:
     return os.path.join(os.path.expanduser("~"), ".kube", "config")
 
 
-def contexts_in(path: str) -> list[str]:
-    """The names of the contexts in one kubeconfig file; empty when it can't be read."""
+def _read(path: str) -> dict:
     import yaml
 
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as fh:
-            return [str(c.get("name")) for c in (yaml.safe_load(fh) or {}).get("contexts") or []]
-    except (OSError, AttributeError, yaml.YAMLError):
-        return []
+            data = yaml.safe_load(fh)
+    except (OSError, ValueError, yaml.YAMLError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def contexts_in(path: str) -> list[str]:
+    """The names of the contexts in one kubeconfig file; empty when it can't be read."""
+    return [str(c.get("name")) for c in _read(path).get("contexts") or [] if isinstance(c, dict)]
+
+
+def current_in(files: list[str]) -> str:
+    """The current context of these kubeconfig files together: the first one that names any, as kubectl reads them."""
+    return next((str(c) for f in files if f and (c := _read(f).get("current-context"))), "")
+
+
+@contextlib.contextmanager
+def env_on(context: str):
+    """The environment in which kubectl, Helm or a script that calls them works on this context.
+
+    They read KUBECONFIG and nothing of ours, so a small file that only names the current context is put in front of it: the
+    first file that names one wins. A --context in the command itself still beats it."""
+    env = dict(os.environ)
+    files = (_kubeconfig() or "").split(os.pathsep)
+    if not context or current_in(files) == context or not any(context in contexts_in(f) for f in files):
+        yield env
+        return
+    fd, path = tempfile.mkstemp(prefix="sniffdog-", suffix=".yaml")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"apiVersion: v1\nkind: Config\ncurrent-context: {json.dumps(context)}\n")
+        yield {**env, "KUBECONFIG": os.pathsep.join([path, *files])}
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(path)
 
 
 @dataclass(frozen=True)

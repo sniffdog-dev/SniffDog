@@ -95,6 +95,12 @@ def strip(con, b: dict) -> None:
     con.print(row)
 
 
+def _to_copy(command: str) -> str:
+    from .connect import in_your_shell
+
+    return in_your_shell(command)
+
+
 def body(t: dict, everything: bool = False) -> Table:
     """Why, what follows, and what to do."""
     grid = Table.grid(padding=(0, 2), expand=True)
@@ -109,7 +115,7 @@ def body(t: dict, everything: bool = False) -> Table:
     if t["next"] or t["command"]:
         what = Text(t["next"], style="bold")
         if t["command"]:
-            what.append("\n" if t["next"] else "").append(f"$ {t['command']}", style=f"not bold {GREEN}")
+            what.append("\n" if t["next"] else "").append(f"$ {_to_copy(t['command'])}", style=f"not bold {GREEN}")
         rows.append(("next", what))
     for i, (label, text) in enumerate(rows):
         if i:

@@ -2,6 +2,7 @@
 
 Compared by server address: two kubeconfig files may use one name for two clusters. The child processes are real."""
 
+import base64
 import contextlib
 import os
 import subprocess
@@ -20,7 +21,10 @@ START = "from sniffdog import connect; connect.apply_saved(); connect.stay_on_th
 
 
 def kubeconfig(path: Path, current: str, **servers: str) -> str:
-    rows = "".join(f"- name: {n}\n  cluster: {{server: 'https://{s}'}}\n" for n, s in servers.items())
+    def ca(server):  # what tells two clusters apart, whatever they are called
+        return base64.b64encode(server.encode()).decode()
+
+    rows = "".join(f"- name: {n}\n  cluster: {{server: 'https://{s}', certificate-authority-data: {ca(s)}}}\n" for n, s in servers.items())
     contexts = "".join(f"- name: {n}\n  context: {{cluster: {n}, user: u}}\n" for n in servers)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"apiVersion: v1\nkind: Config\ncurrent-context: {current}\nclusters:\n{rows}contexts:\n{contexts}"
@@ -233,3 +237,75 @@ def test_with_several_files_the_saved_name_is_used_only_for_the_saved_cluster(ma
                        both) == "None"
     first = {**machine.shell, "KUBECONFIG": os.pathsep.join([machine.other, zero])}
     assert machine.ask(START, first) == "other-b"
+
+
+# ── commands run for the person, or copied by them ───────────────────────────
+
+def test_a_command_run_under_try_reaches_the_watched_cluster(machine, monkeypatch):
+    """Chosen: "b". kubectl's own current context: "a". The change went to "a", and "b" was watched: no undo timer at all."""
+    import json
+    import shutil
+
+    from typer.testing import CliRunner
+
+    from backend.harness import undo
+    from sniffdog import cli, try_cli
+
+    connect.choose("b", machine.default)
+    monkeypatch.setattr(undo, "list_deployments", lambda *a: [])
+    monkeypatch.setattr(undo, "snapshot_others", lambda *a: {})
+    monkeypatch.setattr(undo, "may_arm", lambda *a: (True, ""))
+    monkeypatch.setattr(try_cli, "_metrics_for", lambda ctx: (None, ""))
+    monkeypatch.setattr(try_cli, "CLIENTS", lambda ctx: undo.Clients(apps=None, core=None, context=kube.current_context(ctx)))
+    used = []
+
+    def call(argv, env=None, **k):
+        files = env["KUBECONFIG"].split(os.pathsep)
+        used.append(kube.current_in(files))
+        if kubectl := shutil.which("kubectl"):  # what the real one makes of it; nothing is contacted
+            used.append(json.loads(subprocess.run([kubectl, "config", "view", "--minify", "-o", "json"], env=env, capture_output=True,
+                                                  text=True).stdout)["clusters"][0]["cluster"]["server"])
+        return 0
+
+    monkeypatch.setattr(try_cli.subprocess, "call", call)
+    out = CliRunner().invoke(cli.app, ["try", "--", "kubectl", "-n", "shop", "set", "env", "deploy/web", "A=1"])
+    assert out.exit_code == 0, out.output
+    assert used[0] == "b" and used[1:] in ([], ["https://default-b"]) and "on b" in out.output
+
+
+def test_the_persons_own_context_flag_and_current_context_are_left_alone(machine):
+    with kube.env_on("a") as env:
+        assert env.get("KUBECONFIG") == os.environ.get("KUBECONFIG")  # already the current one: nothing added
+    with kube.env_on("") as env:
+        assert env == dict(os.environ)
+    with kube.env_on("b") as env:
+        extra = env["KUBECONFIG"].split(os.pathsep)[0]
+        assert kube.current_in([extra]) == "b" and os.path.isfile(extra)
+    assert not os.path.exists(extra)
+
+
+def test_undo_refuses_another_cluster_of_the_same_name(machine):
+    from sniffdog import try_cli
+
+    connect.choose("b", machine.default)
+    clients = NS(api=kube.api_client(), context="b")
+    rec = {"id": "ch_1", "context": "b", "cluster": try_cli._cluster_id(clients)}
+    assert rec["cluster"]
+    assert try_cli._is_its_cluster(rec, clients)
+    connect.choose("b", machine.other)
+    elsewhere = NS(api=kube.api_client(), context="b")
+    assert not try_cli._is_its_cluster(rec, elsewhere)
+    assert try_cli._is_its_cluster({"id": "ch_2", "context": "b"}, elsewhere)  # recorded by an older version
+    assert not try_cli._is_its_cluster({**rec, "by": "someone-else"}, elsewhere)  # a colleague's change is no different
+
+
+def test_a_command_to_copy_works_in_the_persons_own_shell(machine):
+    assert connect.in_your_shell("kubectl -n shop get pods") == "kubectl -n shop get pods"
+    connect.choose("a", machine.default)
+    assert connect.in_your_shell("kubectl -n shop get pods") == "kubectl -n shop get pods"  # kubectl's current one anyway
+    connect.choose("b", machine.default)
+    assert connect.in_your_shell("kubectl -n shop get pods") == "kubectl --context b -n shop get pods"
+    assert connect.in_your_shell("sniffdog tune shop/web") == "sniffdog tune shop/web"
+    connect.choose("b", machine.other)
+    said = connect.in_your_shell("kubectl get pods")
+    assert said.startswith("kubectl --kubeconfig ") and "other.yaml" in said and said.endswith(" --context b get pods")

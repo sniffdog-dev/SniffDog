@@ -272,6 +272,29 @@ def _connect(context: Optional[str]) -> U.Clients:
         kit.fail(exc, context or "")
 
 
+def _cluster_id(clients) -> str:
+    from backend.harness import kube
+
+    return kube.cluster_id(clients.context or None) if getattr(clients, "api", None) is not None else ""
+
+
+def _is_its_cluster(rec: dict, clients) -> bool:
+    """Is this the cluster the change was made on? A context name may mean another one by now, or on this machine."""
+    made_on = rec.get("cluster") or ""
+    here = _cluster_id(clients) if made_on else ""
+    return not made_on or not here or made_on == here
+
+
+def _connect_to(rec: dict) -> U.Clients:
+    clients = _connect(rec.get("context") or None)
+    if not _is_its_cluster(rec, clients):
+        _console().print(f"[red]error:[/] {escape(rec['id'])} was made on another cluster that is also called "
+                         f"{escape(rec.get('context') or '?')}. Nothing was done. Choose that cluster with `sniffdog connect`, then "
+                         "run this again.")
+        raise typer.Exit(1)
+    return clients
+
+
 def _read(console, fn, context: str = ""):
     return kit.guarded(fn, context)
 
@@ -354,10 +377,14 @@ def try_cmd(
     watcher_pre = U.Watcher(clients, ns, [], NOW(), metrics)
     levels = watcher_pre.baseline([n for n in named if n in before]) if metrics else {}
 
-    console.print(f"  [muted]running[/]  {escape(shown)}")
+    on = f"[muted] on [/]{escape(clients.context)}" if clients.context else ""
+    console.print(f"  [muted]running[/]{on}  {escape(shown)}")
     started = NOW()
     try:
-        code = subprocess.call(_resolve(argv))
+        from backend.harness import kube
+
+        with kube.env_on(clients.context) as env:  # the cluster that is watched, whatever kubectl's own current context is
+            code = subprocess.call(_resolve(argv), env=env)
     except FileNotFoundError:
         console.print(f"[red]error:[/] {escape(argv[0])} was not found on PATH. Nothing ran, nothing changed.")
         raise typer.Exit(127) from None
@@ -394,6 +421,7 @@ def try_cmd(
     deadline = NOW() + seconds
     record = {"id": rid, "created": started, "armed_at": NOW(), "deadline": deadline, "seconds": seconds,
               "command": shown, "namespace": ns, "context": clients.context or ctx or "", "status": U.ARMED,
+              "cluster": _cluster_id(clients),
               "reason": "", "exit_code": code, "detached": detach, "auto": not no_auto, "helm": target["helm"],
               "changes": [c.to_dict() for c in changes], "before_metrics": levels,
               "after_generation": {n: e.get("generation") for n, e in after.items()
@@ -697,7 +725,7 @@ def keep(change_id: Optional[str] = typer.Argument(None, help="the change id (le
         console.print(f"[change]too late:[/] {escape(rec['id'])}'s timer has already fired. "
                       "[accent]sniffdog try[/] shows what it did.")
         raise typer.Exit(1)
-    clients = _connect(rec.get("context") or None)
+    clients = _connect_to(rec)
     removed = U.disarm(clients, rec["namespace"], rec["id"])
     _finish(rec, U.KEPT, "kept by a person", NOW())
     _telemetry(U.KEPT, bool(removed), bool(rec.get("detached")))
@@ -718,7 +746,7 @@ def undo_cmd(change_id: Optional[str] = typer.Argument(None, help="the change id
     if rec.get("status") == U.NO_CHANGE:
         console.print(f"{escape(rec['id'])} changed nothing, so there is nothing to undo.")
         return
-    clients = _connect(rec.get("context") or None)
+    clients = _connect_to(rec)
     changes = [U.Change.from_dict(c) for c in rec.get("changes") or []]
     moved = []
     for c in changes:
@@ -796,7 +824,7 @@ def changes_cmd(as_json: bool = typer.Option(False, "--json"),
                 cache[key] = CLIENTS(key or None)
             except Exception:  # noqa: BLE001 - no cluster now: show what is known
                 cache[key] = None
-        return cache[key]
+        return cache[key] if cache[key] is not None and _is_its_cluster(rec, cache[key]) else None
 
     records = [reconcile(r, clients_for) for r in U.all_records(limit)]
     if as_json:
