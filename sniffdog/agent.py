@@ -168,6 +168,7 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
                           for p in plan.get("proposals", [])],
             "blocked": [b.get("reasons") for b in plan.get("blocked", [])],
             "notes": plan.get("notes"),
+            **({"hints": plan["hints"]} if plan.get("hints") else {}),
         })
 
     async def list_fixes(status: str = "", service: str = "") -> str:

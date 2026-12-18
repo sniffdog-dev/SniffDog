@@ -75,6 +75,7 @@ class ModelRequest:
     max_proposals: int = 3
     runbooks: list[dict] = field(default_factory=list)  # runbook_view() of procedures for this failure
     recent_logs: list[str] = field(default_factory=list)  # sanitized, untrusted evidence
+    hints: list[str] = field(default_factory=list)  # an add-on's planning hints; absent from the message when empty
 
 
 class ModelOutputError(RuntimeError):
@@ -193,6 +194,7 @@ def build_user_message(req: ModelRequest) -> str:
             "runbooks": req.runbooks,
             "recent_logs": req.recent_logs,
             "max_proposals": req.max_proposals,
+            **({"hints": req.hints} if req.hints else {}),
         },
         default=str,
     )
