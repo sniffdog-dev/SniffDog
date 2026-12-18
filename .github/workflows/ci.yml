@@ -40,6 +40,23 @@ jobs:
         env: {SNIFFDOG_REQUIRE_CLUSTER: "1"}  # a skipped cluster test must fail here, not pass silently
         run: python -m pytest tests/integration/test_k8s_cluster.py -q -rs
 
+  kind-cluster-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - name: a cluster with two workers
+        run: |
+          printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes: [{role: control-plane}, {role: worker}, {role: worker}]\n' > kind.yaml
+      - uses: helm/kind-action@v1
+        with: {cluster_name: sniffdog-test, version: v0.24.0, config: kind.yaml}
+      - run: pip install -e ".[dev]"
+      - name: silent on a healthy cluster, and every planted fault named
+        env: {SNIFFDOG_BREAK_CLUSTER: "1"}  # disposable: the test breaks DNS and stops a node
+        run: python -m pytest tests/integration/test_cluster_checks.py -q -rs -s
+
   kind-prometheus:
     runs-on: ubuntu-latest  # Sniffdog finds a real kube-prometheus-stack by itself: no URL, no port-forward
     steps:
