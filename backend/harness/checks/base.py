@@ -93,6 +93,7 @@ METRICS: dict[str, str] = {
                    "(rate(apiserver_admission_webhook_admission_duration_seconds_bucket[5m])))",
     "pod_memory_of_limit": 'max by (namespace, pod, container) (container_memory_working_set_bytes{container!=""}) / '
                            'max by (namespace, pod, container) (kube_pod_container_resource_limits{resource="memory"})',
+    "pod_memory_working_set": 'sum by (namespace, pod) (container_memory_working_set_bytes{container!=""})',
     "pod_throttled": 'sum by (namespace, pod) (rate(container_cpu_cfs_throttled_periods_total{container!=""}[15m])) / '
                      'sum by (namespace, pod) (rate(container_cpu_cfs_periods_total{container!=""}[15m]))',
 }
