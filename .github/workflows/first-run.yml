@@ -6,7 +6,7 @@ on:
     inputs:
       from: {description: "install from the live installer (release) or this checkout (source)", default: release,
              type: choice, options: [release, source]}
-      paths: {description: "which paths to run", default: both, type: choice, options: [both, agent, referee]}
+      paths: {description: "which paths to run", default: both, type: choice, options: [both, agent, referee, show]}
   push: {branches: ["first-run/**"]}
 
 jobs:
@@ -36,6 +36,13 @@ jobs:
         run: |
           kubectl apply -f .github/first-run/incident.yaml
           kubectl -n shop rollout status deploy/checkout --timeout 5m
+          if [ "$PATHS" = show ]; then  # a rush: enough requests at once that the pods run out of memory, as in production
+            kubectl -n shop run rush --image=busybox:1.36 --restart=Never -- sh -c \
+              'for i in $(seq 24); do (end=$(($(date +%s) + 45)); while [ $(date +%s) -lt $end ]; do wget -q -T 2 -O /dev/null http://checkout/; done) & done; wait'
+            kubectl -n shop wait --for=jsonpath='{.status.phase}'=Succeeded pod/rush --timeout 3m
+            kubectl -n shop delete pod rush
+            kubectl -n shop rollout status deploy/checkout --timeout 5m
+          fi
           sleep 120  # a couple of minutes of traffic and memory readings before anyone looks
           kubectl -n shop get pods
       - name: install from this checkout
@@ -43,17 +50,39 @@ jobs:
         run: pip install .
       - name: recording tools
         run: |
-          pip install "asciinema>=2.4,<3"
+          pip install "asciinema>=2.4,<3" pexpect
+          sudo apt-get update -q && sudo apt-get install -qy fonts-jetbrains-mono fonts-dejavu-core ffmpeg
           sudo curl -fsSL -o /usr/local/bin/agg https://github.com/asciinema/agg/releases/latest/download/agg-x86_64-unknown-linux-gnu
           sudo chmod +x /usr/local/bin/agg
+      - name: the new look, recorded
+        if: env.PATHS == 'show'
+        env: {TERM: xterm-256color, COLORTERM: truecolor, PROMPT_TOOLKIT_NO_CPR: "1"}
+        run: |
+          mkdir -p "$OUT"
+          script -qec "stty cols 104 rows 34; asciinema rec --quiet --overwrite --cols 104 --rows 34 -c 'python .github/first-run/show.py' '$OUT/full.cast'" /dev/null
+          test ! -f "$OUT/failed.txt"
+      - name: what it ended with
+        if: always() && env.PATHS == 'show'
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.sniffdog/bin:$PATH"
+          python .github/first-run/show.py speed "$OUT/full.cast" "$OUT/show.cast"
+          agg --font-family "JetBrains Mono,DejaVu Sans Mono" --font-size 18 --line-height 1.35 --fps-cap 20 --last-frame-duration 4 \
+            --theme 0b0f14,e2e8f0,0f172a,f87171,34d399,fbbf24,60a5fa,c084fc,22d3ee,e2e8f0 "$OUT/show.cast" "$OUT/show.gif"
+          ffmpeg -loglevel error -y -i "$OUT/show.gif" -movflags +faststart -pix_fmt yuv420p -crf 20 \
+            -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" "$OUT/show.mp4"
+          ls -la "$OUT"
+          sniffdog referee scorecard > "$OUT/referee-verdict.txt" 2>&1 || true
+          kubectl -n shop get deploy checkout -o jsonpath='{.spec.template.spec.containers[0].env}' | tee "$OUT/shipped.txt"
+          ! grep -q '"420"' "$OUT/shipped.txt"  # the fix really reached the deployment
       - name: the first run, recorded
+        if: env.PATHS != 'show'
         run: |
           mkdir -p "$OUT"
           # script gives asciinema the terminal a person has; asciinema gives the recording
           script -qec "asciinema rec --quiet --overwrite --cols 110 --rows 32 -c 'bash .github/first-run/run.sh' '$OUT/first-run.cast'" /dev/null
           test ! -f "$OUT/failed.txt"
       - name: the GIF
-        if: always()
+        if: always() && env.PATHS != 'show'
         run: |
           test -f "$OUT/first-run.cast" && agg --speed 1 --idle-time-limit 1.5 --font-size 16 \
             "$OUT/first-run.cast" "$OUT/first-run.gif" || true
