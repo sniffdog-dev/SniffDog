@@ -158,7 +158,7 @@ def _quoted(word: str) -> str:
 
     if re.fullmatch(r"[\w@:/\\.+-]+", word):
         return word
-    return '"' + word.replace('"', '`"') + '"' if os.name == "nt" else shlex.quote(word)
+    return "'" + word.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(word)
 
 
 def _first_with(context: str, files: list[str]) -> str:

@@ -388,3 +388,45 @@ def test_every_spelling_of_a_context_is_the_one_watched(argv):
     from backend.harness import undo
 
     assert undo.command_target(argv)["context"] == "b"
+
+
+@pytest.mark.parametrize("argv,own", [(["kubectl", "config", "use-context", "a"], True), (["./deploy", "config"], False),
+                                      (["make", "config"], False), (["kubectl.exe", "config", "view"], True), (["kubectl", "apply"], False)])
+def test_only_kubectl_config_is_about_the_persons_own_file(argv, own):
+    from sniffdog.try_cli import _edits_kubeconfig
+
+    assert _edits_kubeconfig(argv) is own
+
+
+@pytest.mark.parametrize("argv,option", [(["kubectl", "-shttps://x", "apply"], "-s"), (["env", "KUBECONFIG=x", "kubectl", "apply"], "KUBECONFIG"),
+                                         (["kubectl", "--show-labels", "get", "pods"], ""), (["helm", "-set", "x"], ""),
+                                         (["kubectl", "set", "env", "deploy/web", "KUBECONFIG=x"], "")])
+def test_more_ways_to_go_elsewhere(argv, option):
+    from sniffdog.try_cli import _goes_elsewhere
+
+    assert _goes_elsewhere(argv) == option
+
+
+def test_a_new_address_is_a_doubt_and_not_a_refusal(machine, monkeypatch, capsys):
+    """Without a certificate only the address tells clusters apart, and a VPN or a new name changes it: say so, go on."""
+    from sniffdog import try_cli
+
+    connect.choose("b", machine.default)
+    monkeypatch.setattr(try_cli, "CLIENTS", lambda ctx: NS(api=kube.api_client(), context="b"))
+    monkeypatch.setattr(kube, "cluster_mark", lambda ctx=None: "at:2222")
+    said = []
+    monkeypatch.setattr(try_cli, "_console", lambda: NS(print=lambda text, **k: said.append(text)))
+    assert try_cli._connect_to({"id": "ch_1", "context": "b", "cluster": "at:1111"}).context == "b"
+    assert "address" in said[0]
+
+
+def test_helms_own_variable_does_not_win_over_the_watched_cluster(machine, monkeypatch):
+    monkeypatch.setenv("HELM_KUBECONTEXT", "a")
+    for context in ("a", "b"):
+        with kube.env_on(context) as env:
+            assert env["HELM_KUBECONTEXT"] == context
+
+
+def test_powershell_does_not_expand_a_copied_name(monkeypatch):
+    monkeypatch.setattr(connect, "os", NS(name="nt"))
+    assert connect._quoted("a$b`c'd") == "'a$b`c''d'" and connect._quoted("prod-eu") == "prod-eu"

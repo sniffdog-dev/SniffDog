@@ -280,20 +280,33 @@ def _cluster_id(clients) -> str:
 
 
 def _is_its_cluster(rec: dict, clients) -> bool:
-    """Is this the cluster the change was made on? A context name may mean another one by now, or on this machine. Only
-    two marks of the same kind that differ say no: an undo must not be refused over a doubt."""
+    """Is this the cluster the change was made on? A context name may mean another one by now, or on this machine. Only two
+    certificate authorities that differ say no: an undo must not be refused over a doubt."""
     made_on = rec.get("cluster") or ""
-    here = _cluster_id(clients) if made_on else ""
-    return made_on[:3] != here[:3] or made_on == here
+    here = _cluster_id(clients) if made_on.startswith("ca:") else ""
+    return not here.startswith("ca:") or made_on == here
 
 
 _ELSEWHERE = {"kubectl": ("--kubeconfig", "--server", "-s", "--cluster"), "helm": ("--kubeconfig", "--kube-apiserver")}
 
 
+def _program(argv: list[str]) -> str:
+    return re.split(r"[\\/]", argv[0])[-1].lower().removesuffix(".exe") if argv else ""
+
+
+def _edits_kubeconfig(argv: list[str]) -> bool:
+    """`kubectl config ...` changes the person's kubeconfig, not a cluster: it gets their file as it is."""
+    return _program(argv) == "kubectl" and argv[1:2] == ["config"]
+
+
 def _goes_elsewhere(argv: list[str]) -> str:
     """The option with which a command picks its cluster itself, past what is being watched; empty when there is none."""
-    program = re.split(r"[\\/]", argv[0])[-1].lower().removesuffix(".exe") if argv else ""
+    program = _program(argv)
     own = argv[1:argv.index("--")] if "--" in argv else argv[1:]
+    if program == "env" and any(tok.startswith("KUBECONFIG=") for tok in own):
+        return "KUBECONFIG"
+    if program == "kubectl" and any(re.match(r"-s[^-=]", tok) for tok in own):  # -shttps://...
+        return "-s"
     return next((o for tok in own for o in _ELSEWHERE.get(program, ()) if tok == o or tok.startswith(f"{o}=")), "")
 
 
@@ -304,6 +317,9 @@ def _connect_to(rec: dict, force: bool = False) -> U.Clients:
                          f"{escape(rec.get('context') or '?')}. Nothing was done. Choose that cluster with `sniffdog connect`, then "
                          "run this again. If you are sure it is the same cluster: sniffdog try undo --force.")
         raise typer.Exit(1)
+    if (made_on := rec.get("cluster") or "").startswith("at:") and made_on != _cluster_id(clients):
+        _console().print(f"  [change]▲[/] [muted]{escape(rec.get('context') or 'the cluster')} now has another address than when "
+                         "this change was made.[/]")
     return clients
 
 
@@ -399,8 +415,7 @@ def try_cmd(
     try:
         from backend.harness import kube
 
-        own_config = "config" in argv[1:2]  # `kubectl config ...` edits the person's kubeconfig: that one, not ours
-        with kube.env_on("" if own_config else clients.context) as env:  # the cluster that is watched, whatever kubectl's own current context is
+        with kube.env_on("" if _edits_kubeconfig(argv) else clients.context) as env:  # the cluster that is watched, whatever kubectl's own current context is
             code = subprocess.call(_resolve(argv), env=env)
     except FileNotFoundError:
         console.print(f"[red]error:[/] {escape(argv[0])} was not found on PATH. Nothing ran, nothing changed.")

@@ -56,6 +56,8 @@ def env_on(context: str):
     They read KUBECONFIG and nothing of ours, so a small file that only names the current context is put in front of it: the
     first file that names one wins. A --context in the command itself still beats it."""
     env = dict(os.environ)
+    if context and "HELM_KUBECONTEXT" in env:
+        env["HELM_KUBECONTEXT"] = context  # Helm puts its own variable before any file
     files = (_kubeconfig() or "").split(os.pathsep)
     if not context or current_in(files) == context or not any(context in contexts_in(f) for f in files):
         yield env
