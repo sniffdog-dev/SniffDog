@@ -67,7 +67,7 @@ export const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'How much does Sniffdog cost?',
-    a: 'Sniffdog is free and open source under Apache-2.0, including for commercial work on production clusters. The Team plan is a hosted service that shares fix history, approvals and receipts across your team: $199 a month for 10 people, with a 14-day free trial and no card required. You are never charged automatically. You pay your model provider directly for the tokens you use.',
+    a: 'Sniffdog is free and open source under Apache-2.0, including for commercial work on production clusters. The Team plan is a hosted service that shares fix history, approvals and receipts across your team: $199 a month for 10 people, with a 14-day free trial and no card required, and a trial never turns into a charge on its own. You pay your model provider directly for the tokens you use.',
   },
   {
     q: 'Is Sniffdog open source?',

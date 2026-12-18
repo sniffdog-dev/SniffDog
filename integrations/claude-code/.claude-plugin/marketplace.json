@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
   "name": "sniffdog",
-  "description": "Sniffdog's plugin for Claude Code: Kubernetes fixes proven against an unchanged copy before production.",
+  "description": "Sniffdog's plugin for Claude Code: Kubernetes fixes tested against an unchanged copy before the Deployment changes.",
   "owner": {
     "name": "Sniffdog",
     "email": "hello@sniffdog.dev"
