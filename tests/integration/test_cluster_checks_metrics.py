@@ -16,6 +16,8 @@ from sniffdog import checkup, kit
 pytestmark = pytest.mark.skipif(not os.getenv("SNIFFDOG_TEST_CHECK_METRICS"), reason="needs a full kube-prometheus-stack")
 
 # No data here is right: kind's volumes report no usage, and a healthy cluster may have had no failure to count
+# (the exporter skips overlay filesystems, which is what / is in kind: those two queries are tried on /var instead)
+ROOT_DISK = {"node_disk_available", "node_inodes_free"}
 MAY_BE_EMPTY = {"volume_free", "volume_inodes_free", "dns_servfail", "api_errors", "pod_throttled"}
 
 
@@ -28,14 +30,15 @@ def test_every_query_is_valid_answered_and_quiet_on_a_healthy_cluster():
         with prom.endpoint.client() as http:
             return http.get("/api/v1/query", params={"query": query}).json()
 
-    invalid = {name: body for name, q in METRICS.items() if (body := ask(q)).get("status") != "success"}
+    queries = {name: q.replace('mountpoint="/"', 'mountpoint="/var"') if name in ROOT_DISK else q for name, q in METRICS.items()}
+    invalid = {name: body for name, q in queries.items() if (body := ask(q)).get("status") != "success"}
     assert invalid == {}
 
     end, empty = time.time() + 600, set(METRICS)
     while empty - MAY_BE_EMPTY and time.time() < end:
-        empty = {name for name in empty if not ask(METRICS[name])["data"]["result"]}
+        empty = {name for name in empty if not ask(queries[name])["data"]["result"]}
         time.sleep(0 if not empty - MAY_BE_EMPTY else 10)
-    for name, q in METRICS.items():
+    for name, q in queries.items():
         rows = ask(q)["data"]["result"]
         print(f"{name}: {len(rows)} series, e.g. {json.dumps(rows[0]) if rows else 'none'}")
     assert empty - MAY_BE_EMPTY == set(), "no data for these"
