@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import time
 from pathlib import Path
 
@@ -81,7 +82,8 @@ def probe_pod(targets: list[tuple[str, str]], dns: str) -> dict:
     Positive control: the sandbox's own DNS must answer, or the probe itself is broken."""
     checks = [("dns", dns, True)] + [(label, addr, False) for label, addr in targets]
     script = " ; ".join(
-        f"if /agnhost connect {addr} --timeout=4s >/dev/null 2>&1; then echo '{label}=open'; else echo '{label}=closed'; fi"
+        f"if /agnhost connect {addr} --timeout=4s >/dev/null 2>&1; then echo {shlex.quote(label + '=open')}; "
+        f"else echo {shlex.quote(label + '=closed')}; fi"
         for label, addr, _ in checks)
     return {"apiVersion": "v1", "kind": "Pod",
             "metadata": {"name": "sniffdog-walls-probe", "namespace": "default", "labels": {"sniffdog.io/probe": "walls"}},
@@ -92,7 +94,8 @@ def probe_pod(targets: list[tuple[str, str]], dns: str) -> dict:
 
 def read_probe(log: str, targets: list[tuple[str, str]]) -> tuple[bool | None, list[str]]:
     """(walls hold? None when the probe could not tell, what got through or why it could not tell)."""
-    seen = dict(line.split("=", 1) for line in (log or "").split() if "=" in line)
+    # one answer per line: a target's name holds spaces
+    seen = dict(line.strip().rsplit("=", 1) for line in (log or "").splitlines() if "=" in line)
     if seen.get("dns") != "open":
         return None, ["the probe could not reach the sandbox's own DNS, so its other results mean nothing"]
     leaks = [label for label, _ in targets if seen.get(label) != "closed"]
