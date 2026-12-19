@@ -13,8 +13,8 @@ const ld = (o) => `<script type="application/ld+json">${JSON.stringify({ '@conte
   .replace(/</g, '\\u003c')}</script>`;
 
 const ORG = { '@type': 'Organization', '@id': `${SITE}/#org`, name: 'Sniffdog', url: `${SITE}/`,
-  logo: `${SITE}/favicon.svg`, email: 'hello@sniffdog.dev', sameAs: [sourceRepo, pluginRepo] };
-const ORG_REF = { '@type': 'Organization', name: 'Sniffdog', url: `${SITE}/`, logo: `${SITE}/favicon.svg` };
+  logo: `${SITE}/logo.png`, email: 'hello@sniffdog.dev', sameAs: [sourceRepo, pluginRepo] };
+const ORG_REF = { '@type': 'Organization', name: 'Sniffdog', url: `${SITE}/`, logo: `${SITE}/logo.png` };
 const WEBSITE = { '@type': 'WebSite', '@id': `${SITE}/#website`, name: 'Sniffdog', url: `${SITE}/`,
   publisher: { '@id': `${SITE}/#org` } };
 const APP = {
