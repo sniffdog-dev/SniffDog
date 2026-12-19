@@ -1,6 +1,6 @@
 ---
 name: prove-fix
-description: Use when you are about to fix a problem in a running Kubernetes workload (a crash loop, OOM kills, high error rate or latency, a bad image or env var, wrong resource limits). Sends the fix to the Sniffdog referee, which tests it on a copy of the workload against an unchanged copy before production, instead of changing the live cluster with kubectl or helm.
+description: Use when you are about to fix a problem in a running Kubernetes workload (a crash loop, OOM kills, high error rate or latency, a bad image or env var, wrong resource limits). Sends the fix to the Sniffdog referee, which tests it on a copy of the workload against an unchanged copy before the original Deployment changes, instead of changing the live cluster with kubectl or helm.
 argument-hint: "[what's wrong, e.g. checkout is OOMKilled in shop]"
 ---
 

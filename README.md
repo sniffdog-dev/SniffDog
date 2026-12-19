@@ -93,8 +93,8 @@ first. The test said "not proven", Sniffdog wouldn't ship it, and the smaller ca
 
 ## Privacy
 
-Nothing about your cluster is sent to us. The model provider you configure receives your questions and what the agent
-reads to answer them: pod logs (secrets redacted, output truncated), events, metric query results and saved notes.
+Without the Team plan, nothing about your cluster is sent to us. The model provider you configure receives your
+questions and what the agent reads to answer them: pod logs (secrets redacted, output truncated), events, metric query results and saved notes.
 Sniffdog receives usage statistics (a random install ID, the version, operating system and processor, and counts of
 sessions, fixes and verdicts) and, if you register, your email. Registration is optional. `SNIFFDOG_TELEMETRY=off` (or
 `DO_NOT_TRACK=1`) stops the statistics, and `sniffdog unregister` deletes your email and this install's usage records.

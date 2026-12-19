@@ -109,7 +109,7 @@ Under `block`, a command wrapped in `sniffdog try -- ...` is stopped like the co
 - Sniffdog won't copy a workload that isn't safe to copy: one with no Service, a queue worker, or one with persistent
   volumes or host ports. It tells you why. Annotate a Deployment `sniffdog.io/clone-safe=false` to forbid copying it.
 - A statistical test decides whether the difference is real, and stops early if things get worse. False "proven"
-  verdicts are kept under 5%, checked in simulation and on live traffic in our CI, not yet on a large set of production
+  verdicts are kept under 5% in our tests, which include live traffic. That is not yet checked on a large set of production
   incidents.
 
 ## On a team
@@ -162,8 +162,8 @@ Change them with `/plugin`, then sniffdog, then configure.
 
 ## Privacy
 
-Nothing about your cluster is sent to us. Claude Code's model provider receives the conversation, as with anything you
-do in Claude Code. Sniffdog receives usage statistics (version, operating system, and counts of sessions, fixes and
+Without the Team plan, nothing about your cluster is sent to us. Claude Code's model provider receives the
+conversation, as with anything you do in Claude Code. Sniffdog receives usage statistics (version, operating system, and counts of sessions, fixes and
 verdicts), and the CLI's first interactive run offers to register your email, which is optional (press Enter to skip).
 Set `SNIFFDOG_TELEMETRY=off` to stop the statistics; registration is then not offered. `sniffdog unregister` deletes your
 email and this install's usage records. With the Team plan, your team's fix records are stored on the Team service.
