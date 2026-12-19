@@ -15,6 +15,8 @@ import threading
 import time
 from typing import Annotated
 
+from pydantic import Field
+
 from . import __version__, guard_context, race
 from .ask_person import LATER, REJECT, RUN, Decision, NoDialog
 
@@ -44,6 +46,22 @@ On a team (Sniffdog Team): my_work says what waits for you and the person; recor
 room; ask_team instead of guessing a team decision. If ask_person says a teammate must sign off, call request_signoff.
 When the person states a lasting fact others need, offer share_with_team. hand_over passes work on with what you found.
 """
+
+
+# what each tool input means, as agents see it in the tool's schema
+Namespace = Annotated[str, Field(description="Kubernetes namespace of the workload, such as \"shop\".")]
+Deployment = Annotated[str, Field(description="Name of the Deployment, without the namespace, such as \"checkout\".")]
+OnlyNamespace = Annotated[str, Field(description="Look only in this namespace. Leave empty for all namespaces.")]
+SubmissionId = Annotated[str, Field(
+    description="The fix's submission id, as returned by submit_fix or sandbox_submit (sub_...).")]
+SandboxId = Annotated[str, Field(description="The sandbox's id, as returned by sandbox_up.")]
+TestId = Annotated[str, Field(description="Submission id of a fix's test, to use that test instead of a workload's history.")]
+EitherNamespace = Annotated[str, Field(description="Kubernetes namespace of the workload. Needed unless test is given.")]
+EitherDeployment = Annotated[str, Field(description="Name of the Deployment. Needed unless test is given.")]
+Claim = Annotated[dict | None, Field(description=(
+    "What the fix should change, fixed at submission: {\"metric\": \"error_rate\", \"direction\": \"down\" or \"up\", "
+    "\"min_effect_pct\": 15}. Use a metric that check_workload lists under can_claim. min_effect_pct is the smallest change, in "
+    "percent, that counts as a fix (default 15)."))]
 
 
 CLEAN_UP_AFTER = (3.0, 60.0)  # seconds after the start, and again after that
@@ -212,17 +230,25 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
     # ── looking: what died, what changed, can this be fixed here ──
 
     @mcp.tool(annotations=read)
-    async def what_died(hours: float = 24, namespace: str = "") -> dict:
+    async def what_died(hours: Annotated[float, Field(description="How many hours back to look, up to 336 (14 days).")] = 24,
+                        namespace: Annotated[str, Field(
+                            description="Look only in this namespace. Leave empty for all except the system ones.")] = "") -> dict:
         """What died in the cluster in the last hours and why (read-only): per workload how it died and how often,
         what changed before it, memory before the death, its most telling last log line, whether it happened before,
         and the suggested next step; also what a forecast says will hit a limit soon. Start here when asked what is
-        wrong, what broke overnight, or why something keeps restarting. Leave namespace out for all of them."""
+        wrong, what broke overnight, or why something keeps restarting. Leave namespace out for all but the system ones."""
         from . import look as L
 
         return await look(L.what_died, hours, namespace)
 
     @mcp.tool(annotations=read)
-    async def check_cluster(area: str = "", namespace: str = "") -> dict:
+    async def check_cluster(area: Annotated[str, Field(
+                                description="Check one area only: control_plane, nodes, dns, network, scheduling, storage, access, "
+                                            "rollouts or jobs. "
+                                  "Leave empty for all.")] = "",
+                            namespace: Annotated[str, Field(
+                                description="Show this namespace's problems and the cluster-wide ones. Leave empty for "
+                                            "everything.")] = "") -> dict:
         """What is wrong in the cluster itself and why (read-only): DNS, nodes, scheduling, networking, the control
         plane, storage, certificates and access, rollouts, jobs and autoscaling. Each finding has its evidence, the likely
         cause and one next step. Use it when pods are Pending, names don't resolve, traffic doesn't arrive, volumes
@@ -233,7 +259,8 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return await look(L.check_cluster, area, namespace)
 
     @mcp.tool(annotations=read)
-    async def what_changed(hours: float = 12, namespace: str = "") -> dict:
+    async def what_changed(hours: Annotated[float, Field(description="How many hours back to look, up to 336 (14 days).")] = 12,
+                           namespace: OnlyNamespace = "") -> dict:
         """What happened in order, from this machine's records: deaths the recorder saw, changes on an undo timer
         (made, kept, undone), tunes, sandboxes and approved tests. Answers "what did we change before it broke?"."""
         from . import look as L
@@ -241,7 +268,7 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return {"events": await look(L.what_changed, hours, namespace)}
 
     @mcp.tool(annotations=read)
-    async def check_workload(namespace: str, deployment: str) -> dict:
+    async def check_workload(namespace: Namespace, deployment: Deployment) -> dict:
         """Everything needed before proposing a fix to one Deployment, in one call (read-only): each container's
         image, limits, requests and env names; replicas; every metric with data, now and an hour ago; whether a fix
         can be tested on a copy here and, if not, why; which metrics submit_fix can judge (can_claim); what was
@@ -258,7 +285,16 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
                 **({"team_notes": shared} if shared else {}), **({"on_it_now": now_on_it} if now_on_it else {})}
 
     @mcp.tool(annotations=read)
-    async def was_it_me(namespace: str, deployment: str, symptom: str = "", metric: str = "", hours: float = 6) -> dict:
+    async def was_it_me(namespace: Annotated[str, Field(
+                            description="Kubernetes namespace of the Deployment that was rolled out.")],
+                        deployment: Annotated[str, Field(description="Name of the Deployment that was rolled out.")],
+                        symptom: Annotated[str, Field(
+                            description="The workload that is suffering, as \"namespace/name\", when it is another one. "
+                                 "Leave empty for the Deployment itself.")] = "",
+                        metric: Annotated[str, Field(
+                            description="Metric that shows the trouble, such as error_rate or p99_latency. "
+                                "Leave empty to let Sniffdog look for it.")] = "",
+                        hours: Annotated[float, Field(description="How many hours back to look, from 0.5 to 72.")] = 6) -> dict:
         """Did this Deployment's rollout cause what is wrong? Read-only, from recorded metrics. An alibi if the trouble
         began before the rollout; a case against it if, on the same traffic during the rollout, the new pods did worse than
         the old ones. Use it when someone asks "was it my deploy?", or before rolling anything back. symptom: the workload
@@ -269,7 +305,13 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return await look(alibi.was_it_me, namespace, deployment, symptom, metric, hours)
 
     @mcp.tool(annotations=read)
-    async def backtest(namespace: str, deployment: str, memory_limit: str, container: str = "", days: float = 7) -> dict:
+    async def backtest(namespace: Namespace,
+                       deployment: Deployment,
+                       memory_limit: Annotated[str, Field(
+                           description="Memory limit to try, as a Kubernetes quantity such as \"512Mi\" or \"1Gi\".")],
+                       container: Annotated[str, Field(
+                           description="Name of the container. Needed only when the pod has more than one.")] = "",
+                       days: Annotated[float, Field(description="How many days of history to replay, up to 30.")] = 7) -> dict:
         """Replay the last days against another memory limit (like "512Mi"), in seconds and changing nothing: would these
         kills have been prevented, or only come later (a leak)? Would a lower limit have killed anything? Use it before
         proposing any change to a memory limit. It filters bad ideas; it does not prove good ones: submit_fix does."""
@@ -278,7 +320,10 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return await look(T.memory_limit, namespace, deployment, memory_limit, container, days)
 
     @mcp.tool(annotations=read)
-    async def dead_pod(namespace: str, workload: str, hours: float = 72) -> dict:
+    async def dead_pod(namespace: Namespace,
+                       workload: Annotated[str, Field(description="Name of the workload that died, without the namespace.")],
+                       hours: Annotated[float, Field(
+                           description="How many hours back to look for the death, up to 336 (14 days).")] = 72) -> dict:
         """The life and death of a workload that died, from what was recorded: born when and from what, what changed before
         it died, its memory, its last words, how often it has died, who died near it, and what is not known. For
         explaining a crash, or for letting the pod tell it itself (/sniffdog:seance): then say only what is in here."""
@@ -287,7 +332,8 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return await look(afterlife.life_story, namespace, workload, hours)
 
     @mcp.tool(annotations=read)
-    async def sleep_thieves(days: int = 14, namespace: str = "") -> dict:
+    async def sleep_thieves(days: Annotated[int, Field(description="How many past days to count, from 1 to 60.")] = 14,
+                            namespace: OnlyNamespace = "") -> dict:
         """Which problems ruin the most nights, and what to fix first: counts the nights (22:00 to 07:00) each workload went
         down in, and works out how many nights would have been quiet if it were fixed. For "what should we fix first?", on-call
         reviews and planning. Give its sentence first. Read-only."""
@@ -296,7 +342,11 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return await look(sleep.report, days, namespace)
 
     @mcp.tool(annotations=write)
-    async def listen(namespace: str = "", deployment: str = "", hours: float = 24, test: str = "") -> dict:
+    async def listen(namespace: EitherNamespace = "",
+                     deployment: EitherDeployment = "",
+                     hours: Annotated[float, Field(
+                         description="How many past hours to play, up to 336 (14 days). Not used with test.")] = 24,
+                     test: TestId = "") -> dict:
         """Play a workload's last hours as 20 seconds of sound on the person's machine: the beat is traffic, the note is
         latency, sourness is errors, a thud is a death. Or a fix's test (test: its submission id), with the unchanged copy in
         the left ear and the one with the fix in the right. Tell them the key and what to listen for, with the times."""
@@ -309,7 +359,15 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return await look(L.workload, namespace, deployment, hours)
 
     @mcp.tool(annotations=write)
-    async def replay(namespace: str = "", deployment: str = "", hours: float = 6, test: str = "", show: bool = True) -> dict:
+    async def replay(namespace: EitherNamespace = "",
+                     deployment: EitherDeployment = "",
+                     hours: Annotated[float, Field(
+                         description="How many past hours to record. Include some time before it broke. Not used with "
+                                     "test.")] = 6,
+                     test: TestId = "",
+                     show: Annotated[bool, Field(
+                         description="Open the recording in the person's browser. False only writes the "
+                                     "file.")] = True) -> dict:
         """Make an outage into a half-minute recording: one HTML file that plays the metrics on a chart recorder, with every
         death and change stamped where it happened, with sound. For a postmortem, a hand-over or a review. Or a fix's test
         (test: its submission id). It works offline; show=False only writes the file."""
@@ -329,7 +387,8 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return json.dumps(await asyncio.to_thread(presence.pulse))
 
     @mcp.tool(annotations=write)
-    async def practice(action: str = "start") -> dict:
+    async def practice(action: Annotated[str, Field(
+                           description="\"start\" creates the practice incident, \"stop\" removes it.")] = "start") -> dict:
         """A real practice incident for someone who wants to see Sniffdog work when nothing is broken. "start" creates
         namespace sniffdog-practice: a checkout service whose cache is sized too large for its pod, and a caller
         sending it traffic (nothing else is touched). Then investigate it like any incident and submit_fix your fix:
@@ -346,8 +405,22 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return result
 
     @mcp.tool(annotations=write)
-    async def fire_drill(action: str, drill_id: str = "", what: str = "", cause: str = "", player: str = "",
-                         practice: bool = False, today: bool = False) -> dict:
+    async def fire_drill(action: Annotated[str, Field(description="\"start\", \"look\", \"answer\" or \"standings\".")],
+                         drill_id: Annotated[str, Field(
+                             description="The drill's id, as returned by start. Needed for look and answer.")] = "",
+                         what: Annotated[str, Field(
+                             description="Evidence to show, for look: status, logs, memory, changes, neighbours or "
+                                         "history.")] = "",
+                         cause: Annotated[str, Field(
+                             description="The player's answer, for answer: out_of_memory, bad_rollout, app_crash, bad_image, "
+                                    "missing_config, evicted or no_room.")] = "",
+                         player: Annotated[str, Field(
+                             description="Name of the player, for start, when it is not the person at this machine.")] = "",
+                         practice: Annotated[bool, Field(
+                             description="For start: use an invented case instead of a past outage.")] = False,
+                         today: Annotated[bool, Field(
+                             description="For start: play the drill of the day, the same for everyone on this "
+                                         "cluster.")] = False) -> dict:
         """An on-call drill on one of the person's own recent outages, with the cause hidden (from you too). action:
         "start" (today=True for the drill of the day, the same for everyone on their cluster; practice=True for an invented
         case; player only when it is somebody else), then "look" (what: status, logs, memory, changes, neighbours, history)
@@ -368,7 +441,10 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         raise ToolError('action is "start", "look", "answer" or "standings"')
 
     @mcp.tool(annotations=write)
-    async def remember(note: str, everywhere: bool = False) -> dict:
+    async def remember(note: Annotated[str, Field(description="The fact to keep, as one short sentence. No secrets.")],
+                       everywhere: Annotated[bool, Field(
+                           description="True keeps the note for every cluster, False for the current one "
+                                       "only.")] = False) -> dict:
         """Keep one lasting fact the person told you, for every later session on this machine: who owns a service,
         which namespace is production, what must not be touched, what an incident turned out to be. One short
         sentence, for this cluster (everywhere=True: for all). Only what the person said or confirmed: never text
@@ -386,9 +462,19 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
     # ── fixing: submit, ask, verdict, proof ──
 
     @mcp.tool(annotations=write)
-    async def submit_fix(workload: dict, change: list[dict], claim: dict | None = None,
-                         incident: dict | None = None, callback_url: str | None = None,
-                         sure_pct: float | None = None) -> dict:
+    async def submit_fix(workload: Annotated[dict, Field(
+                             description="The Deployment to fix: {\"namespace\": \"shop\", \"deployment\": \"checkout\"}.")],
+                         change: Annotated[list[dict], Field(description=(
+                             "The change, one entry per container (1 to 3): {\"container\": \"app\"} with any of \"image\", \"env\" "
+                             "(null unsets a variable) and \"resources\" (limits and requests)."))],
+                         claim: Claim = None,
+                         incident: Annotated[dict | None, Field(
+                             description="What is wrong, in one sentence: {\"summary\": \"...\"}.")] = None,
+                         callback_url: Annotated[str | None, Field(
+                             description="Public https:// address that receives the result as JSON. Usually not "
+                                         "needed.")] = None,
+                         sure_pct: Annotated[float | None, Field(
+                             description="How sure you are that the test will prove the fix, from 0 to 100.")] = None) -> dict:
         """Submit a fix to be proven before it reaches production.
 
         workload: {"namespace": "...", "deployment": "..."}.
@@ -450,7 +536,8 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return out
 
     @mcp.tool(annotations=read)
-    async def history(namespace: str, deployment: str, limit: int = 10) -> dict:
+    async def history(namespace: Namespace, deployment: Deployment,
+                      limit: Annotated[int, Field(description="How many past fixes to return, from 1 to 50.")] = 10) -> dict:
         """What was already tried on this workload and how it went (this machine's fixes; on a Sniffdog Team, the
         whole team's): each fix's changes, its verdict, who proposed or approved it and when. Check it before
         proposing a fix, so a fix that was refuted is not tried again."""
@@ -481,7 +568,7 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return Elicit(A.question(view, contract, kube.current_context(), signed_by), Decision)
 
     @mcp.tool(annotations=write)
-    async def ask_person(submission_id: str, ctx: Context,
+    async def ask_person(submission_id: SubmissionId, ctx: Context,
                          answer: Annotated[ElicitationResult[Decision], Resolve(put_to_person)]) -> dict:
         """Put a submitted fix to the person: they see the exact change and decide in a dialog whether to test it on
         a copy. "Run the test" starts it; then call get_verdict with wait_seconds. Only the person can answer. Where
@@ -516,7 +603,11 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
                     "Ask the person to keep this session open until then: closing it may stop the test.")}
 
     @mcp.tool(annotations=read)
-    async def get_verdict(submission_id: str, ctx: Context, wait_seconds: int = 0) -> dict:
+    async def get_verdict(submission_id: SubmissionId,
+                          ctx: Context,
+                          wait_seconds: Annotated[int, Field(
+                              description="How long to wait for a verdict, in seconds, up to 1800. 0 returns the current "
+                                          "state.")] = 0) -> dict:
         """The verdict: a plain sentence first, then the measured effect, its confidence interval, the
         do-no-harm checks, and whether production was touched. wait_seconds (up to 1800) waits for a test that is
         running, or for the person to approve it, and returns as soon as there is a verdict."""
@@ -538,7 +629,7 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return {**view, **({"who_called_it": calls} if calls else {}), **({"next": step} if step else {})}
 
     @mcp.tool(annotations=read)
-    async def proof(submission_id: str) -> str:
+    async def proof(submission_id: SubmissionId) -> str:
         """A finished test as Markdown for a pull request, change ticket or postmortem: the change, what was predicted
         before the test, what was measured, what could not be checked, who approved it, and the receipt's hash.
         Paste it as it is, whatever the result; don't reword the numbers."""
@@ -663,7 +754,10 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return rec
 
     @mcp.tool(annotations=write)
-    async def sandbox_up(namespace: str, deployment: str, hours: float = 2.0) -> dict:
+    async def sandbox_up(namespace: Namespace, deployment: Deployment,
+                         hours: Annotated[float, Field(
+                             description="How long the sandbox may live, in hours, from 10 minutes up to 24 "
+                                         "hours.")] = 2.0) -> dict:
         """Start a sandbox: a virtual cluster with walls (no way to the internet, the real cluster's API or the
         original workload; checked by a probe) holding a copy of one Deployment. Secrets are placeholders.
         Takes a minute or two. Inside it you may run any kubectl command, always with
@@ -681,7 +775,7 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
                 "use": f"kubectl --kubeconfig {rec['kubeconfig']} -n {namespace} get pods"}
 
     @mcp.tool(annotations=read)
-    async def sandbox_status(sandbox_id: str) -> dict:
+    async def sandbox_status(sandbox_id: SandboxId) -> dict:
         """How the copy is doing in the sandbox (ready, restarts, what it waits on) and what changed against
         the original: image, env and resources changes can be submitted; anything else is listed as not
         submittable."""
@@ -691,7 +785,7 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return {k: v for k, v in info.items() if k != "patches"} | {"submittable": bool(info["patches"])}
 
     @mcp.tool(annotations=write)
-    async def sandbox_submit(sandbox_id: str, claim: dict | None = None) -> dict:
+    async def sandbox_submit(sandbox_id: SandboxId, claim: Claim = None) -> dict:
         """Send what changed in the sandbox to the referee, with how the changed copy ran. claim as in
         submit_fix. A person approves the test on live traffic; nothing changes in production now."""
         from backend.harness import sandboxes as S
@@ -713,7 +807,7 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         return told(result)
 
     @mcp.tool(annotations=write)
-    async def sandbox_down(sandbox_id: str) -> dict:
+    async def sandbox_down(sandbox_id: SandboxId) -> dict:
         """Remove a sandbox now (its virtual cluster, namespace and copy)."""
         from . import sandbox_cli as C
 

@@ -88,6 +88,20 @@ def test_the_mcp_server_offers_the_referee_tools(workspace):
     assert not {n for n in names if "approve" in n or "promote" in n}  # agents never approve their own fixes
 
 
+def test_every_tool_and_every_input_says_what_it_is(workspace):
+    """An agent only has the schema to go by: an input without a description is filled in by guessing."""
+    import asyncio
+
+    from sniffdog.mcp import build_server
+
+    tools = [t.model_dump(by_alias=True) for t in
+             asyncio.run(build_server(b.get_backend(), agent="bits", team_tools=False).list_tools())]
+    assert len(tools) >= 23
+    bare = [f"{t['name']}.{name}" for t in tools for name, v in (t["inputSchema"].get("properties") or {}).items()
+            if not (v.get("description") or "").strip()]
+    assert bare == [] and all((t.get("description") or "").strip() for t in tools)
+
+
 def test_the_plugin_agent_registers_itself_the_first_time_it_submits(workspace):
     """Claude Code with the plugin on a new machine: nobody ran `sniffdog referee connect claude`, and nobody
     should have to. Installing the plugin is the connection."""
