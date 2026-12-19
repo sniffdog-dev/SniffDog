@@ -121,6 +121,14 @@ def changes_for(contract: FixContract, live: dict) -> list[Change]:
     return out  # restarts are not declarative: nothing to persist
 
 
+def unwritable(contract: FixContract) -> bool:
+    """Whether the fix changes something ``changes_for`` cannot express in the repository."""
+    plain = (ActionKind.RESTART_DEPLOYMENT, ActionKind.SCALE_DEPLOYMENT, ActionKind.PATCH_MEMORY_LIMIT,
+             ActionKind.PATCH_CONTAINER, ActionKind.NOTIFY, ActionKind.MANUAL)
+    return any(a.kind not in plain or (a.container_patch is not None and a.container_patch.beyond_git)
+               for a in contract.actions)
+
+
 # ── editing files without destroying them ───────────────────────────────────
 
 def _yaml():
@@ -510,7 +518,12 @@ class GitOpsHook:
 
     async def before_apply(self, contract: FixContract) -> str | None:
         ns, dep, _ = self._workload(contract)
-        if not dep or self.argo is None or self.config.source_for(ns, dep) is None:
+        if not dep or self.config.source_for(ns, dep) is None:
+            return None
+        if unwritable(contract):  # applied over Git's head it would be reverted, or silently drift
+            return (f"Git owns {ns}/{dep} and Sniffdog cannot write this kind of change into it: make it in the "
+                    "repository")
+        if self.argo is None:
             return None
         try:
             app = await asyncio.to_thread(self.argo.find_app, ns, dep)
@@ -537,7 +550,8 @@ class GitOpsHook:
         if contract.source == "agent":
             # proven on a copy: seal the verdict into its commit, but push only when a person promotes it
             if state.get("branch"):
-                await asyncio.to_thread(self.repo.add_trailers, contract.id, self._verdict_trailers(contract))
+                await asyncio.to_thread(self.repo.add_trailers, contract.id,
+                                        self._verdict_trailers(contract, evidence))
                 self._save(contract.id, state="proven")
                 return {"type": "gitops", "content": f"proven; {state['branch']} is ready for promotion"}
             return None
@@ -570,9 +584,10 @@ class GitOpsHook:
         path.write_text(new_text, encoding="utf-8")
         return diffs
 
-    def _verdict_trailers(self, contract: FixContract) -> dict[str, str]:
+    def _verdict_trailers(self, contract: FixContract, evidence: Evidence) -> dict[str, str]:
         receipt = self.receipt_fn(contract.id) if self.receipt_fn else None
-        trailers = {"Sniffdog-Verdict": "proven"}
+        # checked before and after on the workload itself is an improvement, never a proof
+        trailers = {"Sniffdog-Verdict": "improved" if evidence is Evidence.CANARY else "proven"}
         if receipt:
             trailers["Sniffdog-Receipt"] = str((receipt.get("integrity") or {}).get("chain_sha256", ""))
         return trailers
@@ -587,7 +602,7 @@ class GitOpsHook:
         title = f"fix({dep}): {what} [sniffdog {contract.id}, {evidence.value}]"
         commit = self.repo.commit_in(contract.id, [source.file], f"{title}\n\n{contract.hypothesis}",
                                      self.config.author, {"Sniffdog-Contract": contract.id,
-                                                          **self._verdict_trailers(contract)})
+                                                          **self._verdict_trailers(contract, evidence)})
         self.repo.push(contract.id)
         branch = self.repo.branch(contract.id)
         pr = self.prs.open(self.config.repo, branch, self.config.base_branch, title,

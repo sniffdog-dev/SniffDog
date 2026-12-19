@@ -153,6 +153,7 @@ def change_keys(contract) -> list[str]:
     keys: list[str] = []
     for a in contract.actions:
         p = getattr(a, "container_patch", None)
+        keys += _other_keys(a)
         if p is None:
             continue
         c = p.container
@@ -161,6 +162,30 @@ def change_keys(contract) -> list[str]:
         keys += [f"{c}:env:{k}" for k in sorted(p.env)]
         for kind, values in sorted(p.resources.items()):
             keys += [f"{c}:resources:{kind}.{name}" for name in sorted(values)]
+        keys += [f"{c}:{part}" for part in ("command", "args") if getattr(p, part, None) is not None]
+        keys += [f"{c}:probe:{kind}" for kind in sorted(getattr(p, "probes", None) or {})]
+    return keys
+
+
+def _other_keys(action) -> list[str]:
+    """The keys of the changes that are not one container's settings."""
+    keys: list[str] = []
+    if getattr(getattr(action, "kind", None), "value", None) == "rollback_deployment":
+        keys.append("deployment:rollback")
+    if scheduling := getattr(action, "scheduling", None):
+        keys += [f"scheduling:nodeSelector.{k}" for k in sorted(scheduling.node_selector)]
+        keys += [f"scheduling:{k}" for k in ("tolerations", "affinity") if getattr(scheduling, k) is not None]
+    if getattr(action, "strategy", None):
+        keys.append("strategy")
+    if service := getattr(action, "service", None):
+        keys += [f"service:{service.name}:selector"] if service.selector is not None else []
+        keys += [f"service:{service.name}:port.{t.port}" for t in service.ports]
+    if configmap := getattr(action, "configmap", None):
+        keys += [f"configmap:{configmap.name}:{k}" for k in sorted(configmap.data)]
+    if policy := getattr(action, "network_policy", None):
+        keys += [f"networkpolicy:{policy.name}:{k}" for k in ("ingress", "egress") if getattr(policy, k) is not None]
+    if quota := getattr(action, "quota", None):
+        keys += [f"resourcequota:{quota.name}:{k}" for k in sorted(quota.hard)]
     return keys
 
 
@@ -377,6 +402,7 @@ class Workspace:
             **self._item(att),
             "contract": c.model_dump(mode="json"),
             "verdict": (att.detail or {}).get("detail"),
+            "resolved": (att.detail or {}).get("resolved"),
             "causal": (att.detail or {}).get("causal"),
             "awaiting_approval": (att.detail or {}).get("awaiting_approval"),
             "comments": comments,

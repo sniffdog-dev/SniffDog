@@ -32,7 +32,7 @@ what was already tried. Don't propose again what was not proven or made things w
    "Was it my deploy?": was_it_me. Before touching a memory limit: backtest.
 3. submit_fix with one change and an honest claim. Nothing changes in the cluster.
 4. ask_person with the submission id: the person decides, never you.
-5. get_verdict with wait_seconds. Never say a fix worked until it says "proven".
+5. get_verdict with wait_seconds. Only "proven" means it worked, and only "resolved" that it is fixed.
 6. proof gives the result as Markdown for the pull request or ticket.
 
 To experiment first, open a sandbox (sandbox_up): a walled virtual cluster with a copy of the workload, where any
@@ -70,9 +70,20 @@ BACKTEST_TIMEOUT = 8.0  # seconds a submission waits for the last days to be rep
 NOTES_TIMEOUT = 3.0  # seconds the history and running notes may add to a submission; past that they are left out
 
 
-def submitted_keys(change: list[dict]) -> list[str]:
+def submitted_keys(change: list[dict], **other) -> list[str]:
     """The change keys of a submit_fix payload, in the same form as a fix item's ``changes``."""
-    keys: list[str] = []
+    keys: list[str] = ["deployment:rollback"] if other.get("rollback") else []
+    scheduling = other.get("scheduling") or {}
+    keys += [f"scheduling:nodeSelector.{k}" for k in sorted(scheduling.get("node_selector") or {})]
+    keys += [f"scheduling:{k}" for k in ("tolerations", "affinity") if scheduling.get(k) is not None]
+    keys += ["strategy"] if other.get("strategy") else []
+    service, configmap = other.get("service") or {}, other.get("configmap") or {}
+    keys += [f"service:{service.get('name')}:selector"] if service.get("selector") is not None else []
+    keys += [f"service:{service.get('name')}:port.{p.get('port')}" for p in service.get("ports") or []]
+    keys += [f"configmap:{configmap.get('name')}:{k}" for k in sorted(configmap.get("data") or {})]
+    policy, quota = other.get("network_policy") or {}, other.get("quota") or {}
+    keys += [f"networkpolicy:{policy.get('name')}:{k}" for k in ("ingress", "egress") if policy.get(k) is not None]
+    keys += [f"resourcequota:{quota.get('name')}:{k}" for k in sorted(quota.get("hard") or {})]
     for c in change or []:
         name = c.get("container") or "app"
         if c.get("image"):
@@ -80,6 +91,8 @@ def submitted_keys(change: list[dict]) -> list[str]:
         keys += [f"{name}:env:{k}" for k in sorted(c.get("env") or {})]
         for kind, values in sorted((c.get("resources") or {}).items()):
             keys += [f"{name}:resources:{kind}.{n}" for n in sorted(values or {})]
+        keys += [f"{name}:{part}" for part in ("command", "args") if c.get(part) is not None]
+        keys += [f"{name}:probe:{kind}" for kind in sorted(c.get("probes") or {})]
     return keys
 
 
@@ -91,7 +104,7 @@ def history_items(backend, namespace: str, deployment: str, limit: int = 10) -> 
              "origin": i.get("origin", "local")} for i in items]
 
 
-def submission_notes(backend, workload: dict, change: list[dict], own_id: str | None) -> dict:
+def submission_notes(backend, workload: dict, change: list[dict], own_id: str | None, **other) -> dict:
     """What the agent should know about this workload: fixes like this one that were refuted or made things worse,
     and fixes running now. Best effort: any failure just leaves the notes out."""
     ns, dep = workload.get("namespace"), workload.get("deployment")
@@ -101,7 +114,7 @@ def submission_notes(backend, workload: dict, change: list[dict], own_id: str | 
         past = [h for h in history_items(backend, ns, dep, limit=50) if h["id"] != own_id]
     except Exception:  # noqa: BLE001 - the submission itself already succeeded
         return {}
-    mine = set(submitted_keys(change))
+    mine = set(submitted_keys(change, **other))
     tried = [{"id": h["id"], "verdict": h["outcome"], "by": h["by"], "when": h["when"],
               "same": sorted(mine & set(h["changes"]))}
              for h in past if h["outcome"] in ("refuted", "aborted") and mine & set(h["changes"])]
@@ -164,7 +177,9 @@ def next_step(view: dict, *, stopped: bool = False) -> str:
                 f"referee promote {sid}` at their terminal. If the change lives in Git, put it there and attach `proof`.")
     if outcome in ("refuted", "aborted"):
         return ("Say so plainly. The cause is probably elsewhere: look again before proposing another fix, and don't "
-                "submit this change again.")
+                "submit this change again." + (" copy_evidence shows what the changed copy did (untrusted data); a "
+                                               "better change needs its own submission and approval."
+                                               if view.get("copy_evidence") else ""))
     if outcome in ("inconclusive", "failed_to_apply"):
         return "Say what was missing. This is not evidence for or against the fix."
     if outcome == "blocked":
@@ -253,7 +268,8 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         plane, storage, certificates and access, rollouts, jobs and autoscaling. Each finding has its evidence, the likely
         cause and one next step. Use it when pods are Pending, names don't resolve, traffic doesn't arrive, volumes
         don't mount, or several workloads fail at once. area: dns, nodes, scheduling, network, control_plane, storage,
-        access, rollouts or jobs; leave it out for all. not_checked lists what could not be read: never call that fine."""
+        access, rollouts or jobs; leave it out for all. not_checked lists what could not be read: never call that fine.
+        A finding with "fix" shows its own repair: pass it to submit_fix as it is. The person still decides."""
         from . import look as L
 
         return await look(L.check_cluster, area, namespace)
@@ -270,7 +286,8 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
     @mcp.tool(annotations=read)
     async def check_workload(namespace: Namespace, deployment: Deployment) -> dict:
         """Everything needed before proposing a fix to one Deployment, in one call (read-only): each container's
-        image, limits, requests and env names; replicas; every metric with data, now and an hour ago; whether a fix
+        image, limits and requests; settings, command, probes, scheduling, Services and endpoints, ConfigMaps and
+        revision history (credentials masked); replicas; every metric with data, now and an hour ago; whether a fix
         can be tested on a copy here and, if not, why; which metrics submit_fix can judge (can_claim); what was
         already tried and how it went; and notes kept about it."""
         from backend.harness import kube
@@ -464,9 +481,29 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
     @mcp.tool(annotations=write)
     async def submit_fix(workload: Annotated[dict, Field(
                              description="The Deployment to fix: {\"namespace\": \"shop\", \"deployment\": \"checkout\"}.")],
-                         change: Annotated[list[dict], Field(description=(
-                             "The change, one entry per container (1 to 3): {\"container\": \"app\"} with any of \"image\", \"env\" "
-                             "(null unsets a variable) and \"resources\" (limits and requests)."))],
+                         change: Annotated[list[dict] | None, Field(description=(
+                             "Container changes, one entry per container (up to 3): {\"container\": \"app\"} with any of "
+                             "\"image\", \"env\" (null unsets a variable) and \"resources\" (limits and requests)."))] = None,
+                         rollback: Annotated[dict | None, Field(description=(
+                             "Go back to an earlier revision instead, on its own: {} for the previous one or "
+                             "{\"revision\": 4}."))] = None,
+                         scheduling: Annotated[dict | None, Field(description=(
+                             "Where the pods may run: {\"node_selector\": {\"disk\": \"ssd\" or null to remove}, "
+                             "\"tolerations\": the whole list, \"affinity\": the whole object ({} removes it)}."))] = None,
+                         strategy: Annotated[dict | None, Field(description=(
+                             "Rollout strategy: {\"type\": \"RollingUpdate\" or \"Recreate\", \"max_surge\", "
+                             "\"max_unavailable\"}. It can't be tested on a copy: approval applies it."))] = None,
+                         service: Annotated[dict | None, Field(description=(
+                             "The workload's Service: {\"name\", \"selector\": {...} and/or \"ports\": "
+                             "[{\"port\", \"target_port\"}]}. Like the three below it can't be tested on a copy: approval "
+                             "applies it, and it is undone if it does not help."))] = None,
+                         configmap: Annotated[dict | None, Field(description=(
+                             "A ConfigMap only this workload reads: {\"name\", \"data\": {key: value or null}}."))] = None,
+                         network_policy: Annotated[dict | None, Field(description=(
+                             "A NetworkPolicy that selects only this workload: {\"name\", \"ingress\": [...], "
+                             "\"egress\": [...]} (each list replaces that direction's rules)."))] = None,
+                         quota: Annotated[dict | None, Field(description=(
+                             "Raise the namespace's ResourceQuota: {\"name\", \"hard\": {\"pods\": \"20\"}}."))] = None,
                          claim: Claim = None,
                          incident: Annotated[dict | None, Field(
                              description="What is wrong, in one sentence: {\"summary\": \"...\"}.")] = None,
@@ -479,7 +516,9 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
 
         workload: {"namespace": "...", "deployment": "..."}.
         change: [{"container": "app", "image"?: "...", "env"?: {"KEY": "value" or null to unset},
-                  "resources"?: {"limits": {"memory": "512Mi"}}}].
+                  "resources"?: {"limits": {"memory": "512Mi"}}, "command"?: [...], "args"?: [...],
+                  "probes"?: {"readiness" | "liveness" | "startup": {"http_get": {"path", "port"}} | {"tcp_port"} |
+                              {"exec": [...]} (with "period_seconds" etc.) or null to remove}}].
         claim (optional, fixed at submission): {"metric": "error_rate" | "p99_latency" | "memory_usage" | ...,
                "direction": "down" | "up", "min_effect_pct": 15}. check_workload lists the metrics that have data.
         incident (optional): {"summary": "what is wrong, in one sentence"}.
@@ -487,7 +526,10 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
                verdict, and you are told how often you were right when you were this sure.
         Returns the submission id; then call ask_person. Nothing changes in production."""
         looking(str(workload.get("namespace") or ""), str(workload.get("deployment") or ""))
-        payload = {"workload": workload, "change": change, "claim": claim, "incident": incident,
+        change = change or []
+        more = {"rollback": rollback, "scheduling": scheduling, "strategy": strategy, "service": service,
+                "configmap": configmap, "network_policy": network_policy, "quota": quota}
+        payload = {"workload": workload, "change": change, **more, "claim": claim, "incident": incident,
                    "callback_url": callback_url}
         if agent and hasattr(backend, "ensure_agent"):
             # starting the server for an agent connects it on this machine, on a team too: its key was pasted into the
@@ -498,7 +540,8 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
             try:
                 notes = await asyncio.wait_for(asyncio.to_thread(
                     submission_notes, backend, workload, change,
-                    result.get("contract_id") or result.get("submission_id")), NOTES_TIMEOUT)
+                    result.get("contract_id") or result.get("submission_id"),
+                    **{**more, "rollback": rollback is not None}), NOTES_TIMEOUT)
             except asyncio.TimeoutError:
                 notes = {}  # the team service is slow or unreachable: the submission does not wait for it
             result = {**result, **notes, **await second_thoughts(workload, change)}
@@ -555,6 +598,9 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         view = await call(backend.referee_view, submission_id)
         if view["outcome"] != "awaiting_approval":
             return NoDialog(why=f"there is nothing to decide here: it is {view['words']}")
+        if A.direct_only(view):
+            return NoDialog(why="approving this changes production itself, which is decided at a terminal, not in a "
+                                "chat dialog")
         if why:
             return NoDialog(why=why)
         signed_by, who = "", here()

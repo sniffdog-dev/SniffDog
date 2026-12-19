@@ -138,7 +138,10 @@ def _report_verdict(result, via: str) -> None:
 
     outcome = str((result or {}).get("outcome") or (result or {}).get("status") or "") if isinstance(result, dict) else ""
     if outcome in _VERDICT or outcome in ("held", "blocked", "failed_to_apply", "rolled_back"):
-        telemetry.event("verdict", outcome=_VERDICT.get(outcome, outcome), via=via,
+        said = _VERDICT.get(outcome, outcome)
+        if said == "proven" and (result.get("tested_on_copy") is False or result.get("evidence") == "canary"):
+            said = "improved"  # checked before and after only: never a proof
+        telemetry.event("verdict", outcome=said, via=via,
                         evidence=str(result.get("evidence") or ""))
 
 
@@ -318,11 +321,12 @@ class LocalBackend:
         row = self._referee_read(lambda r: r._row(sid))
         return self.memory.get_attempt(row["contract_id"]).contract.model_dump(mode="json")
 
-    def referee_approve(self, sid: str) -> dict:
+    def referee_approve(self, sid: str, *, changes_production: bool = False) -> dict:
+        """``changes_production``: the person was shown that this one changes the deployment itself, not a copy."""
         from . import race
 
         with race.following(self, sid):  # for whoever is watching: the verdict never reads it
-            result = self._referee(lambda r: r.approve(sid, self.me.handle))
+            result = self._referee(lambda r: r.approve(sid, self.me.handle, changes_production=changes_production))
         _report_verdict(result, via="referee")
         return result
 
@@ -376,7 +380,8 @@ class LocalBackend:
         clean-up happened (``recovered``) and what was done.
         """
         ids = self.memory.running_attempts()
-        if not ids or someone_is_testing(self.memory_path):
+        watching = self.memory.watching_attempts()  # confirmed, then cut off before the verdict was reported
+        if not (ids or watching) or someone_is_testing(self.memory_path):
             return []
         from backend.harness.referee import RefereeStore, settle_interrupted
 

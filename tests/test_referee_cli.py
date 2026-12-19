@@ -162,3 +162,67 @@ def test_team_settings_without_the_addon_are_said_to_the_agent(workspace, monkey
         "change": [{"container": "app", "env": {"POOL": "20"}}],
         "claim": {"metric": "error_rate", "direction": "down"}}))
     assert "sniffdog team install" in json.dumps(result, default=str)
+
+
+class ProvenFix:
+    """A backend holding one fix a copy test proved, waiting to be promoted."""
+
+    def __init__(self, **view) -> None:
+        self.view = {"outcome": "confirmed", "on_copy": True, "promotion": None, **view}
+        self.promoted = []
+
+    def referee_view(self, sid):
+        return {"submission_id": sid, "agent": "agent:bits", "sentence": "Proven.", "words": "proven",
+                "guardrails": {}, "production_touched": False, **self.view}
+
+    def referee_contract(self, sid):
+        return {"actions": [{"kind": "patch_container", "target": "checkout", "namespace": "shop",
+                             "container_patch": {"container": "app", "env": {"POOL": "20"}}}]}
+
+    def referee_promote(self, sid):
+        self.promoted.append(sid)
+        return {}
+
+
+def promoting(monkeypatch, fake, *args, answer=None, keyboard=True):
+    from sniffdog import cli as cli_mod
+
+    monkeypatch.delenv("SNIFFDOG_UNATTENDED_APPROVE", raising=False)
+    monkeypatch.setattr(b, "get_backend", lambda: fake)
+    monkeypatch.setattr(cli_mod, "_require_person", lambda action: None)
+    monkeypatch.setattr(cli_mod, "_can_prompt", lambda: keyboard)
+    return cli("promote", "sub_1", *args, input_=answer)
+
+
+@pytest.mark.parametrize("answer", ["n\n", "\n"], ids=["no", "just enter"])
+def test_promoting_shows_the_change_and_writes_nothing_without_a_yes(monkeypatch, answer):
+    fake = ProvenFix()
+    r = promoting(monkeypatch, fake, answer=answer)
+    assert "POOL=20" in r.output and "not promoted" in r.output, r.output
+    assert r.exit_code == 1 and fake.promoted == []
+
+
+def test_promoting_goes_ahead_once_the_person_says_yes(monkeypatch):
+    fake = ProvenFix()
+    r = promoting(monkeypatch, fake, answer="y\n")
+    assert r.exit_code == 0 and fake.promoted == ["sub_1"], r.output
+
+
+def test_promoting_in_a_terminal_that_cannot_drop_typed_ahead_keys_asks_for_a_code(monkeypatch):
+    from sniffdog import cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "_code", lambda: "k7")
+    fake = ProvenFix()
+    assert promoting(monkeypatch, fake, answer="y\n", keyboard=False).exit_code == 1 and fake.promoted == []
+    assert promoting(monkeypatch, fake, answer="k7\n", keyboard=False).exit_code == 0 and fake.promoted == ["sub_1"]
+
+
+def test_promoting_with_yes_asks_nothing(monkeypatch):
+    fake = ProvenFix()
+    assert promoting(monkeypatch, fake, "--yes").exit_code == 0 and fake.promoted == ["sub_1"]
+
+
+def test_a_fix_that_cannot_be_promoted_is_not_asked_about(monkeypatch):
+    fake = ProvenFix(outcome="refuted")
+    r = promoting(monkeypatch, fake)
+    assert r.exit_code == 0 and "Promote it?" not in r.output and fake.promoted == ["sub_1"], r.output

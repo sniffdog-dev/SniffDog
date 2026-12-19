@@ -163,7 +163,7 @@ def scenario(c, everyone: list) -> dict:
         "history": "\n".join([c.recurrence or "no sign of it before"]
                              + [f"fix tried: {f['what']}: {f['result']}" for f in tried]),
     }
-    proven = next((f for f in tried if f["result"].startswith("proven")), None)
+    proven = next((f for f in tried if f["result"].startswith(("proven", "resolved"))), None)
     told = f"{c.headline()}; {CAUSES[cause]}." + (f" What fixed it: {proven['what']}." if proven else "")
     symptom = (f"{c.ref}: pods went down {c.deaths}{'+' if c.lower_bound else ''} time{'' if c.deaths == 1 else 's'}, first seen "
                f"{_clock(c.first)}" + (", and it is still happening." if c.still_dying else f", last {_clock(c.last)}."))

@@ -23,7 +23,7 @@ from .loop import FixHarness
 from .memory import FixMemory
 from .model import OpenAICompatModel
 from .prometheus import find_prometheus
-from .proposers import MemoryProposer, ModelProposer, RunbookProposer
+from .proposers import MemoryProposer, ModelProposer, RuleProposer, RunbookProposer
 from .runtime import _causal_config
 
 logger = logging.getLogger(__name__)
@@ -51,7 +51,8 @@ def _kubernetes_executor():
         from kubernetes import client
 
         api = kube.api_client()
-        return K8sDeploymentExecutor(client.AppsV1Api(api), client.CoreV1Api(api)), api, status
+        return K8sDeploymentExecutor(client.AppsV1Api(api), client.CoreV1Api(api), client.NetworkingV1Api(api),
+                                     client.DiscoveryV1Api(api), client.BatchV1Api(api)), api, status
     except Exception as exc:  # noqa: BLE001 - e.g. the kubernetes package is missing
         problem, fix = kube.explain(exc, context=status.context, server=status.server)
         return None, None, kube.ClusterStatus(False, context=status.context, server=status.server,
@@ -71,7 +72,7 @@ def build_local_harness(memory: FixMemory, checkpoint_path: str | None = None) -
         executor, api, cluster = _kubernetes_executor()
     # a configured URL is used as it is; the cluster is only searched when one is connected
     prometheus = find_prometheus(api) if (api is not None or _configured_prometheus()) else None
-    proposers = [MemoryProposer(), RunbookProposer(DEFAULT_RUNBOOKS)]
+    proposers = [MemoryProposer(), RuleProposer(executor), RunbookProposer(DEFAULT_RUNBOOKS)]
     model = OpenAICompatModel.from_env()
     if model is not None:
         proposers.append(ModelProposer(model))

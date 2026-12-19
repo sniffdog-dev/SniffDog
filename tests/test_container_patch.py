@@ -1,6 +1,7 @@
 """Container patches applied by the executors: pure patching, the treatment arm, direct apply and rollback."""
 
 import asyncio
+import copy
 
 import pytest
 
@@ -9,6 +10,7 @@ from backend.harness.container_patch import PatchError, apply_container_patch, c
 from backend.harness.contract import ContainerPatch
 
 from .harness_helpers import contract
+from .kube_fakes import json_patch
 from .test_causal_canary import FakeApps
 
 
@@ -62,6 +64,11 @@ class PatchingApps(FakeApps):
 
     def patch_namespaced_deployment(self, name, ns, body, dry_run=None):
         self.patches.append((body, dry_run))
+        if not dry_run:  # stored, as the API server would: an undo looks before it writes
+            self.stored = json_patch(self.read_namespaced_deployment(name, ns), body)
+
+    def read_namespaced_deployment(self, name, ns):
+        return copy.deepcopy(getattr(self, "stored", None) or super().read_namespaced_deployment(name, ns))
 
 
 def test_only_the_treatment_arm_gets_the_patch():

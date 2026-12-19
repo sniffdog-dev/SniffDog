@@ -110,24 +110,67 @@ def status(submission_id: str):
 
 
 @referee_app.command()
-def approve(submission_id: str):
-    """Gate 1: run the test on a copy, which receives live traffic. The deployment itself is not changed."""
+def approve(submission_id: str,
+            yes: bool = typer.Option(False, "--yes", help="don't ask again before a change to the deployment itself")):
+    """Gate 1: run the test on a copy, which receives live traffic. The deployment itself is not changed, except for a
+    change that cannot be copied: that one is applied to it (and you are asked first)."""
     from .cli import _require_person
 
     _require_person("approving a test")
     b, con, run = _env()
-    con.print("[muted]testing on a copy of the workload against an unchanged copy; both take live traffic…[/]")
-    run(lambda: b.referee_approve(submission_id))
+    view = run(lambda: b.referee_view(submission_id))
+    if view.get("on_copy") is False:
+        _show_change(b, con, run, submission_id)
+        con.print("[change]This is applied to the deployment itself, not to a copy. It is undone if it does not "
+                  "help.[/]")
+        if not yes and not _agreed("Apply it?", "apply it"):
+            con.print("not applied: nothing was changed")
+            raise typer.Exit(1)
+        run(lambda: b.referee_approve(submission_id, changes_production=True))
+    else:
+        con.print("[muted]testing on a copy of the workload against an unchanged copy; both take live traffic…[/]")
+        run(lambda: b.referee_approve(submission_id))
     _card(b, con, run, submission_id)
 
 
+def _show_change(b, con, run, sid: str) -> None:
+    """The exact change, before a question about it."""
+    from backend.harness.wording import change_lines
+
+    for line in change_lines(run(lambda: b.referee_contract(sid))):
+        con.print(escape(line))
+
+
+def _agreed(question: str, deed: str) -> bool:
+    """A person's yes to a change of the deployment itself. A pipeline told to approve unattended is not asked."""
+    from .cli import _can_prompt, _code, _unattended
+
+    if _unattended():
+        return True
+    if _can_prompt():
+        return typer.confirm(question)
+    code = _code()  # Git Bash: what was typed early can't be dropped, so "y" alone is not enough
+    return typer.prompt(f"type {code} to {deed}", default="", show_default=False).strip().lower() == code
+
+
 @referee_app.command()
-def promote(submission_id: str):
-    """Gate 2: send a proven fix to production (or open its pull request when Git owns the workload)."""
+def promote(submission_id: str,
+            yes: bool = typer.Option(False, "--yes", help="don't ask again before changing the deployment")):
+    """Gate 2: send a proven fix to production (or open its pull request when Git owns the workload). You are shown the
+    change and asked first."""
     from .cli import _require_person
 
     _require_person("promoting a fix")
     b, con, run = _env()
+    view = run(lambda: b.referee_view(submission_id))
+    # anything else is refused by the referee with its reason: there is nothing to ask about
+    if view.get("outcome") == "confirmed" and view.get("on_copy") is not False and not view.get("promotion"):
+        _show_change(b, con, run, submission_id)
+        con.print("[change]This changes the deployment itself. Where Git owns the workload, it opens a pull request "
+                  "instead.[/]")
+        if not yes and not _agreed("Promote it?", "promote it"):
+            con.print("not promoted: nothing was changed")
+            raise typer.Exit(1)
     run(lambda: b.referee_promote(submission_id))
     _card(b, con, run, submission_id)
 

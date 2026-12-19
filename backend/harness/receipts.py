@@ -102,8 +102,12 @@ def build(att, prediction: dict | None, stats=None, *, generated_at: float | Non
             "evidence": att.evidence.value if att.evidence else None,
             "verdict": detail.get("detail"),
             "causal": causal or None,
+            "tested_on_copy": c.copy_testable and not (att.evidence is not None and att.evidence.value == "canary"),
+            "resolved": detail.get("resolved"),
             "caveats": [f"{m} is moved by the change itself; part of the effect is by construction"
-                        for m in mechanical],
+                        for m in mechanical]
+            + ([] if c.copy_testable else ["not tested on a copy: this kind of change is applied to the workload and "
+                                           "checked before and after, which is not proof"]),
             "baselines": detail.get("baselines") or {},
             "timeline": _downsample(detail.get("timeline") or [], 120),
         },
@@ -211,6 +215,9 @@ def render_markdown(r: dict) -> str:
         "## The proof",
         f"- **Verdict:** {proof.get('verdict') or 'pending'}",
     ]
+    if resolved := proof.get("resolved"):
+        said = {True: "yes", False: "no"}.get(resolved.get("resolved"), "not shown")
+        lines.append(f"- **Resolved:** {said}: {resolved.get('detail')}")
     for metric, j in (proof.get("causal") or {}).items():
         if j.get("effect") is not None:
             lines.append(f"- **{metric}:** benefit {j['effect']:+.1%} vs control "

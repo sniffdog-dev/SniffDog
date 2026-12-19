@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from .contract import (
+    HEALTH,
     AbortCondition,
     Action,
     ActionKind,
@@ -110,6 +111,10 @@ class MemoryProposer:
         for r in ctx.recalled:
             if r.suppressed or r.exemplar is None:
                 continue
+            # a change to a Service, ConfigMap, policy or quota names that object: it means nothing elsewhere
+            if any(a.object_patch is not None and (a.target, a.namespace) != (ctx.deployment, ctx.namespace)
+                   for a in r.exemplar.actions):
+                continue
             c = r.exemplar.model_copy(deep=True)
             c.id = "fc_" + uuid.uuid4().hex[:12]
             c.incident_id, c.entity_id = ctx.incident_id, ctx.entity_id
@@ -118,6 +123,8 @@ class MemoryProposer:
             for a in c.actions:
                 if a.kind not in (ActionKind.NOTIFY, ActionKind.MANUAL):
                     a.target, a.namespace = ctx.deployment, ctx.namespace
+                if a.kind is ActionKind.ROLLBACK_DEPLOYMENT:  # revision numbers belong to the workload they were read on
+                    a.params, a.description = {}, ""
             for item in [*c.expectations, *c.abort_if]:
                 item.entity_id = None
             reason = (
@@ -125,6 +132,36 @@ class MemoryProposer:
                 f"(mean similarity {r.mean_similarity:.2f}, recurred {r.recurred})"
             )
             out.append(Proposal(c, score=r.score, reasons=[reason]))
+        return out
+
+
+class RuleProposer:
+    """A cluster check that shows its own repair becomes a contract as it is: no model is asked. It is fenced,
+    dry-run, approved and undone like every other proposal, and judged on the workload's health."""
+
+    name = "rule"
+
+    def __init__(self, executor, score: float = 0.7) -> None:
+        self._executor, self._score = executor, score
+
+    async def propose(self, ctx: ProposalContext) -> list[Proposal]:
+        from .referee import Submission
+
+        read = getattr(self._executor, "findings", None)
+        if read is None:
+            return []
+        out: list[Proposal] = []
+        for f in await read(ctx.namespace):
+            if not f.fix or f.fix["workload"] != {"namespace": ctx.namespace, "deployment": ctx.deployment}:
+                continue
+            contract = FixContract(
+                incident_id=ctx.incident_id, entity_id=ctx.entity_id, failure_type=ctx.signature.failure_type,
+                hypothesis=f.title, rationale=f.cause, source="rule", source_ref=f.check,
+                actions=Submission.model_validate(f.fix).actions("cluster check"),
+                expectations=[Expectation(metric=HEALTH, comparator=Comparator.LE, value=0, within_seconds=300)],
+                risk="medium", confidence=self._score)
+            out.append(Proposal(contract, score=self._score,
+                                reasons=[f"the cluster check '{f.check}' shows the repair; no model was asked"]))
         return out
 
 

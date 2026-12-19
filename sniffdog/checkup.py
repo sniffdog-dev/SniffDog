@@ -118,6 +118,18 @@ def only_for(report: Report, namespaces: list[str] | None) -> Report:
     return replace(report, findings=[f for f in report.findings if matters(f.namespaces)])
 
 
+def _fix_words(fix: dict) -> str:
+    """A finding's ready fix in a few words."""
+    workload = f"{fix['workload']['namespace']}/{fix['workload']['deployment']}"
+    if "rollback" in fix:
+        return f"roll {workload} back to its previous revision"
+    service = fix["service"]
+    if service.get("selector"):
+        return f"service {service['name']}: selector " + ",".join(f"{k}={v}" for k, v in service["selector"].items())
+    return f"service {service['name']}: " + ", ".join(f"port {p['port']} to {p['target_port']}"
+                                                      for p in service["ports"])
+
+
 def render(console, report: dict, *, everything: bool = False) -> None:
     """What is wrong in the cluster, worst first: one thing, why, and the next step."""
     found, ran = report["findings"], sum(report["checked"].values())
@@ -146,5 +158,8 @@ def render(console, report: dict, *, everything: bool = False) -> None:
         else:
             looks.line(console, looks.of_finding(f))
             console.print(f"     [muted]{escape(f['next_step'])}[/]")
+        if f.get("fix") and f["severity"] != "notice":
+            console.print(f"     [muted]ready fix: {escape(_fix_words(f['fix']))}. Ask `sniffdog chat` to make it: "
+                          "it waits for your yes, and can be undone.[/]")
     if len(found) > len(shown):
         console.print(f"    [muted]{len(found) - len(shown)} more: sniffdog brief --all[/]")

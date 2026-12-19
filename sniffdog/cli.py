@@ -33,6 +33,8 @@ from rich.panel import Panel
 from rich.text import Text
 from rich.table import Table
 
+from backend.harness.wording import change_lines
+
 from .backends import CLIError, get_backend
 from .cost import BudgetExceeded
 from .llm import make_meter
@@ -992,11 +994,15 @@ def fix(contract_id: Optional[str] = typer.Argument(None, help="the fix id (left
         "",
         f"[bold]hypothesis[/] {escape(c['hypothesis'])}",
         "[bold]change[/]     " + escape("; ".join(f"{a['kind']}({a['target']})" for a in c["actions"])),
+        *[f"           {escape(line.strip())}" for line in change_lines(c)],
         "[bold]predicts[/]   " + escape("; ".join(f"{e['metric']} {e['comparator']} {e['value']:g} within "
                                                   f"{e['within_seconds']}s" for e in c["expectations"])),
     ]
     if d.get("verdict"):
         lines += ["", f"[bold]verdict[/]    {escape(d['verdict'])}"]
+    if said := d.get("resolved"):
+        word = {True: "yes", False: "no"}.get(said.get("resolved"), "not shown")
+        lines.append(f"[bold]resolved[/]   {word}. {escape(said.get('detail') or '')}")
     proofs = []
     for metric, j in (d.get("causal") or {}).items():
         if isinstance(j, dict) and j.get("effect") is not None:
@@ -1132,7 +1138,11 @@ def review(contract_id: Optional[str] = typer.Argument(None, help="the fix id (l
         d = _run(lambda: b.fix(contract_id))
         console.print(f"{escape(d['fix_class'])} on {escape(d['workload'] or '-')}: "
                       + escape("; ".join(f"{a['kind']}({a['target']})" for a in d["contract"]["actions"])))
-        console.print(f"[muted]{escape(HOW_IT_RUNS)}[/]")
+        for line in change_lines(d["contract"]):
+            console.print(escape(line))
+        from .agent import _how_it_runs
+
+        console.print(f"[muted]{escape(_how_it_runs(d['contract']))}[/]")
         if not typer.confirm("Approve and start the canary? This changes the cluster"):
             raise typer.Exit(1)
 

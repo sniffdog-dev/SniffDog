@@ -86,7 +86,7 @@ def what_changed(hours: float = 12, namespace: str = "") -> list[dict]:
 
 
 def _containers(deployment) -> list[dict]:
-    """Each container's settings a fix could change. Env names only: values can be secrets."""
+    """Each container's image, resources and env names, at a glance (the settings themselves are in ``details``)."""
     out = []
     for c in deployment.spec.template.spec.containers:
         res = c.resources
@@ -95,6 +95,27 @@ def _containers(deployment) -> list[dict]:
                     "requests": dict((res.requests if res else None) or {}),
                     "env_names": [e.name for e in c.env or []]})
     return out
+
+
+def _details(k, dep, namespace: str) -> dict:
+    """What can break the workload, with credentials masked: settings, command lines, probes, scheduling, strategy,
+    Services and their endpoints, the ConfigMaps it reads, and its revision history."""
+    from backend.harness import views
+
+    from .cluster import ClusterReader
+
+    reader = ClusterReader(core=k.core, apps=k.apps, prometheus_url="", networking=k.net,
+                           discovery=k.discovery or False)
+    as_json = views.as_dict(dep)
+    seen = views.deployment_view(as_json)
+    keep = ("name", "command", "args", "env", "env_from", "ports", "readiness_probe", "liveness_probe",
+            "startup_probe", "volume_mounts")
+    return {
+        "containers": [{key: c[key] for key in keep if key in c} for c in seen["containers"]],
+        **{key: seen[key] for key in ("init_containers", "scheduling", "strategy", "volumes", "pod_labels")
+           if key in seen},
+        **reader.around(as_json, namespace, config_values=True),
+    }
 
 
 def _levels(metrics, entity: str, now: float) -> dict:
@@ -129,21 +150,26 @@ def workload(namespace: str, deployment: str) -> dict:
     blockers = asyncio.run(K8sDeploymentExecutor(k.apps, k.core).clone_blockers(namespace, deployment))
     metrics = kit.metrics(k)
     levels = _levels(metrics, k8s_entity_id(namespace, deployment), now) if metrics is not None else {}
+    health = asyncio.run(K8sDeploymentExecutor(k.apps, k.core, discovery_v1=k.discovery).health(namespace, deployment))
+    failing = health.problems if health is not None else []
     why_not = list(blockers)
-    if metrics is None:
+    # what Kubernetes itself shows as broken can be judged without any metric
+    if metrics is None and not failing:
         why_not.append("no Prometheus was found, so a fix could not be measured")
-    elif not levels:
+    elif not levels and not failing:
         why_not.append("Prometheus has no data for this workload, so a fix could not be measured")
     status = dep.status
     return {
         "workload": f"{namespace}/{deployment}", "cluster": k.context,
         "replicas": {"wanted": dep.spec.replicas, "ready": (status.ready_replicas if status else 0) or 0},
         "containers": _containers(dep),
+        "details": _details(k, dep, namespace),
         "metrics": levels,
         "metrics_note": "memory_usage, cpu_usage: % of the limit; error_rate, cpu_throttled_pct: %; p99_latency: ms; "
                         "memory_working_set: MiB; restart_count: in the last 10 minutes",
         "fix_can_be_tested_on_a_copy": not why_not, "why_not": why_not,
-        "can_claim": sorted(levels),
+        "can_claim": sorted([*levels, *(["health"] if failing else [])]),
+        "health": "could not be read" if health is None else failing or "nothing wrong in Kubernetes",
         "already_tried": guard_context.fixes_for(namespace, deployment),
         "undo_timers": guard_context.timers(namespace, deployment),
     }
@@ -156,6 +182,8 @@ TITLES = {"confirmed": "proven", "refuted": "not proven", "aborted": "made thing
 
 
 def _prediction(e: dict) -> str:
+    if e.get("metric") == "health":
+        return f"the workload is healthy in Kubernetes within {e['within_seconds']:g} seconds"
     words = {"drop_pct": "falls by at least {}%", "rise_pct": "rises by at least {}%", "lt": "is below {}",
              "le": "is at most {}", "gt": "is above {}", "ge": "is at least {}"}
     return (f"{str(e['metric']).replace('_', ' ')} " + words[e["comparator"]].format(f"{e['value']:g}")
@@ -169,7 +197,11 @@ def proof(view: dict, receipt: dict, signed_by: str = "") -> str:
 
     simulated = view.get("evidence") == "simulated"
     controlled = view.get("evidence") == "causal"
-    title = TITLES[view["outcome"]] + (" (simulated run: nothing real was tested)" if simulated else "")
+    title = TITLES[view["outcome"]]
+    if view.get("tested_on_copy") is False:
+        title = {"confirmed": "improved, not tested on a copy",
+                 "refuted": "did not improve, not tested on a copy"}.get(view["outcome"], title)
+    title += " (simulated run: nothing real was tested)" if simulated else ""
     how = ("a copy with the fix next to an unchanged copy, both taking a share of the same live traffic" if controlled
            else "a simulated cluster, for a demo" if simulated
            else "before and after the change, on the deployment itself")

@@ -97,7 +97,10 @@ def call_line(name: str, args: dict) -> str:
     elif name == "propose_change":
         what = ", ".join([*(f"{k}={v}" for k, v in (a.get("env") or {}).items()),
                           *([f"image {a['image']}"] if a.get("image") else []),
-                          *(f"{k} {a[k]}" for k in ("memory_limit", "cpu_limit") if a.get(k))])
+                          *(f"{k} {a[k]}" for k in ("memory_limit", "cpu_limit") if a.get(k)),
+                          *(k for k in ("command", "command_args", "probes", "scheduling", "strategy", "service", "configmap",
+                                        "network_policy", "quota") if a.get(k) is not None),
+                          *(["roll back"] if a.get("rollback") else [])])
         line = f"propose {ns}/{a.get('deployment', '?')}: {what}"
     elif name == "test_change":
         line = f"test {a.get('submission_id', '?')} on a copy"
@@ -469,6 +472,8 @@ class ChatUI:
         content = str(event.get("content", ""))
         if kind == "canary_verdict" and content.lower().startswith(("refuted", "harm")):
             style = "bad"
+        if kind == "rollback" and (event.get("metadata") or {}).get("ok") is False:
+            label, style = "not undone", "bad"
         mark = "✗" if style == "bad" else "✓"
         self._quiet(lambda: self.console.print(
             f"    [{style}]{mark}[/] [muted]{now - self._canary_t0:4.0f}s[/]  [{style}]{escape(label)}[/]"
@@ -604,7 +609,7 @@ class CanaryView:
         if kind == "canary_verdict" and content.lower().startswith(("refuted", "harm")):
             style = "bad"
         if kind == "rollback" and (event.get("metadata") or {}).get("ok") is False:
-            style = "bad"
+            label, style = "not undone", "bad"
         self.rows.append((time.monotonic() - self.t0, label, content[:140], style))
         self.last = kind
         if self._live is not None:
@@ -673,13 +678,17 @@ def outcome_card(console: Console, contract_id: str, result: dict, status_markup
     body = [Text.from_markup(f"{status_markup}  [muted]evidence:[/] {escape(str(result.get('evidence') or '-'))}")]
     if result.get("detail"):
         body += [Text(""), Text(str(result["detail"]))]
+    if result.get("resolved_detail"):  # apart from the outcome: is the original trouble gone?
+        said = {True: "yes", False: "no"}.get(result.get("resolved"), "not shown")
+        body += [Text(""), Text(f"resolved: {said}. {result['resolved_detail']}")]
     console.print(Panel(Group(*body), title=f"[bold]{escape(contract_id)}[/]", title_align="left",
                         border_style=colour, padding=(0, 2)))
 
 
 # ── the referee: a verdict reads as one card that leads with the answer ──────────────
 
-_WORD_STYLE = {"proven": "ok", "not proven": "change", "made things worse": "bad", "couldn't tell": "change",
+_WORD_STYLE = {"proven": "ok", "resolved": "ok", "improved": "ok", "not improved": "change", "applying": "accent",
+               "not proven": "change", "not undone": "bad", "made things worse": "bad", "couldn't tell": "change",
                "blocked": "change", "rejected": "muted", "waiting for approval": "accent", "testing": "accent"}
 
 
@@ -719,7 +728,9 @@ def verdict_card(view: dict) -> Panel:
     if view.get("promotion"):
         rows.add_row("promotion", escape(view["promotion"].replace("_", " ")))
     if words == "waiting for approval":
-        rows.add_row("approve", f"[accent]sniffdog referee approve {escape(sid)}[/]  [muted]tests it on a copy[/]")
+        how = ("changes the deployment itself; undone if it does not help" if view.get("on_copy") is False
+               else "tests it on a copy")
+        rows.add_row("approve", f"[accent]sniffdog referee approve {escape(sid)}[/]  [muted]{how}[/]")
         rows.add_row("reject", f"[accent]sniffdog referee reject {escape(sid)} --reason \"...\"[/]")
     elif words == "proven" and not view.get("promotion"):
         rows.add_row("promote", f"[accent]sniffdog referee promote {escape(sid)}[/]  [muted]ships it[/]")

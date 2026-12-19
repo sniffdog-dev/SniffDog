@@ -413,6 +413,9 @@ def _stuck_hits(ix: Ix) -> list[tuple[str, str, Finding]]:
             cause += f" {old_serving} replicas of the previous version are still serving."
         elif avail:
             cause += f" {avail} of {want} replicas are working."
+        # the previous version is serving right now and the new one is what fails: going back is the repair
+        fix = ({"workload": {"namespace": namespace(d), "deployment": name(d)}, "rollback": {}}
+               if old_serving and kind in ("image", "config", "crash", "oom", "liveness", "probe") else None)
         hits.append(
             (
                 kind or "?",
@@ -431,6 +434,7 @@ def _stuck_hits(ix: Ix) -> list[tuple[str, str, Finding]]:
                     affects=want,
                     namespaces=[namespace(d)],
                     covers=_covers(d, failing, rs_pods),
+                    fix=fix,
                 ),
             )
         )

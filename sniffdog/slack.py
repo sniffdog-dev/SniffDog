@@ -102,6 +102,16 @@ def timer_blocks(t: dict) -> list[dict]:
             _buttons(("Keep", f"try_keep:{t['id']}", "primary"), ("Undo now", f"try_undo:{t['id']}", "danger"))]
 
 
+def direct_refusal(backend, sid: str) -> str:
+    """Why a button may not approve this one: it would change production itself, and the button can't show what."""
+    try:
+        direct = (backend.referee_view(sid) or {}).get("on_copy") is False
+    except Exception:  # noqa: BLE001 - not a test's submission: the approval itself says what is wrong
+        return ""
+    return (f":no_entry_sign: `{sid}` changes production itself rather than a copy, so it is approved at a terminal: "
+            f"`sniffdog referee approve {sid}`") if direct else ""
+
+
 def brief_blocks(b: dict, timers: list[dict], context: str, now: float, with_logs: bool = False) -> tuple[str, list]:
     """The brief as one message: what is open first (with buttons), then what died and what is coming."""
     from .brief_cli import heading_line, headline, slack_payload
@@ -209,6 +219,8 @@ def act(action: str, ref: str, user_id: str, user_name: str) -> str:
             b.referee_reject(ref, f"rejected by {by}")
             journal.write("referee.reject", f"rejected by {by}", ref=ref)
             return f":no_entry: `{ref}` rejected by <@{user_id}>."
+        if refusal := direct_refusal(b, ref):
+            return refusal
         journal.write("referee.approve", f"test approved by {by}", ref=ref)
         result = b.referee_approve(ref)  # runs the live-traffic test: minutes
         view = b.referee_view(ref)

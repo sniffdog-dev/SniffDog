@@ -8,15 +8,18 @@ defaults to ``suggest`` (a human always approves).
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
 
 from .contract import ActionKind, FixContract
+from .masking import MARK, mask_args, mask_config, mask_text
 from .memory import ClassStats
 
 SUGGEST = "suggest"
 CANARY_AUTO = "canary_auto"
+_CONTROL_PLANE = re.compile(r"node-role\.kubernetes\.io/(control-plane|master)")
 
 
 @dataclass
@@ -37,15 +40,66 @@ class Policy:
         for key in patch.env:
             if secret.search(key):
                 out.append(f"env '{key}' looks like a secret; secrets are not changed through Sniffdog")
+        written = [(f"env '{k}'", v) for k, v in patch.env.items() if v is not None]
+        for part in ("command", "args"):
+            value = getattr(patch, part) or []
+            written += [(part, v) for v in value]
+            if mask_args(value) != value:
+                out.append(f"{part} carries what looks like a credential; secrets are not changed through Sniffdog")
+        for name, probe in patch.probes.items():
+            command = (probe.exec if probe is not None else None) or []
+            written += [(f"{name} probe", v) for v in command]
+            if mask_args(command) != command:
+                out.append(f"the {name} probe carries what looks like a credential")
+            if probe is not None and probe.http_get is not None:
+                written.append((f"{name} probe", probe.http_get.path))
+        for where, value in written:
+            if MARK in value:
+                out.append(f"{where} contains {MARK}: that is what hides a credential, and writing it would destroy "
+                           "the real value")
+            elif mask_text(value, random=False) != value:
+                out.append(f"{where} looks like a credential; secrets are not changed through Sniffdog")
         if patch.image and self.allowed_image_registries is not None:
             ok = any(patch.image.startswith(r.rstrip("/") + sep) for r in self.allowed_image_registries for sep in "/:")
             if not ok:
                 out.append(f"image '{patch.image}' is not from an allowed registry {sorted(self.allowed_image_registries)}")
         return out
 
+    @staticmethod
+    def _scheduling_violations(patch) -> list[str]:
+        """Pods stay off the control plane and off nodes a person took out of service."""
+        out = []
+        for t in patch.tolerations or []:
+            if not t.key and t.operator == "Exists":
+                out.append("a toleration without a key tolerates every taint, the control plane's included")
+            elif t.key and _CONTROL_PLANE.search(t.key):
+                out.append(f"toleration '{t.key}' would let the pods onto the control plane")
+            elif t.key == "node.kubernetes.io/unschedulable":
+                out.append("tolerating 'unschedulable' puts pods on nodes a person cordoned")
+        written = json.dumps([patch.node_selector, patch.affinity])
+        if _CONTROL_PLANE.search(written):
+            out.append("it places pods on the control plane")
+        return out
+
+    def _configmap_violations(self, patch) -> list[str]:
+        out = []
+        secret = re.compile(self.secret_env_pattern)
+        for key, value in patch.data.items():
+            if secret.search(key):
+                out.append(f"'{key}' looks like a secret; secrets are not changed through Sniffdog")
+            elif value is not None and MARK in value:
+                out.append(f"'{key}' contains {MARK}: that is what hides a credential, and writing it would destroy "
+                           "the real value")
+            elif value is not None and mask_config(key, value) != value:
+                out.append(f"'{key}' carries what looks like a credential; secrets are not changed through Sniffdog")
+        return out
+
     def violations(self, contract: FixContract, allowed_targets: set[str] | None = None) -> list[str]:
         """Reasons the contract must not run. ``allowed_targets`` pins the blast radius to the incident's workload."""
         out: list[str] = []
+        written = [(a.namespace, a.target, a.container_patch.container) for a in contract.actions if a.container_patch]
+        for _, _, name in sorted({w for w in written if written.count(w) > 1}):
+            out.append(f"container {name} is changed by two actions: give each container once")
         if len(contract.actions) > self.max_actions:
             out.append(f"{len(contract.actions)} actions exceeds limit of {self.max_actions}")
         for a in contract.actions:
@@ -59,6 +113,10 @@ class Policy:
                 out.append(f"namespace '{a.namespace}' is not in the allowed list")
             if a.kind is ActionKind.PATCH_CONTAINER and a.container_patch is not None:
                 out.extend(self._patch_violations(a.container_patch))
+            if a.scheduling is not None:
+                out.extend(self._scheduling_violations(a.scheduling))
+            if a.configmap is not None:
+                out.extend(self._configmap_violations(a.configmap))
             if a.kind is ActionKind.SCALE_DEPLOYMENT:
                 if "delta" in a.params:
                     delta = int(a.params["delta"])

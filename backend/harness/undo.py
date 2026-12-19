@@ -143,11 +143,41 @@ def _strip_template(template: dict) -> dict:
     return t
 
 
+def _template_print(template: dict) -> str:
+    plain = json.dumps(_strip_template(template), sort_keys=True, default=str)
+    return hashlib.sha256(plain.encode()).hexdigest()[:16]
+
+
+# what the server or a controller writes on its own: a difference there is not somebody's edit
+_WRITTEN_BY_THE_CLUSTER = frozenset({
+    "deployment.kubernetes.io/revision", "deprecated.daemonset.template.generation",
+    "control-plane.alpha.kubernetes.io/leader", "cloud.google.com/neg-status",
+    "metallb.universe.tf/ip-allocated-from-pool", "metallb.io/ip-allocated-from-pool",
+    "service.kubernetes.io/load-balancer-cleanup"})  # the last one is a finalizer
+
+
+def editable(obj: dict) -> dict:
+    """Everything of an object that a person could have edited: all of it but its status and what the server and
+    controllers write into its metadata."""
+    meta = obj.get("metadata") or {}
+    return {**{k: v for k, v in obj.items() if k not in ("status", "metadata", "apiVersion", "kind")},
+            "labels": meta.get("labels") or {},
+            "annotations": {k: v for k, v in (meta.get("annotations") or {}).items()
+                            if k not in _WRITTEN_BY_THE_CLUSTER},
+            "owners": meta.get("ownerReferences") or [],
+            "finalizers": [f for f in meta.get("finalizers") or [] if f not in _WRITTEN_BY_THE_CLUSTER]}
+
+
+def _state(obj: dict) -> str:
+    return hashlib.sha256(json.dumps(editable(obj), sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
 def snapshot_entry(dep: dict) -> dict:
     meta, spec = dep.get("metadata") or {}, dep.get("spec") or {}
     return {
         "name": meta.get("name", ""),
         "uid": meta.get("uid", ""),
+        "state": _state(dep),
         "generation": meta.get("generation"),
         "revision": str((meta.get("annotations") or {}).get(REVISION) or ""),
         "replicas": spec.get("replicas"),
@@ -172,7 +202,10 @@ class Change:
     before: dict | None = None  # the snapshot entry before the command (None when it was created)
     after_revision: str = ""
     resource: str = "deployment"  # deployment | statefulset | daemonset | configmap | service | hpa
-    after_print: str = ""  # fingerprint right after the command (other kinds): "changed again since?"
+    after_print: str = ""  # fingerprint right after the command (a Deployment's: its pod template): "changed since?"
+    after_replicas: int | None = None  # a Deployment's replicas right after the command
+    after_state: str = ""  # everything a person could have edited, as it was right after the command
+    after_uid: str = ""  # which object that was: one made again under the same name is another
 
     @property
     def template_changed(self) -> bool:
@@ -188,7 +221,9 @@ class Change:
     @classmethod
     def from_dict(cls, d: dict) -> "Change":
         return cls(**{k: d.get(k) for k in ("name", "kind", "words", "before", "after_revision")},
-                   resource=d.get("resource") or "deployment", after_print=d.get("after_print") or "")
+                   resource=d.get("resource") or "deployment", after_print=d.get("after_print") or "",
+                   after_replicas=d.get("after_replicas"), after_state=d.get("after_state") or "",
+                   after_uid=d.get("after_uid") or "")
 
     @property
     def ref(self) -> str:
@@ -317,11 +352,13 @@ def diff_others(before: dict, after: dict) -> list[Change]:
         if b and not a:
             out.append(Change(name, "deleted", ["deleted"], before=b, resource=resource))
         elif a and not b:
-            out.append(Change(name, "created", ["created"], resource=resource, after_print=a["print"]))
+            out.append(Change(name, "created", ["created"], resource=resource, after_print=a["print"],
+                              after_state=_state(a["object"]), after_uid=a["uid"]))
         elif b and a and (b["uid"] != a["uid"] or b["print"] != a["print"]):
             words = describe_other(resource, b["object"], a["object"]) if b["uid"] == a["uid"] else \
                 ["deleted and created again"]
-            out.append(Change(name, "changed", words, before=b, resource=resource, after_print=a["print"]))
+            out.append(Change(name, "changed", words, before=b, resource=resource, after_print=a["print"],
+                              after_state=_state(a["object"]), after_uid=a["uid"]))
     return out
 
 
@@ -344,7 +381,8 @@ def _send(clients: "Clients", method: str, path: str, body: dict | None = None) 
         raise kube.ApiError(status, kube._reason(data), data)
 
 
-def undo_other(clients: "Clients", namespace: str, change: Change, attempts: int = 3) -> tuple[bool, str]:
+def undo_other(clients: "Clients", namespace: str, change: Change, attempts: int = 3,
+               force: bool = False) -> tuple[bool, str]:
     """Put one non-Deployment object back exactly as it was; safe after the cluster timer already did."""
     ref = change.ref
     for _ in range(attempts):
@@ -352,6 +390,14 @@ def undo_other(clients: "Clients", namespace: str, change: Change, attempts: int
             current = read_other(clients, namespace, change.resource, change.name)
             if is_reverted(current, change):
                 return True, f"{ref} is already back as it was"
+            edited = [] if force else changed_since(current, change)
+            if _UNKNOWN in edited:
+                return False, f"{ref} was {_UNKNOWN}: it is left as it is (--force restores it)"
+            if edited:
+                again = change.kind == "deleted" or made_again(current, change)
+                how = "was made again since" if again else "was changed again since (somebody edited it)"
+                does = "removes" if change.kind == "created" else "overwrites"
+                return False, f"{ref} {how}, so it is left as it is: check it by hand (--force {does} it)"
             if change.kind == "created":
                 _send(clients, "DELETE", api_path(change.resource, namespace, change.name))
                 return True, f"{ref} removed (the command created it)"
@@ -391,7 +437,9 @@ def diff(before: dict[str, dict], after: dict[str, dict]) -> list[Change]:
         if b and not a:
             out.append(Change(name, "deleted", ["deleted"], before=b))
         elif a and not b:
-            out.append(Change(name, "created", ["created"], after_revision=a["revision"]))
+            out.append(Change(name, "created", ["created"], after_revision=a["revision"],
+                              after_print=_template_print(a["template"]), after_replicas=a["replicas"],
+                              after_state=a["state"], after_uid=a["uid"]))
         elif b and a and (b["uid"] != a["uid"]):
             out.append(Change(name, "deleted", ["deleted and created again"], before=b, after_revision=a["revision"]))
         elif b and a and b["generation"] != a["generation"]:
@@ -403,7 +451,9 @@ def diff(before: dict[str, dict], after: dict[str, dict]) -> list[Change]:
             if rep:
                 words.append(f"replicas {b['replicas']} → {a['replicas']}")
             out.append(Change(name, "both" if tpl and rep else ("template" if tpl else "replicas"), words,
-                              before=b, after_revision=a["revision"]))
+                              before=b, after_revision=a["revision"], after_print=_template_print(a["template"]),
+                              after_replicas=a["replicas"], after_state=a["state"], after_uid=a["uid"]))
+            out[-1].guard_annotations = a["annotations"]  # for the timer only: never kept with the record
     return out
 
 
@@ -523,6 +573,106 @@ def timer_covers(change: Change) -> bool:
     return change.resource != "deployment" or change.kind != "deleted"
 
 
+def _needs_guard(change: Change) -> bool:
+    """Whether the timer's restore of this change needs a check before it. Scaling checks in the same write that
+    restores, and a deleted object is only ever created again."""
+    if change.resource == "deployment":
+        return change.kind in ("template", "both", "created")
+    return change.kind != "deleted"
+
+
+def _test(path: str, value) -> dict:
+    return {"op": "test", "path": path, "value": value}  # value None: the server accepts it only while there is none
+
+
+def _guard(clients: "Clients", namespace: str, change: Change, tries: int = 10, wait: float = 0.3) -> str:
+    """Give ``change`` what lets the cluster refuse its restore once somebody has edited the object; "" when it has it,
+    else why it can't be had."""
+    edited, again = "it was edited right after the command", "it was made again right after the command"
+    if change.resource != "deployment" and not _needs_guard(change):
+        return ""  # deleted: only ever created again, which fails while somebody else's is there
+    if not change.after_uid:
+        return "which object the command left is not known"
+    if change.resource != "deployment":
+        live = read_other(clients, namespace, change.resource, change.name)
+        if live is None:
+            return "it is gone already"
+        if made_again(live, change):
+            return again
+        if not change.after_state or _state(live) != change.after_state:
+            return edited
+        meta = live.get("metadata") or {}
+        if change.resource == "configmap":
+            # it has no status, so the version itself says whether anything at all was touched
+            version = meta.get("resourceVersion")
+            if not version:
+                return "it has no version to check"
+            change.guard_version = version
+            if change.kind == "created":
+                copied = clean_object(change.resource, live)
+                copied["metadata"]["resourceVersion"] = version
+                change.guard_copy = copied
+        else:  # their version moves with their status: checked part by part instead
+            change.guard_tests = [_test("/metadata/uid", change.after_uid), _test("/spec", live.get("spec"))] + [
+                _test(f"/metadata/{part}", meta.get(part))
+                for part in ("labels", "annotations", "ownerReferences", "finalizers")]
+        return ""
+    if not _needs_guard(change):
+        return "" if change.after_replicas is not None else "its replica count after the command is not known"
+    old = str((change.before or {}).get("revision") or "")
+    for attempt in range(tries):
+        live = read_deployment(clients, namespace, change.name)
+        if live is None:
+            return "it is gone already"
+        if made_again(live, change):
+            return again
+        entry = snapshot_entry(live)
+        if entry["revision"] and entry["revision"] != old:
+            break
+        if attempt == tries - 1:
+            return "the cluster had not numbered the change yet"
+        time.sleep(wait)
+    meta = live.get("metadata") or {}
+    if change.kind == "created":
+        if not change.after_state or entry["state"] != change.after_state:
+            return edited
+        change.guard_tests = [_test("/metadata/uid", change.after_uid),
+                              _test("/metadata/generation", meta.get("generation"))] + [
+            _test(f"/metadata/{part}", meta.get(part)) for part in ("labels", "ownerReferences", "finalizers")]
+    else:
+        if (_template_print(entry["template"]) != change.after_print
+                or entry["annotations"] != getattr(change, "guard_annotations", None)):
+            return edited
+        # the revision is one of them, so this also refuses a changed pod template; `rollout undo` would replace them all
+        change.guard_tests = [_test("/metadata/uid", change.after_uid),
+                              _test("/metadata/annotations", meta.get("annotations"))]
+    return ""
+
+
+def prepare_guards(clients: "Clients", namespace: str, changes: list[Change]) -> str:
+    """"" when every restore the timer would do can be checked, else why one can't: then no timer is armed, so that
+    nothing is ever restored blind."""
+    for c in changes:
+        if not timer_covers(c):
+            continue
+        try:
+            why = _guard(clients, namespace, c)
+        except Exception as exc:  # noqa: BLE001
+            why = f"it can't be read to check it ({_first_line(exc)})"
+        if why:
+            return f"{c.ref}: {why}"
+    return ""
+
+
+def guard_step(change: Change, namespace: str, guard_file: str) -> list[str]:
+    """kubectl arguments run before the restore: they fail, and it does not run, once the object has been edited."""
+    path = f"{SNAP_MOUNT}/{guard_file}"
+    if getattr(change, "guard_tests", None):
+        kind = "deployment" if change.resource == "deployment" else OTHER_KINDS[change.resource][2]
+        return ["patch", kind, change.name, "-n", namespace, "--type=json", "--patch-file", path]
+    return ["replace", "-f", path]  # the object as it was read, version and all: a no-op unless it has moved on
+
+
 def undo_steps(change: Change, namespace: str, snap_file: str = "") -> list[list[str]]:
     """kubectl arguments that undo one change, in order (the image's entrypoint is kubectl)."""
     if change.resource != "deployment":
@@ -537,8 +687,10 @@ def undo_steps(change: Change, namespace: str, snap_file: str = "") -> list[list
         steps.append(["rollout", "undo", f"deployment/{change.name}", "-n", namespace,
                       f"--to-revision={change.before['revision']}"])
     if change.replicas_changed and change.before and change.before.get("replicas") is not None:
-        steps.append(["scale", f"deployment/{change.name}", "-n", namespace,
-                      f"--replicas={change.before['replicas']}"])
+        # one write that only lands on the object, and the count, the command left (`kubectl scale` can't ask which object)
+        ops = [_test("/metadata/uid", change.after_uid), _test("/spec/replicas", change.after_replicas),
+               {"op": "replace", "path": "/spec/replicas", "value": change.before["replicas"]}]
+        steps.append(["patch", "deployment", change.name, "-n", namespace, "--type=json", "-p", json.dumps(ops)])
     return steps
 
 
@@ -568,9 +720,6 @@ def role_rules(names: dict, changes: list[Change]) -> list[dict]:
     if any(c.template_changed for c in covered):
         # `rollout undo` reads the history; list cannot be limited by name
         rules.append({"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get", "list"]})
-    if any(c.replicas_changed for c in covered):
-        rules.append({"apiGroups": ["apps"], "resources": ["deployments/scale"], "resourceNames": deps,
-                      "verbs": ["get", "patch", "update"]})
     rules.append({"apiGroups": ["batch"], "resources": ["cronjobs"],
                   "resourceNames": sorted(names["cronjobs"].values()), "verbs": ["get", "delete"]})
     return rules
@@ -596,9 +745,25 @@ def timer_bodies(change_id: str, namespace: str, changes: list[Change], deadline
                          "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": names["role"]},
                          "subjects": [{"kind": "ServiceAccount", "name": names["account"], "namespace": namespace}]}),
     ]
-    saved = {names["files"][c.ref]: json.dumps((c.before or {})["object"], default=str)
-             for c in changes if c.resource != "deployment" and c.kind != "created" and c.before}
-    if saved:  # the objects as they were, for the Job to send back (`kubectl replace` / `create`)
+    saved, guards = {}, {}
+    for i, c in enumerate(changes):
+        if not timer_covers(c):
+            continue
+        version = getattr(c, "guard_version", "")
+        if c.resource != "deployment" and c.kind != "created" and c.before:
+            body = copy.deepcopy(c.before["object"])
+            if version:  # replaces only the object as the command left it
+                body.setdefault("metadata", {})["resourceVersion"] = version
+            saved[names["files"][c.ref]] = json.dumps(body, default=str)
+        if not _needs_guard(c):
+            continue
+        check = getattr(c, "guard_tests", None) or getattr(c, "guard_copy", None)
+        if check:
+            guards[c.ref] = f"guard-{i}.json"
+            saved[guards[c.ref]] = json.dumps(check, default=str)
+        elif not (version and c.kind == "changed"):
+            raise ValueError(f"{c.ref} has no check for later edits")
+    if saved:  # the objects as they were, for the Job to send back (`kubectl replace` / `create`), and the checks
         out.append(("ConfigMap", {"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta(names["snapshot"]),
                                   "data": saved}))
     for c in changes:
@@ -607,7 +772,8 @@ def timer_bodies(change_id: str, namespace: str, changes: list[Change], deadline
         cron = names["cronjobs"][c.ref]
         out.append(("CronJob", cronjob_body(cron, namespace, c, deadline, image, names["account"], labels, note,
                                             snapshot=names["snapshot"] if saved else "",
-                                            snap_file=names["files"].get(c.ref, ""))))
+                                            snap_file=names["files"].get(c.ref, ""),
+                                            guard_file=guards.get(c.ref, ""))))
     return out
 
 
@@ -619,12 +785,15 @@ def _container(name: str, image: str, args: list[str]) -> dict:
 
 
 def cronjob_body(name: str, namespace: str, change: Change, deadline: float, image: str, account: str,
-                 labels: dict, note: dict, snapshot: str = "", snap_file: str = "") -> dict:
+                 labels: dict, note: dict, snapshot: str = "", snap_file: str = "",
+                 guard_file: str = "") -> dict:
     steps = undo_steps(change, namespace, snap_file)
+    if guard_file:
+        steps = [guard_step(change, namespace, guard_file), *steps]
     # the undo runs as init containers, in order; the last step deletes this CronJob so it never fires again
     init = [_container(f"undo-{i}", image, args) for i, args in enumerate(steps)]
     volumes = []
-    if snapshot and snap_file:
+    if snapshot and (snap_file or guard_file):
         for c in init:
             c["volumeMounts"] = [{"name": "snapshot", "mountPath": SNAP_MOUNT, "readOnly": True}]
         volumes = [{"name": "snapshot", "configMap": {"name": snapshot}}]
@@ -680,7 +849,8 @@ def may_arm(clients: Clients, namespace: str) -> tuple[bool | None, str]:
     from . import kube
 
     needed = [("create", "cronjobs", "batch"), ("create", "roles", "rbac.authorization.k8s.io"),
-              ("create", "rolebindings", "rbac.authorization.k8s.io"), ("create", "serviceaccounts", "")]
+              ("create", "rolebindings", "rbac.authorization.k8s.io"), ("create", "serviceaccounts", ""),
+              ("create", "configmaps", "")]  # holds what the restore sends back and checks
     missing = [res for verb, res, group in needed if kube.can_i(clients.api, verb, res, group, namespace) is False]
     if missing:
         return False, f"your account may not create {', '.join(missing)} in {namespace}"
@@ -734,11 +904,14 @@ def arm_cluster_timer(clients: Clients, change_id: str, namespace: str, changes:
     """(armed, why not, names created). Anything half-made is removed again when a later step fails."""
     if not any(timer_covers(c) for c in changes):
         return False, "a deleted Deployment cannot be restored from inside the cluster", []
-    if sum(len(json.dumps((c.before or {}).get("object") or {}, default=str)) for c in changes
-           if c.resource != "deployment") > 900_000:
-        return False, "the saved objects are too big for one ConfigMap (1 MiB)", []
     if clients.batch is None or clients.rbac is None:
         return False, "no access to create Jobs and Roles", []
+    if why := prepare_guards(clients, namespace, changes):
+        return False, why, []
+    if sum(len(json.dumps(part or {}, default=str)) for c in changes if c.resource != "deployment"
+           for part in ((c.before or {}).get("object"), getattr(c, "guard_tests", None),
+                        getattr(c, "guard_copy", None))) > 900_000:
+        return False, "the saved objects are too big for one ConfigMap (1 MiB)", []
     image = kubectl_image(clients.version())
     made: list[tuple[str, str]] = []
     try:
@@ -754,7 +927,7 @@ def arm_cluster_timer(clients: Clients, change_id: str, namespace: str, changes:
         disarm(clients, namespace, change_id, names=made)
         status = getattr(exc, "status", None)
         if status == 403:
-            why = "your account may not create a ServiceAccount, Role and CronJob in this namespace"
+            why = "your account may not create a ServiceAccount, Role, ConfigMap and CronJob in this namespace"
         elif status == 422:
             why = "the cluster rejected the CronJob (Kubernetes 1.27 or newer is needed for its time zone)"
         else:
@@ -833,21 +1006,67 @@ def _first_line(exc: BaseException) -> str:
 
 # ── undoing from the terminal ─────────────────────────────────────────────────
 
+def made_again(current: dict | None, change: Change) -> bool:
+    """Whether what has the name now is another object than the one the command left."""
+    left = change.after_uid
+    if not left and change.kind in ("template", "replicas", "both"):  # recorded before this was kept
+        left = (change.before or {}).get("uid")
+    return current is not None and bool(left) and (current.get("metadata") or {}).get("uid") != left
+
+
 def is_reverted(current: dict | None, change: Change) -> bool:
     """Is this object already back the way it was (the cluster timer or a person got there first)?"""
     if change.kind == "created":
         return current is None
-    if current is None:
+    if current is None or made_again(current, change):
         return False
     if change.resource != "deployment":
-        return change.kind == "deleted" or fingerprint(change.resource, current) == (change.before or {}).get("print")
+        return fingerprint(change.resource, current) == (change.before or {}).get("print")
     entry = snapshot_entry(current)
     before = change.before or {}
-    if change.kind == "deleted":
-        return True  # something by that name exists again: recreating it would fight whoever did that
+    if change.kind == "deleted":  # something by that name exists again: is it what was there before?
+        return entry["template"] == before.get("template") and entry["replicas"] == before.get("replicas")
     same_tpl = entry["template"] == before.get("template")
     same_rep = entry["replicas"] == before.get("replicas")
     return (same_tpl or not change.template_changed) and (same_rep or not change.replicas_changed)
+
+
+_UNKNOWN = "recorded by an older version, so later edits can't be checked"
+
+
+def changed_since(current: dict | None, change: Change) -> list[str]:
+    """What has been edited since the command left it, which an undo would throw away. Empty when nothing has."""
+    if current is None:
+        return []
+    if change.resource != "deployment":
+        if change.kind == "deleted" or made_again(current, change):
+            return ["it was made again"]
+        if not change.after_state:
+            return [_UNKNOWN]
+        return [] if _state(current) == change.after_state else ["it"]
+    entry, before = snapshot_entry(current), change.before or {}
+    if made_again(current, change) or (before.get("uid") and entry["uid"] != before["uid"]):
+        return ["the object"]  # made again under the same name
+    if change.kind == "created":
+        if not change.after_state:
+            return [_UNKNOWN]
+        return [] if entry["state"] == change.after_state else ["it"]
+    if (change.template_changed and not change.after_print) or (change.replicas_changed
+                                                                and change.after_replicas is None):
+        return [_UNKNOWN]
+    out = []
+    # an undo from here writes the template and the replica count only: other edits of the Deployment stay
+    if change.template_changed and _template_print(entry["template"]) not in (
+            change.after_print, _template_print(before.get("template") or {})):
+        out.append("pod template")
+    if change.replicas_changed and entry["replicas"] not in (change.after_replicas, before.get("replicas")):
+        out.append("replicas")
+    return out
+
+
+def edited_since(current: dict | None, change: Change) -> bool:
+    """Whether anything a person could have edited differs from what was there right after the command."""
+    return current is not None and bool(change.after_state) and _state(current) != change.after_state
 
 
 def read_deployment(clients: Clients, namespace: str, name: str) -> dict | None:
@@ -859,15 +1078,31 @@ def read_deployment(clients: Clients, namespace: str, name: str) -> dict | None:
         raise
 
 
-def undo_change(clients: Clients, namespace: str, change: Change, attempts: int = 3) -> tuple[bool, str]:
-    """Restore one object as it was; (ok, what happened). Safe to run after the cluster timer already did it."""
+def undo_change(clients: Clients, namespace: str, change: Change, attempts: int = 3,
+                force: bool = False) -> tuple[bool, str]:
+    """Restore one object as it was; (ok, what happened). Safe to run after the cluster timer already did it. What
+    somebody changed again since the command is left alone unless ``force``."""
     if change.resource != "deployment":
-        return undo_other(clients, namespace, change, attempts)
+        return undo_other(clients, namespace, change, attempts, force)
     for _ in range(attempts):
         try:
             current = read_deployment(clients, namespace, change.name)
             if is_reverted(current, change):
                 return True, f"{change.name} is already back as it was"
+            edited = [] if force else changed_since(current, change)
+            template = change.template_changed and "pod template" not in edited
+            replicas = change.replicas_changed and "replicas" not in edited
+            said = " and ".join(edited)
+            if _UNKNOWN in edited:
+                return False, f"{change.name} was {_UNKNOWN}: it is left as it is (--force restores it)"
+            if change.kind == "deleted" and current is not None:
+                return False, (f"{change.name} was made again since, so it is left as it is: check it by hand")
+            if "the object" in edited:
+                does = "removes" if change.kind == "created" else "overwrites"
+                return False, (f"{change.name} was made again since, so it is left as it is: check it by hand "
+                               f"(--force {does} it)")
+            if edited and (change.kind == "created" or not (template or replicas)):
+                return False, f"{change.name}: {said} changed again since, so it is left as it is: check it by hand"
             if change.kind == "created":
                 clients.apps.delete_namespaced_deployment(change.name, namespace, propagation_policy="Background")
                 return True, f"{change.name} removed (the command created it)"
@@ -880,15 +1115,17 @@ def undo_change(clients: Clients, namespace: str, change: Change, attempts: int 
                 clients.apps.create_namespaced_deployment(namespace, body)
                 return True, f"{change.name} recreated from the snapshot taken before the command"
             body = copy.deepcopy(current)
-            if change.template_changed:
+            if template:
                 body["spec"]["template"] = copy.deepcopy(before["template"])
-            if change.replicas_changed:
+            if replicas:
                 body["spec"]["replicas"] = before["replicas"]
             # replace with the resourceVersion just read: if anything changed it in between, read again
             clients.apps.replace_namespaced_deployment(change.name, namespace, body)
-            parts = (["pod template"] if change.template_changed else []) + (
-                [f"{before['replicas']} replicas"] if change.replicas_changed else [])
-            return True, f"{change.name} restored ({' and '.join(parts)})"
+            parts = (["pod template"] if template else []) + ([f"{before['replicas']} replicas"] if replicas else [])
+            restored = f"{change.name} restored ({' and '.join(parts)})"
+            if edited:
+                return False, f"{restored}; {said} changed again since and was left as it is: check it by hand"
+            return True, restored
         except Exception as exc:  # noqa: BLE001
             if getattr(exc, "status", None) == 409:
                 continue

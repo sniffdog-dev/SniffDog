@@ -647,8 +647,10 @@ def conclude(record: dict, changes: list[U.Change], clients: U.Clients, action: 
     _finish(record, status if ok else U.FAILED, reason if ok else "the undo did not finish: " + "; ".join(lines), NOW())
     title = {U.AUTO_UNDONE: "undone automatically", U.EXPIRED: "undone: time ran out", U.UNDONE: "undone"}[status]
     if not ok:
+        over = (" (--force also throws away what was changed since)"
+                if any("changed again since" in line and "--force" not in line for line in lines) else "")
         console.print(_card(record, "undo failed", "bad", "Some of it could not be put back:", lines,
-                            next_step=f"check with kubectl -n {ns} get deploy, then sniffdog try undo {rid} to try again"))
+                            next_step=f"check with kubectl -n {ns} get deploy, then sniffdog try undo {rid} to try again{over}"))
         return U.FAILED
     style = "bad" if status == U.AUTO_UNDONE else "change"
     lead = f"Why: {reason}." if status == U.AUTO_UNDONE else (reason[0].upper() + reason[1:] + "." if reason else "")
@@ -660,7 +662,8 @@ def conclude(record: dict, changes: list[U.Change], clients: U.Clients, action: 
     return status
 
 
-def undo_all(record: dict, changes: list[U.Change], clients: U.Clients) -> tuple[bool, list[str]]:
+def undo_all(record: dict, changes: list[U.Change], clients: U.Clients,
+             force: bool = False) -> tuple[bool, list[str]]:
     from . import addons
 
     why = addons.locked_text(record, [c.before for c in changes])
@@ -670,7 +673,7 @@ def undo_all(record: dict, changes: list[U.Change], clients: U.Clients) -> tuple
     U.disarm(clients, ns, rid)  # first, so the cluster timer cannot race the terminal
     ok, lines = True, []
     for c in reversed(changes):
-        done, line = U.undo_change(clients, ns, c)
+        done, line = U.undo_change(clients, ns, c, force=force)
         ok &= done
         lines.append(line)
     return ok, lines
@@ -784,20 +787,19 @@ def undo_cmd(change_id: Optional[str] = typer.Argument(None, help="the change id
     for c in changes:
         if c.resource != "deployment":
             cur = U.read_other(clients, rec["namespace"], c.resource, c.name)
-            if cur is not None and c.after_print and U.fingerprint(c.resource, cur) != c.after_print \
-                    and not U.is_reverted(cur, c):
+            if (U.made_again(cur, c) or U.edited_since(cur, c)) and not U.is_reverted(cur, c):
                 moved.append(c.ref)
             continue
         cur = U.read_deployment(clients, rec["namespace"], c.name)
         gen = (rec.get("after_generation") or {}).get(c.name)
-        if cur is not None and gen is not None and (cur.get("metadata") or {}).get("generation") != gen \
-                and not U.is_reverted(cur, c):
+        changed = gen is not None and cur is not None and (cur.get("metadata") or {}).get("generation") != gen
+        if (changed or U.made_again(cur, c)) and not U.is_reverted(cur, c):
             moved.append(c.ref)
     if moved and not force:
         console.print(f"[change]careful:[/] {escape(', '.join(moved))} changed again after {escape(rec['id'])}. "
                       "Undoing would also throw those later changes away. Add --force if that is what you want.")
         raise typer.Exit(1)
-    ok, lines = undo_all(rec, changes, clients)
+    ok, lines = undo_all(rec, changes, clients, force=force is True)
     _finish(rec, U.UNDONE if ok else U.FAILED, "undone with sniffdog try undo" if ok else "; ".join(lines), NOW())
     _telemetry(U.UNDONE if ok else U.FAILED, bool((rec.get("cluster_timer") or {}).get("armed")),
                bool(rec.get("detached")))
@@ -826,9 +828,11 @@ def reconcile(rec: dict, clients_for: Callable[[dict], U.Clients | None]) -> dic
         return rec
     changes = [U.Change.from_dict(c) for c in rec.get("changes") or []]
     try:
-        reverted = all(U.is_reverted(U.read_deployment(clients, rec["namespace"], c.name) if c.resource == "deployment"
-                                     else U.read_other(clients, rec["namespace"], c.resource, c.name), c)
-                       for c in changes if U.timer_covers(c))
+        now = [(c, U.read_deployment(clients, rec["namespace"], c.name) if c.resource == "deployment"
+                else U.read_other(clients, rec["namespace"], c.resource, c.name))
+               for c in changes if U.timer_covers(c)]
+        left = [(c, current) for c, current in now if not U.is_reverted(current, c)]
+        reverted = not left
     except Exception:  # noqa: BLE001 - cannot tell now; try again next time
         return rec
     fired = U.timer_fired(clients, rec["namespace"], rec["id"]) if rec.get("cluster_timer", {}).get("armed") else None
@@ -836,7 +840,12 @@ def reconcile(rec: dict, clients_for: Callable[[dict], U.Clients | None]) -> dic
     if reverted:
         why = "reverted by the cluster timer" if fired else "back as it was at the deadline"
     elif fired == "failed":
-        why = "the cluster timer ran but could not revert it"
+        again = [c.ref for c, current in left if U.made_again(current, c)]
+        edited = [c.ref for c, current in left if c.ref not in again and U.edited_since(current, c)]
+        what = [f"{', '.join(refs)} was {how} after your command" for refs, how in ((again, "made again"),
+                                                                                  (edited, "edited")) if refs]
+        why = (f"the cluster timer held back: {' and '.join(what)}, so it was left as it is" if what
+               else "the cluster timer ran but could not revert it")
     else:
         why = "nobody kept or undid it, and nothing was watching when time ran out"
     rec.update(reverted=reverted)

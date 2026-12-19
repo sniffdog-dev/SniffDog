@@ -232,6 +232,13 @@ class FixMemory:
             row = self._db.execute("SELECT * FROM attempts WHERE id=?", (contract_id,)).fetchone()
         return self._to_attempt(row) if row else None
 
+    def watching_attempts(self) -> list[str]:
+        """Confirmed fixes a stopped process was still watching: recorded, but never reported or closed."""
+        with self._lock:
+            rows = self._db.execute("SELECT id FROM attempts WHERE status='finished' AND detail LIKE ?",
+                                    ('%"watching": true%',)).fetchall()
+        return [r["id"] for r in rows]
+
     def running_attempts(self) -> list[str]:
         """Contracts marked running: in-flight canaries, or ones orphaned by a crash."""
         with self._lock:

@@ -58,6 +58,7 @@ class CausalConfig:
     batch_seconds: float = 60.0  # polls are grouped into batches at least this long
     warmup_seconds: float = 30.0  # ignore start-up transients of fresh pods
     ready_timeout_seconds: float = 300.0
+    health_soak_seconds: float = 90.0  # a health comparison: the changed copy stays healthy this long
     min_batches: int = 3
     harm_margin: float = 0.10  # treatment confidently >10% worse than control: abort
     min_effect: float = 0.02  # smallest relative benefit worth confirming when none is predicted
@@ -77,7 +78,7 @@ def choose_design(contract: FixContract) -> str | None:
     """Which controlled design can test this contract, or None when it is not splittable."""
     automatable = [a for a in contract.actions if a.kind in AUTOMATABLE_KINDS]
     kinds = {a.kind for a in automatable}
-    if not kinds or ActionKind.SCALE_DEPLOYMENT in kinds:
+    if not kinds or ActionKind.SCALE_DEPLOYMENT in kinds or not contract.copy_testable:
         return None
     if len({(a.namespace, a.target) for a in automatable}) != 1:
         return None
@@ -454,6 +455,8 @@ def mechanical_metrics(contract: FixContract) -> list[str]:
         patch = getattr(a, "container_patch", None)
         if patch is not None and (patch.resources.get("limits") or {}).get("memory"):
             moved.add("memory_usage")
+        if patch is not None and patch.probes:  # a changed or removed probe changes what counts as failing
+            moved |= {"restart_count", "readiness_failures"}
     return [e.metric for e in contract.expectations if e.metric in moved]
 
 

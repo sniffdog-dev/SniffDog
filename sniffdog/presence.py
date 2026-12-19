@@ -137,7 +137,7 @@ def missed(since: float, now: float | None = None) -> dict:
     done = [s for s in C.known(C.submissions, C.FINISHED, 0.0, 60) if since <= (s.get("finished_at") or 0) <= now]
     return {"since": since, "away": _ago(now - since), "deaths": C.known(deaths, since, now),
             "verdicts": [{"id": s["id"], "where": f"{s['namespace']}/{s['deployment']}", "what": s["what"],
-                          "result": C.OUTCOME_WORDS.get(s["status"], s["status"]), "by": s["agent"]} for s in done],
+                          "result": s.get("words") or C.outcome_words(s["status"]), "by": s["agent"]} for s in done],
             "changes": C.known(recorded_changes, since, now), "watched": recorder_covers(since, now)}
 
 

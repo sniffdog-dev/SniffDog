@@ -47,6 +47,8 @@ Rules:
   predictions about live metrics that will be checked after the change; if they
   fail the change is rolled back. Never propose a fix you cannot verify.
 - Use only metric names listed in observable_metrics.
+- The metric "health" means the workload is healthy in Kubernetes (pods ready, no new restarts, endpoints
+  present). Use it when that is what is broken; it needs no comparator or value of your own.
 - Act only on the deployment named in `target`; stay inside `namespace`.
 - Prefer the smallest reversible change.
 - Add abort_if conditions that detect the change making things worse.

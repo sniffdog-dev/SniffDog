@@ -31,6 +31,7 @@ class Kube:
     rbac: Any = None
     net: Any = None
     context: str = ""
+    discovery: Any = None
 
 
 def _real_kube(context: Optional[str] = None) -> Kube:
@@ -40,7 +41,8 @@ def _real_kube(context: Optional[str] = None) -> Kube:
 
     api = kube.api_client(context)
     return Kube(api, client.CoreV1Api(api), client.AppsV1Api(api), client.BatchV1Api(api),
-                client.RbacAuthorizationV1Api(api), client.NetworkingV1Api(api), kube.current_context(context))
+                client.RbacAuthorizationV1Api(api), client.NetworkingV1Api(api), kube.current_context(context),
+                client.DiscoveryV1Api(api))
 
 
 KUBE_FACTORY: Callable[[Optional[str]], Kube] = _real_kube

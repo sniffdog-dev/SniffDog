@@ -183,7 +183,7 @@ def unproven(changed: list[str], message: str) -> tuple[str, str] | None:
         ns, _, dep = ref.rpartition("/")
         fixes = C.known(C.fixes_for, ns or None, dep, 1)
         result = fixes[0]["result"] if fixes else ""
-        if result.startswith("proven"):
+        if result.startswith(("proven", "resolved")):
             continue
         return ref, (f"its latest fix [{fixes[0]['id']}] is: {result}" if fixes else
                      "it was changed directly, and nothing measured whether that helped")

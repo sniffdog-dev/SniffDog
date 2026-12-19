@@ -29,6 +29,10 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from backend.harness.wording import change_lines
+
+from .guard_context import _NOT_ON_A_COPY as NOT_ON_A_COPY
+
 RUN, LATER, REJECT = "Run the test", "Not now", "Reject this fix"
 SUBMISSION = re.compile(r"sub_[0-9a-f]{12}")
 START_SECONDS = 25.0  # how long to wait for the test process to take the submission before answering
@@ -92,20 +96,10 @@ def dialog_problem(ctx, *, no_person: str = "") -> str:
     return ""
 
 
-def _change_lines(contract: dict) -> list[str]:
-    """The exact change, values included: the person decides on what will really run."""
-    out = []
-    for a in contract.get("actions") or []:
-        p = a.get("container_patch") or {}
-        if not p:
-            continue
-        if p.get("image"):
-            out.append(f"  container {p['container']}: image {p['image']}")
-        for k, v in sorted((p.get("env") or {}).items()):
-            out.append(f"  container {p['container']}: " + (f"unset {k}" if v is None else f"{k}={v}"))
-        for section, values in sorted((p.get("resources") or {}).items()):
-            out += [f"  container {p['container']}: {name} {section[:-1]} {qty}" for name, qty in sorted(values.items())]
-    return out
+
+def direct_only(view: dict) -> bool:
+    """Approving this changes production itself, not a copy: that is decided at a terminal, never in a chat dialog."""
+    return view.get("on_copy") is False
 
 
 def _target(contract: dict) -> str:
@@ -115,6 +109,8 @@ def _target(contract: dict) -> str:
 
 def _prediction(contract: dict) -> str:
     expected = (contract.get("expectations") or [{}])[0]
+    if expected.get("metric") == "health":
+        return "It predicts: the workload becomes healthy in Kubernetes."
     falls = expected.get("comparator") in ("drop_pct", "lt", "le")
     return (f"It predicts: {str(expected.get('metric') or '').replace('_', ' ')} {'falls' if falls else 'rises'} by at "
             f"least {expected.get('value', 0):g}%.")
@@ -127,15 +123,19 @@ def signoff_question(opened: dict) -> str:
                                                              else "?"), "",
              f"Proposed by {opened.get('author') or contract.get('source_ref')}"
              + (f", to be run by @{ask['runner']}" if ask.get("runner") else "") + ":"]
-    lines += _change_lines(contract) or [f"  {a.get('description') or a.get('kind')} {a.get('params') or ''}".rstrip()
-                                         for a in contract.get("actions") or []]
+    lines += change_lines(contract)
     lines += ["", _prediction(contract)]
     if contract.get("hypothesis"):
         lines.append(f"Why, in the agent's words: {' '.join(str(contract['hypothesis']).split())[:400]}")
     if ask.get("note"):
         lines.append(f"Note from @{ask.get('requested_by')}: {' '.join(str(ask['note']).split())[:400]}")
-    lines += ["", "It is tested on copies first, which serve real requests. Your signature covers exactly this change: the "
-                  "test and, if it is proven, production. If anything in it is changed afterwards, it no longer counts."]
+    if any(a.get("kind") in NOT_ON_A_COPY for a in contract.get("actions") or []):
+        how = ("It can't be tested on a copy: running it changes production itself, and it is undone if it does not "
+               "help. Your signature covers exactly this change.")
+    else:
+        how = ("It is tested on copies first, which serve real requests. Your signature covers exactly this change: "
+               "the test and, if it is proven, production.")
+    lines += ["", f"{how} If anything in it is changed afterwards, it no longer counts."]
     return "\n".join(lines)
 
 
@@ -143,7 +143,7 @@ def question(view: dict, contract: dict, context: str = "", signed_by: str = "")
     rails = view.get("guardrails") or {}
     lines = [f"Test this fix on a copy of {_target(contract)}"
              + (f" (cluster {context})?" if context else "?"), "", f"Proposed by {view['agent']}:"]
-    lines += _change_lines(contract)
+    lines += change_lines(contract)
     if signed_by:
         lines.append(f"Signed off by @{signed_by}.")
     lines += ["", _prediction(contract), "",

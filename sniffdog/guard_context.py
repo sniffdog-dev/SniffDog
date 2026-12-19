@@ -210,6 +210,21 @@ def change_words(contract: dict) -> str:
             for section, values in sorted((patch.get("resources") or {}).items()):
                 for name, qty in sorted((values or {}).items()):
                     words.append(f"{name} {section[:-1]} → {qty}")
+            words += [f"new {part}" for part in ("command", "args") if patch.get(part) is not None]
+            words += [f"{'remove the ' if probe is None else 'new '}{name} probe"
+                      for name, probe in sorted((patch.get("probes") or {}).items())]
+        elif a.get("scheduling"):
+            words.append("scheduling: " + ", ".join(k.replace("_", " ") for k, v in a["scheduling"].items()
+                                                    if v not in (None, {}) or k == "affinity" and v == {}))
+        elif a.get("strategy"):
+            words.append(f"rollout strategy → {a['strategy'].get('type')}")
+        elif obj := next((k for k in ("service", "configmap", "network_policy", "quota") if a.get(k)), None):
+            noun = {"network_policy": "networkpolicy", "quota": "resourcequota"}.get(obj, obj)
+            words.append(f"{noun} {a[obj].get('name')}: " + ", ".join(
+                sorted(a[obj].get("data") or a[obj].get("hard") or {})
+                or [k for k in ("selector", "ports", "ingress", "egress") if a[obj].get(k)]))
+        elif kind == "rollback_deployment":
+            words.append(f"roll back to revision {params.get('revision')}")
         elif kind == "restart_deployment":
             words.append("restart")
         elif kind == "scale_deployment":
@@ -221,6 +236,21 @@ def change_words(contract: dict) -> str:
     return "; ".join(words)[:160] or "a change"
 
 
+_NOT_ON_A_COPY = ("patch_strategy", "patch_service", "patch_configmap", "patch_networkpolicy", "patch_quota")  # kinds that are applied and checked, never tried on a copy first
+
+
+def outcome_words(status: str, contract: dict | None = None, resolved: bool | None = None,
+                  evidence: str | None = None) -> str:
+    """An outcome in words. A change that could not be tried on a copy is never "proven"; "resolved" is only said of
+    a change to the workload after which the original trouble was gone."""
+    if status == "confirmed" and resolved:
+        return "resolved"
+    if status == "confirmed" and (evidence == "canary" or any(
+            a.get("kind") in _NOT_ON_A_COPY for a in (contract or {}).get("actions") or [])):
+        return "improved, not tested on a copy"
+    return OUTCOME_WORDS.get(status, status.replace("_", " "))
+
+
 def _result(att: dict, sub: dict | None) -> str:
     status = (sub or {}).get("status") or att.get("outcome") or att.get("status") or ""
     if status == "proposed":
@@ -229,8 +259,8 @@ def _result(att: dict, sub: dict | None) -> str:
         return "waiting for a person to approve the test"
     if status == "running":
         return "being tested now"
-    words = OUTCOME_WORDS.get(status, status.replace("_", " "))
     contract, detail = att["contract"], att["detail"]
+    words = outcome_words(status, contract, (detail.get("resolved") or {}).get("resolved"), att.get("evidence"))
     expected = (contract.get("expectations") or [{}])[0] or {}
     metric = expected.get("metric") or ""
     judged = (detail.get("causal") or {}).get(metric) or {}
@@ -284,11 +314,13 @@ def submissions(statuses: tuple[str, ...], since: float = 0.0, limit: int = 20) 
     """Referee submissions in the given states, newest first, each with what it changes."""
     marks = ",".join("?" * len(statuses))
     rows = _rows(_memory_path(), f"SELECT s.id, s.agent, s.namespace, s.deployment, s.status, s.promotion, "
-                                 f"s.created_at, a.contract, a.finished_at FROM referee_submissions s "
+                                 f"s.created_at, a.contract, a.finished_at, a.evidence FROM referee_submissions s "
                                  f"LEFT JOIN attempts a ON a.id = s.contract_id WHERE s.status IN ({marks}) "
                                  f"AND s.created_at >= ? ORDER BY s.created_at DESC LIMIT ?",
                  (*statuses, since, limit))
-    return [{**r, "what": change_words(_json(r.get("contract"), {}))} for r in rows]
+    return [{**r, "what": change_words(_json(r.get("contract"), {})),
+             "words": outcome_words(r["status"], _json(r.get("contract"), {}), evidence=r.get("evidence"))}
+            for r in rows]
 
 
 def notes_about(words: list[str], context: str, limit: int = 3) -> list[str]:
@@ -599,7 +631,7 @@ def session_brief(mode: str, source: str = "startup", now: float | None = None, 
     if news:
         out.append("Verdicts that came in and were not reported yet (tell the person; get_verdict has the numbers):")
         out += [f"- {s['id']}: {s['namespace']}/{s['deployment']}, {s['what']}: "
-                f"{OUTCOME_WORDS.get(s['status'], s['status'])}"
+                f"{s.get('words') or outcome_words(s['status'])}"
                 + (" (promoted)" if s.get("promotion") == "applied" else "") for s in news[:5]]
     armed = known(timers, now=now)
     if armed:

@@ -139,9 +139,15 @@ class Finding:
     # "shop/deployment/web" only where there is no pod to name (a quota, a missing ServiceAccount)
     covers: set[str] = field(default_factory=set)
     also: list[dict] = field(default_factory=list)  # what ``run`` folded into it: the findings that follow from this one
+    # set only when the finding itself shows what the repair is: a change to submit as it is (the referee's
+    # submission: workload and one of rollback / service), which a person still approves and which can be undone
+    fix: dict | None = None
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "covers": sorted(self.covers)}
+        out = {**asdict(self), "covers": sorted(self.covers)}
+        if self.fix is None:
+            del out["fix"]
+        return out
 
 
 @dataclass

@@ -89,6 +89,20 @@ def cli_args(command: str) -> list[str]:
 
 # ── dialogs ──────────────────────────────────────────────────────────────────
 
+def approval_words(f: dict, contract: dict) -> tuple[str, str, str]:
+    """(title, body, button) of the question before a planned fix is run from the fix list."""
+    from backend.harness.wording import change_lines
+
+    from .guard_context import _NOT_ON_A_COPY
+
+    direct = any(a.get("kind") in _NOT_ON_A_COPY for a in contract.get("actions") or [])
+    how = ("This can't be tested on a copy: it changes the deployment itself now, and is undone if it does not help."
+           if direct else "The test starts at once and you watch it here.")
+    body = "\n".join([f"{f.get('fix_class') or ''} on {f.get('workload') or '-'}", f.get("hypothesis") or "",
+                      *change_lines(contract), "", how])
+    return f"Approve {f['id']}?", body, "Apply it" if direct else "Approve and test"
+
+
 class Confirm(ModalScreen[bool]):
     BINDINGS = [Binding("escape", "no", "cancel"), Binding("y", "yes", "yes", show=False)]
 
@@ -1002,10 +1016,13 @@ class Home(App[None]):
                 def go(ok: bool | None) -> None:
                     if ok:
                         self.run_cli("review", f["id"], "--approve", "--yes")
-                self.push_screen(Confirm(f"Approve {f['id']}?", Text.from_markup(
-                    f"{escape(f.get('fix_class') or '')} on [bold]{escape(f.get('workload') or '-')}[/]\n"
-                    f"[dim]{escape(f.get('hypothesis') or '')}[/]\n\nThe test starts at once and you watch it here."),
-                    "Approve and test"), go)
+                try:  # --yes skips the command's own question, so this one has to say everything it would
+                    contract = self.backend.fix(f["id"])["contract"]
+                except Exception as exc:  # noqa: BLE001 - nothing is approved that can't be shown
+                    self.notify(f"could not read {f['id']}: {exc}", severity="error")
+                    return
+                title, body, ok_label = approval_words(f, contract)
+                self.push_screen(Confirm(title, Text(body), ok_label), go)
 
     def action_ask(self) -> None:
         about = ""

@@ -348,6 +348,77 @@ def _sel(selector: dict) -> str:
     return ",".join(f"{k}={v}" for k, v in selector.items())
 
 
+# ── repairs a finding shows by itself ────────────────────────────────────────
+
+# a selector on one of these usually chooses a release on purpose, so a mismatch is not a typo to correct
+RELEASE_KEYS = frozenset({"version", "track", "stage", "color", "colour", "slot", "release", "env", "environment",
+                          "tier", "revision", "variant", "deployment"})
+
+
+def _distance(a: str, b: str) -> int:
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        nxt = [i]
+        for j, y in enumerate(b, 1):
+            nxt.append(min(row[j] + 1, nxt[j - 1] + 1, row[j - 1] + (x != y)))
+        row = nxt
+    return row[-1]
+
+
+def _typo(a: str, b: str) -> bool:
+    """One or two slips in a longish word; never two names that differ by a number (v1, v2)."""
+    a, b = str(a), str(b)
+    if re.sub(r"\d+", "", a) == re.sub(r"\d+", "", b):
+        return False
+    d = _distance(a, b)
+    return d <= 2 and d * 4 <= max(len(a), len(b))
+
+
+def _template_labels(workload: dict) -> dict:
+    return (((spec(workload).get("template") or {}).get("metadata") or {}).get("labels")) or {}
+
+
+def _only_owner(snap: Snapshot, ns: str, selector: dict) -> dict | None:
+    """The one Deployment this selector reaches, when it reaches no other workload."""
+    found = [(kind, w) for kind in ("deployments", "statefulsets", "daemonsets") for w in snap.get(kind)
+             if namespace(w) == ns and selects(selector, _template_labels(w))]
+    return found[0][1] if len(found) == 1 and found[0][0] == "deployments" else None
+
+
+def _fix(dep: dict, service: dict) -> dict:
+    return {"workload": {"namespace": namespace(dep), "deployment": name(dep)}, "service": service}
+
+
+def _selector_fix(snap: Snapshot, svc: dict) -> dict | None:
+    """The Deployment named like the Service differs from its selector by one mistyped value."""
+    ns, selector = namespace(svc), spec(svc)["selector"]
+    named = [d for d in snap.get("deployments") if namespace(d) == ns and name(d) == name(svc)]
+    if len(named) != 1:
+        return None
+    labels = _template_labels(named[0])
+    wrong = [k for k, v in selector.items() if labels.get(k) != v]
+    if len(wrong) != 1 or wrong[0] not in labels or wrong[0].lower() in RELEASE_KEYS:
+        return None
+    if not _typo(selector[wrong[0]], labels[wrong[0]]):
+        return None
+    corrected = {**selector, wrong[0]: labels[wrong[0]]}
+    if _only_owner(snap, ns, corrected) is not named[0]:
+        return None
+    return _fix(named[0], {"name": name(svc), "selector": corrected})
+
+
+def _port_fix(snap: Snapshot, svc: dict, port: int, backing: list[dict]) -> dict | None:
+    """A one-port Service names a port nobody declares, and every pod behind it declares exactly one."""
+    declared = [_ports(p, app=True)[2] for p in backing]
+    if len(spec(svc).get("ports") or []) != 1 or not declared or len(declared[0]) != 1 \
+            or any(d != declared[0] for d in declared):
+        return None
+    dep = _only_owner(snap, namespace(svc), spec(svc)["selector"])
+    if dep is None:
+        return None
+    return _fix(dep, {"name": name(svc), "ports": [{"port": port, "target_port": next(iter(declared[0]))}]})
+
+
 # ── Services and their pods ──────────────────────────────────────────────────
 
 
@@ -418,6 +489,7 @@ def service_selects_no_pods(snap: Snapshot):
                 command.format(ns=namespace(svc)),
                 [f"selector {_sel(sel)}: 0 pods and no workload template match"] + ([n] if n else []),
                 namespaces=[namespace(svc)],
+                fix=_selector_fix(snap, svc),
             )
     role_cause = (
         "No pod currently carries the role label this Service selects on (the rest of the selector matches); roles are "
@@ -663,6 +735,7 @@ def service_target_port_unmatched(snap: Snapshot):
                 ],
                 namespaces=[namespace(svc)],
                 covers=cover,
+                fix=_port_fix(snap, svc, port, backing) if len(named) == 1 else None,
             )
         else:
             port, target, every = numeric[0]

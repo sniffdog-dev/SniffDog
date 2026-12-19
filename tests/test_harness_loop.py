@@ -604,15 +604,11 @@ def test_model_is_off_without_configuration(monkeypatch):
 
 class FakeApps:
     def __init__(self, replicas=2, limit="512Mi"):
-        from types import SimpleNamespace as NS
-
         self.replicas, self.limit, self.calls = replicas, limit, []
-        self._NS = NS
 
     def read_namespaced_deployment(self, name, ns):
-        NS = self._NS
-        c = NS(name="app", resources=NS(limits={"memory": self.limit} if self.limit else None))
-        return NS(spec=NS(replicas=self.replicas, template=NS(spec=NS(containers=[c]))))
+        c = {"name": "app", "resources": {"limits": {"memory": self.limit}} if self.limit else {}}
+        return {"spec": {"replicas": self.replicas, "template": {"spec": {"containers": [c]}}}}
 
     def patch_namespaced_deployment_scale(self, name, ns, body, **kw):
         self.calls.append(("scale", body, kw))

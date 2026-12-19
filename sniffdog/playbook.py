@@ -33,7 +33,8 @@ Step 2. Read the signal and make the one check it calls for:
   Look for timeouts to a dependency, an exhausted connection pool, a full disk, x509 certificate errors, DNS.
 Step 3. Stop reading once one cause explains every symptom. Never repeat a call with the same arguments.
 Step 4. To fix: report_incident if there is no incident yet, plan_fixes, and run_canary only on a planned
-contract. For a config, image or limit fix the plan can't express: propose_change, then test_change. Never invent
+contract. For a fix the plan can't express (config, image, limit, probe, rollback, Service): propose_change, then
+test_change. Never invent
 kubectl commands.
 
 Answer in this shape, under 150 words:

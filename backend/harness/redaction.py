@@ -12,6 +12,11 @@ import re
 
 MARK = "[REDACTED]"
 
+_ALREADY = re.compile(r"\[REDACTED\][\]})]*")  # hidden already: what closes around it stays
+
+_NAMED = (r"[\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret"
+          r"|credentials?|auth)[\w.-]*")
+
 _PATTERNS: list[tuple[re.Pattern, str]] = [
     # PEM private keys (multi-line)
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S), MARK),
@@ -31,11 +36,24 @@ _PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bKGAT_[A-Za-z0-9]{16,}\b"), MARK),  # Kaggle
     (re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"), MARK),  # Hugging Face
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), MARK),  # Google API key
+    # JSON inside a JSON string: {"body":"{\"password\":\"x\"}"}, at any depth of escaping
+    (re.compile(rf'(?i)({_NAMED}\\+"\s*:\s*\\+")(?!\[REDACTED)((?:(?!\\+").)+)'), r"\1" + MARK),
+    (re.compile(rf'(?i)({_NAMED}\\+"\s*:\s*)(?![\\\[{{\s]|(?:null|true|false)\b)([^\s,}}\]\\"]+)'), r"\1" + MARK),
+    # a setting written as {"name": "DB_PASSWORD", "value": "x"}, escaped or not
+    (re.compile(rf'(?i)(\\*"name\\*"\s*:\s*\\*"{_NAMED}\\*"\s*,\s*\\*"value\\*"\s*:\s*\\*")(?!\[REDACTED)'
+                r'((?:(?!\\*").)+)'), r"\1" + MARK),
     # key=value / key: value pairs whose key names a secret
     (re.compile(r"(?i)\b(?!unauthorized\b)([\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
-                r"|client[_-]?secret|credentials?|auth)[\w.-]*)(\"?\s*[:=]\s*\"?)[^\s\"',;&]+"),
-     r"\1\2" + MARK),
+                r"|client[_-]?secret|credentials?|auth)[\w.-]*)(\"?\s*[:=]\s*\"?)([^\s\"',;&]+)"),
+     lambda m: m.group(0) if _ALREADY.fullmatch(m.group(3)) or host_and_port(m, m.group(2), m.group(3))
+     else m.group(1) + m.group(2) + MARK),
 ]
+
+
+def host_and_port(m: re.Match, between: str, value: str) -> bool:
+    """Whether "name:value" is the host and port of an address (http://auth:8080/x), not a name and its secret."""
+    return (between == ":" and bool(re.match(r"\d{1,5}(?:[/?#]|$)", value))
+            and bool(re.search(r"//[\w.-]*$", m.string[max(0, m.start() - 200):m.start()])))
 
 
 def redact_text(text: str) -> tuple[str, int]:

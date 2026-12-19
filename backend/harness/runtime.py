@@ -37,7 +37,7 @@ from .metrics import StoreMetricSource
 from .model import OpenAICompatModel
 from .policy import AutonomyPolicy, Policy
 from .prometheus import find_prometheus, PrometheusMetricSource, RoutingMetricSource
-from .proposers import MemoryProposer, ModelProposer, RunbookProposer
+from .proposers import MemoryProposer, ModelProposer, RuleProposer, RunbookProposer
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,7 @@ def build_harness() -> FixHarness:
         count_human=os.getenv("SNIFFDOG_MEMORY_COUNT_HUMAN", "true").strip().lower() in ("1", "true", "yes"),
     )
 
-    proposers = [MemoryProposer(), RunbookProposer(_config.get("runbooks", []))]
+    proposers: list = [MemoryProposer(), RunbookProposer(_config.get("runbooks", []))]
     model = OpenAICompatModel.from_env()
     if model is not None:
         proposers.append(ModelProposer(model))
@@ -77,11 +77,14 @@ def build_harness() -> FixHarness:
     k8s = _config.get("k8s_executor")
     executor = None
     if mode in ("auto", "k8s") and k8s is not None and getattr(k8s, "apps_v1", None) is not None:
-        executor = K8sDeploymentExecutor(k8s.apps_v1, getattr(k8s, "core_v1", None))
+        executor = K8sDeploymentExecutor(k8s.apps_v1, getattr(k8s, "core_v1", None),
+                                         getattr(k8s, "networking_v1", None), getattr(k8s, "discovery_v1", None),
+                                         getattr(k8s, "batch_v1", None))
     elif mode == "simulated":
         executor = SimulatedExecutor()
     elif mode == "k8s":
         logger.warning("SNIFFDOG_HARNESS_EXECUTOR=k8s but no cluster is reachable; harness is plan-only")
+    proposers.insert(1, RuleProposer(executor))  # silent without a cluster to check
     if executor is None:
         logger.info("harness: no executor (plan-only); set SNIFFDOG_HARNESS_EXECUTOR to enable execution")
 

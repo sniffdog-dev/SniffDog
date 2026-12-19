@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 
-from .contract import ContainerPatch
+from .contract import ContainerPatch, SchedulingPatch
 
 
 class PatchError(ValueError):
@@ -37,4 +37,36 @@ def apply_container_patch(pod_spec: dict, patch: ContainerPatch) -> dict:
     for section, values in patch.resources.items():
         if values:
             target.setdefault("resources", {}).setdefault(section, {}).update(values)
+    for field in ("command", "args"):
+        value = getattr(patch, field)
+        if value is None:
+            continue
+        if value:
+            target[field] = list(value)
+        else:
+            target.pop(field, None)
+    for name, probe in patch.probes.items():
+        if probe is None:
+            target.pop(f"{name}Probe", None)
+        else:
+            target[f"{name}Probe"] = probe.spec()
+    return out
+
+
+SCHEDULING_FIELDS = ("nodeSelector", "tolerations", "affinity")
+
+
+def apply_scheduling(pod_spec: dict, patch: SchedulingPatch) -> dict:
+    """A copy of ``pod_spec`` with the scheduling change."""
+    out = copy.deepcopy(pod_spec)
+    if patch.node_selector:
+        selector = {**(out.get("nodeSelector") or {}), **patch.node_selector}
+        out["nodeSelector"] = {k: v for k, v in selector.items() if v is not None}
+    if patch.tolerations is not None:
+        out["tolerations"] = [t.spec() for t in patch.tolerations]
+    if patch.affinity is not None:
+        out["affinity"] = copy.deepcopy(patch.affinity)
+    for field in SCHEDULING_FIELDS:
+        if not out.get(field):
+            out.pop(field, None)
     return out
