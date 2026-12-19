@@ -97,7 +97,8 @@ export function WhatIsAiSre({ path }: { path: string }) {
         <H id="sniffdog">How Sniffdog approaches it</H>
         <p>
           Sniffdog is an AI SRE agent for Kubernetes that proves a fix before you ship it. It investigates read-only,
-          proposes each fix with a prediction it can fail, and, where the workload can be safely copied, tests the fix
+          proposes each fix with a prediction it can fail, and, where the workload and the change can be tried on a
+          copy, tests the fix
           on a copy next to an unchanged copy under the same traffic before the original Deployment is changed. It can
           also test fixes proposed by other agents, such as Claude Code or Cursor. See <a href="/features">all features</a> or{' '}
           <a href="/docs/install">get started free</a>.
@@ -161,7 +162,7 @@ export function VerifyFix({ path }: { path: string }) {
       <section>
         <H id="automate">Automate it</H>
         <p>
-          Sniffdog runs this whole procedure for each fix: it creates both copies behind the same Service, measures them,
+          Sniffdog runs this whole procedure for each fix that can be tried on a copy: it creates both copies behind the same Service, measures them,
           stops on guardrails, cleans up, and returns a verdict with the measured effect and its 95% interval. The original Deployment is not changed until the fix is proven and approved, but the test
           copies receive a share of live traffic while the test runs, so the copy with the fix serves real requests.
           Workloads it cannot safely copy, such as ones with no Service routing to them, are not tested this way. Read{' '}

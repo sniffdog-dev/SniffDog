@@ -3,7 +3,9 @@
 Know whether a fix worked. When Claude fixes something in your Kubernetes cluster, Sniffdog tests the fix on a copy of
 the workload, next to an unchanged copy taking the same traffic, and tells you what it actually did. Both test copies
 take a share of live traffic while the test runs, so the copy with the fix serves real requests until the test ends or
-a guardrail stops it. The original Deployment isn't changed until you approve a proven fix.
+a guardrail stops it. A test on a copy leaves the original Deployment unchanged until you approve a proven fix. A
+change that can't be tried on a copy, such as to a Service or a ConfigMap, is applied when you approve it at a
+terminal, checked, and undone if it doesn't help.
 
 ## Get started free
 
@@ -38,13 +40,15 @@ whole loop with Claude: investigate, propose a fix, test it on a copy, read the 
   environment variables or resources), predicts which metric it should move, and submits it for testing. Claude also
   does this on its own whenever it is about to fix a live workload.
 - **You decide in the chat.** When a fix is ready, Claude Code shows you the exact change in a dialog: run the test, not
-  now, or reject it. Claude can't answer for you. Sending a proven fix to production is always done in a terminal.
+  now, or reject it. Claude can't answer for you. Sending a proven fix to production, and approving a change that
+  can't be tried on a copy, are done in a terminal.
 - **A cluster guard.** It inspects the shell commands Claude Code runs (`kubectl`, `helm` and similar, including inside
   `timeout`, `xargs`, `watch`, a subshell or `sh -c`) and the calls it makes to Kubernetes MCP servers. Reads and dry runs
   pass. A change goes one of three ways:
   - Sniffdog can test it: it goes to testing, with the submission already written for Claude.
   - It can't be tested but can be undone: Claude is pointed to `sniffdog try`, and you are asked. What it changes in
     Deployments, StatefulSets, DaemonSets, ConfigMaps, Services and autoscalers reverts by itself unless you keep it.
+    What someone edits afterwards is left as it is, and you are told.
   - Neither: you are asked.
 
   It also catches Claude approving its own fix. The guard is a safety net, not a security boundary. It can't see changes
@@ -91,8 +95,8 @@ commands below need a person at a terminal (they refuse to run without one, unle
 set deliberately), and the guard blocks Claude from running them:
 
 ```
-sniffdog referee approve <id>    # run the test on a copy, if you'd rather not use the dialog
-sniffdog referee promote <id>    # ship a proven fix (or open its pull request)
+sniffdog referee approve <id>    # test a fix; asks first if it has to change the deployment itself
+sniffdog referee promote <id>    # ship a proven fix after showing it (or open its pull request)
 sniffdog try keep <id>           # keep a change that is on an undo timer
 sniffdog tune ...                # put copies of a workload on live traffic to compare settings
 ```
@@ -103,9 +107,10 @@ Under `block`, a command wrapped in `sniffdog try -- ...` is stopped like the co
 ## What it can test
 
 - Only Deployments that a Service routes traffic to can be tested on a copy.
-- Image, environment, resources and restart changes can be tested.
-- Scaling and other changes (ConfigMaps, Services, Helm values beyond these) are reported as "can't test on a copy", and
-  you decide how to roll them out.
+- Image, environment, resources, command, arguments, probe, scheduling, restart and rollback changes can be tested.
+- Changes to a Service, ConfigMap, network policy, resource quota or rollout strategy can't be tried on a copy: they are
+  applied when you approve them at a terminal, checked, and undone if they don't help. Scaling and Helm values beyond
+  these are left to you.
 - Sniffdog won't copy a workload that isn't safe to copy: one with no Service, a queue worker, or one with persistent
   volumes or host ports. It tells you why. Annotate a Deployment `sniffdog.io/clone-safe=false` to forbid copying it.
 - A statistical test decides whether the difference is real, and stops early if things get worse. False "proven"
@@ -128,7 +133,7 @@ With the [Team plan](https://sniffdog.dev/pricing), what one person's Claude lea
 - **A second pair of eyes.** An admin can require one per namespace
   (`sniffdog team policy set "prod-*" block --signoff`). A teammate then reads the exact change in a dialog in their
   Claude Code and signs it. The signature covers that change: if a value changes afterwards, Sniffdog won't run it. The
-  values a fix changes are encrypted with a key only your team holds.
+  environment values, commands and ConfigMap entries a fix sets are encrypted with a key only your team holds.
 - **`/sniffdog:handoff @sam`**: pass on what you're working on, with the evidence and what was ruled out. It is waiting
   in Sam's next session.
 - **News in the chat.** Answers, hand-offs and sign-offs arrive with your next prompt, and you can answer a teammate's

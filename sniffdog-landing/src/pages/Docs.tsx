@@ -129,27 +129,29 @@ export function InstallDoc({ path }: Page) {
         </p>
         <Code label="sniffdog" code="Why is checkout restarting in the shop namespace?" />
         <p>
-          Investigation is read-only by design: the tools only list and read pods, Deployments, events, logs and
-          metrics, and the agent is never given Secrets or environment values. When a change replaces a setting, the
-          approval shows you its current value, unless it comes from a Secret or looks like one. Access itself is governed by the kubeconfig you
-          provide, and running a test also requires permission to create and delete Deployments. When Sniffdog
+          Investigation is read-only by design: the tools list and read pods, Deployments, events, logs, metrics and
+          the settings around a workload, such as Services and ConfigMaps. They do not read Secrets, and settings that
+          look like credentials are hidden. When a change replaces a setting, the approval shows what is there now, with
+          anything that could be a secret hidden. Access itself is governed by the kubeconfig you provide; testing and
+          applying fixes also needs the write access listed below. When Sniffdog
           proposes a fix, it shows the change, the predicted effect and the abort conditions, and waits for your approval
           before it starts a test.
         </p>
         <p>
           The context the agent reads to answer you, such as pod logs (with secrets redacted and output truncated),
-          events, metric results and saved notes, is sent only to the model provider you configured. Nothing about your cluster is sent to
+          events, metric results, workload settings (values that look like credentials hidden) and saved notes, is sent only to the model provider you configured. Nothing about your cluster is sent to
           Sniffdog.
         </p>
       </Section>
       <Section id="permissions" title="Kubernetes permissions">
         <p>
           Investigation needs read access, so a read-only kubeconfig is recommended, and we suggest starting on staging.
-          Testing fixes on a copy needs permission to create test copies:
+          Testing and applying fixes needs more:
         </p>
         <Table head={['Task', 'Access']} rows={[
-          ['Investigate', <>get and list on pods, deployments, events and services; get on pods/log</>],
+          ['Investigate', <>get and list on pods, deployments, replicasets, events, services, endpointslices, configmaps, networkpolicies and resourcequotas; get on pods/log</>],
           ['Test a fix on a copy', <>create and delete on deployments; get on deployments/status</>],
+          ['Apply an approved fix', <>patch on deployments and deployments/scale, and on the service, configmap, networkpolicy or resourcequota it changes; list on statefulsets, daemonsets and cronjobs, to see what else a change would reach</>],
           ['Pause Argo CD self-heal', <>get and patch on applications.argoproj.io in the Argo CD namespace</>],
         ]} />
       </Section>
@@ -201,7 +203,7 @@ export function ClaudeCodeDoc({ path }: Page) {
           <code>SNIFFDOG_UNATTENDED_APPROVE=1</code> is set deliberately), and the guard blocks Claude from running them.
           You approve both from your terminal:
         </p>
-        <Code label="Terminal" code={'sniffdog referee approve <id>    # run the test on a copy; your deployment is not changed\nsniffdog referee promote <id>    # apply a proven fix, or open its pull request'} />
+        <Code label="Terminal" code={'sniffdog referee approve <id>    # test on a copy; asks first if the change has to go to your deployment\nsniffdog referee promote <id>    # shows a proven fix and asks, then applies it or opens its pull request'} />
       </Section>
       <Section id="options" title="Options">
         <p>Open <code>/plugin</code>, select sniffdog, then Configure.</p>
@@ -214,9 +216,11 @@ export function ClaudeCodeDoc({ path }: Page) {
       </Section>
       <Section id="scope" title="Supported changes">
         <p>
-          Sniffdog can test changes to the containers of a single Deployment: the image, environment variables, and
-          resource limits and requests. For other changes, such as ConfigMaps, Services or scaling, it reports that the
-          change cannot be tested on a copy, and you decide how to roll it out.
+          Sniffdog tests changes to a Deployment on a copy: image, environment variables, resources, command,
+          arguments, health probes, scheduling and rollback to an earlier revision. Changes to a Service, ConfigMap,
+          network policy, resource quota or rollout strategy cannot be tried on a copy: they are applied when you
+          approve them at a terminal, checked, and undone if they do not help. Scaling is not submitted for testing; you
+          decide how to roll it out.
         </p>
       </Section>
       <Next links={[
@@ -287,7 +291,7 @@ export function McpDoc({ path }: Page) {
       </Section>
       <Section id="tools" title="Tools">
         <Table head={['Tool', 'Description']} rows={[
-          [<code>submit_fix</code>, 'Submits a change to one Deployment’s containers, with an optional claim: the metric it should move, the direction and the minimum effect. Returns a submission ID. Nothing is changed until a person approves.'],
+          [<code>submit_fix</code>, 'Submits a change for one Deployment (its containers, a rollback, scheduling, rollout strategy, Service, ConfigMap, network policy or resource quota), with an optional claim: the metric it should move, the direction and the minimum effect. Returns a submission ID. Nothing is changed until a person approves.'],
           [<code>get_verdict</code>, 'Returns the verdict, the measured effect and its 95% interval, the guardrail checks, and whether the deployment was changed.'],
           [<code>scorecard</code>, 'Returns each agent’s proven, not proven and made-worse counts.'],
           [<code>history</code>, 'What was already tried on a workload and how it went: each fix’s changes, verdict, who and when. On the Team plan, the whole team’s. submit_fix also reports fixes like this one that were refuted (already_tried) and fixes running now on the workload (running).'],
@@ -343,10 +347,11 @@ export function VerificationDoc({ path }: Page) {
       </Section>
       <Section id="arms" title="What can be tested">
         <Table head={['Change', 'What Sniffdog does']} rows={[
-          ['Container changes to a single Deployment that a Service routes traffic to: image, environment variables, resources', 'Tests the fix on a copy next to an unchanged copy'],
+          ['Changes to a Deployment that a Service routes traffic to: image, environment variables, resources, command, arguments, probes, scheduling, rollback', 'Tests the fix on a copy next to an unchanged copy'],
           ['Restart', 'Tests a fresh copy against the existing pods'],
           ['Capacity change (scaling)', 'Can’t test on a copy. Sniffdog’s own fix is measured before and after and labelled as weaker evidence. A fix from another agent is blocked'],
-          ['Anything else, such as ConfigMaps, Services, StatefulSets and DaemonSets', 'Reported as “can’t test on a copy”. You decide how to roll it out'],
+          ['Service, ConfigMap, network policy, resource quota, rollout strategy', 'Can’t test on a copy. Applied when you approve it, checked before and after, and undone if it does not help'],
+          ['StatefulSets and DaemonSets', 'Not changed through a test. You decide how to roll it out'],
         ]} />
         <p>
           <strong>Shared dependencies.</strong> The two copies are separate, but what they call is not. If the problem
@@ -358,10 +363,10 @@ export function VerificationDoc({ path }: Page) {
           get one in minutes. A quiet one often ends in “couldn’t tell”, which is not a pass.
         </p>
         <p>
-          The original Deployment is not changed until a fix is proven and you approve it. If a fix is not proven, the
-          test copies are deleted. If Sniffdog is interrupted mid-test, the next <code>sniffdog</code> command on that
+          When a fix is tested on a copy, the original Deployment is not changed until it is proven and you approve it.
+          If a fix is not proven, the test copies are deleted. If Sniffdog is interrupted mid-test, the next <code>sniffdog</code> command on that
           machine removes leftover test copies and rolls back an in-flight change, and says so. Until then, the
-          copies stay.
+          copies stay. An undo leaves alone what someone has edited since, and says so.
         </p>
       </Section>
       <Section id="statistics" title="How a verdict is decided">
@@ -378,6 +383,8 @@ export function VerificationDoc({ path }: Page) {
           ['Made things worse', 'The claimed metric or a guardrail (error rate, p99 latency, restarts) got worse.'],
           ['Couldn’t tell', 'There was not enough data in the time allowed.'],
           ['Blocked', 'The fix could not be tested safely, for example because the metric has no data or the workload is not safe to copy.'],
+          ['Improved, not improved', 'A change that was checked before and after instead of on a copy. It is not counted as proven.'],
+          ['Resolved', 'After a change to your Deployment, the original trouble was gone: pods ready, no new restarts and endpoints present.'],
         ]} />
       </Section>
       <Section id="clone-safety" title="Workloads that are not copied">
@@ -393,7 +400,8 @@ export function VerificationDoc({ path }: Page) {
           check the workload named in the approval prompt before you approve.
         </p>
         <p>
-          When a workload cannot be copied, or has no per-workload metrics, a fix submitted by another agent is blocked.
+          When a workload cannot be copied, or has neither per-workload metrics nor a health problem that the copies
+          can show, a fix submitted by another agent is blocked.
           For Sniffdog’s own proposed fix, it falls back to a before/after test that changes the Deployment directly after
           your approval. The verdict is labelled before/after, not proven against an unchanged copy, and states why.
         </p>
@@ -401,8 +409,9 @@ export function VerificationDoc({ path }: Page) {
       <Section id="metrics" title="Metrics">
         <p>
           Sniffdog reads Prometheus. Without <code>SNIFFDOG_PROMETHEUS_URL</code>, it finds the Prometheus service in the
-          cluster and queries it through the API server. The default queries cover kube-prometheus-stack and standard
-          HTTP metrics:
+          cluster and queries it through the API server. Where Kubernetes itself shows what is wrong, such as crashing
+          pods, a fix can be judged on the workload’s health. The default queries cover kube-prometheus-stack and
+          standard HTTP metrics:
         </p>
         <Table head={['Metric', 'Source']} rows={[
           [<code>memory_usage</code>, 'Working set as a percentage of the memory limit (cAdvisor, kube-state-metrics)'],
@@ -419,8 +428,9 @@ export function VerificationDoc({ path }: Page) {
       </Section>
       <Section id="gitops" title="Git and Argo CD">
         <p>
-          With <code>.sniffdog/gitops.yaml</code>, a proven fix is written to the manifest or Helm values file that owns
-          the workload, and opened as a pull request with the receipt. Argo CD self-heal is paused for that application
+          With <code>.sniffdog/gitops.yaml</code>, a proven change to an image, environment variables, resources or the
+          replica count is written to the manifest or Helm values file that owns the workload, and opened as a pull
+          request with the receipt. Other kinds of change are yours to make in the repository. Argo CD self-heal is paused for that application
           before a proven fix is promoted, and restored afterwards. If it cannot be paused, the promotion is blocked,
           because Argo CD would revert the change.
         </p>
@@ -504,7 +514,7 @@ export function CliDoc({ path }: Page) {
         <Table head={['Command', 'Description']} rows={[
           [<code>sniffdog fixes</code>, 'Lists fixes. Filter with --status, --by, --since and --service.'],
           [<code>sniffdog fix &lt;id&gt;</code>, 'Shows the hypothesis, change, proof and discussion for one fix.'],
-          [<code>sniffdog review &lt;id&gt; --approve</code>, 'Approves a fix and starts its test. Needs a person at a terminal. --reject --reason "..." declines it.'],
+          [<code>sniffdog review &lt;id&gt; --approve</code>, 'Approves a fix and starts its test, or applies it if it cannot be tried on a copy. Needs a person at a terminal. --reject --reason "..." declines it.'],
           [<code>sniffdog report &lt;id&gt; -o fix.html</code>, 'Writes the receipt as HTML, Markdown or JSON.'],
           [<code>sniffdog verify [file]</code>, 'Checks a receipt, or your whole receipt history.'],
         ]} />
@@ -514,8 +524,8 @@ export function CliDoc({ path }: Page) {
           [<code>sniffdog referee connect &lt;name&gt;</code>, 'Registers an agent and prints its setup for Claude Code, MCP clients and scripts.'],
           [<code>sniffdog referee submit fix.json --agent &lt;name&gt;</code>, 'Submits a fix for verification.'],
           [<code>sniffdog referee status &lt;id&gt;</code>, 'Shows the verdict.'],
-          [<code>sniffdog referee approve &lt;id&gt;</code>, 'Runs the test on a copy. The original Deployment is not changed. Needs a person at a terminal.'],
-          [<code>sniffdog referee promote &lt;id&gt;</code>, 'Applies a proven fix, or opens its pull request. Needs a person at a terminal.'],
+          [<code>sniffdog referee approve &lt;id&gt;</code>, 'Runs the test on a copy; the original Deployment is not changed. A change that cannot be tried on a copy is shown, and applied if you agree. Needs a person at a terminal.'],
+          [<code>sniffdog referee promote &lt;id&gt;</code>, 'Shows a proven fix and asks, then applies it or opens its pull request. Needs a person at a terminal.'],
           [<code>sniffdog referee reject &lt;id&gt; --reason "..."</code>, 'Declines a fix before or after its test.'],
           [<code>sniffdog referee scorecard</code>, 'Shows each agent’s record.'],
           [<code>sniffdog mcp --agent &lt;name&gt;</code>, 'Runs the MCP server over stdio.'],
@@ -525,14 +535,14 @@ export function CliDoc({ path }: Page) {
   "change": [{ "container": "app", "resources": { "limits": { "memory": "768Mi" } } }],
   "claim": { "metric": "memory_usage", "direction": "down", "min_effect_pct": 10 }
 }`} />
-        <p>Only <code>workload</code> and <code>change</code> are required.</p>
+        <p><code>workload</code> is required, with a <code>change</code> or another kind of change, such as <code>rollback</code> or <code>configmap</code>.</p>
       </Section>
       <Section id="team" title="Teams">
         <p>
           These commands work on the <a href="/pricing">Team plan</a>, with the Sniffdog Team add-on:{' '}
           <code>sniffdog team install</code> downloads it from the same signed release as the CLI. Fixes still run on
-          your machine, with your own cluster access; the team service stores and shares the records, with change values
-          encrypted by your team key.
+          your machine, with your own cluster access; the team service stores and shares the records, with the environment
+          values, commands and ConfigMap entries of a change encrypted by your team key.
         </p>
         <Table head={['Command', 'Description']} rows={[
           [<code>sniffdog team install</code>, 'Installs the Sniffdog Team add-on (signed, matching your CLI version).'],

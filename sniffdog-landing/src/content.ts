@@ -27,7 +27,7 @@ export const PLUGIN_INSTALL = '/plugin marketplace add sniffdog-dev/sniffdog_plu
 export const FAQ: Array<{ q: string; a: string }> = [
   {
     q: 'What is an AI SRE agent?',
-    a: 'An AI SRE agent investigates production incidents the way a site reliability engineer would: it reads alerts, logs, events and metrics, finds a likely cause and proposes a fix. Sniffdog goes one step further. Where a workload can be safely copied, it tests the proposed fix against an unchanged copy, and the original Deployment is not changed until the fix is proven and you approve it.',
+    a: 'An AI SRE agent investigates production incidents the way a site reliability engineer would: it reads alerts, logs, events and metrics, finds a likely cause and proposes a fix. Sniffdog goes one step further. Where a change can be tried on a copy, it tests the fix against an unchanged copy, and the original Deployment is not changed until the fix is proven and you approve it. Some changes, such as to a Service or a ConfigMap, cannot be tried on a copy: those are applied when you approve them, checked, and undone if they do not help.',
   },
   {
     q: 'How do I install Sniffdog?',
@@ -39,19 +39,19 @@ export const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'How is this different from canary deployments with Argo Rollouts or Flagger?',
-    a: 'Comparing a change with an unchanged copy is an established idea: Kayenta, Flagger and Argo Rollouts do it for releases. Sniffdog is built for incident fixes, such as a memory limit, an environment variable or an image rollback. It runs the fix on a copy of the workload next to an unchanged copy, and gives you a verdict. The original Deployment is not changed until the fix is proven and you approve it. The test copies do receive a share of live traffic while the test runs.',
+    a: 'Comparing a change with an unchanged copy is an established idea: Kayenta, Flagger and Argo Rollouts do it for releases. Sniffdog is built for incident fixes, such as a memory limit, an environment variable or an image rollback. It runs the fix on a copy of the workload next to an unchanged copy, and gives you a verdict. While a copy is tested, the original Deployment is not changed until the fix is proven and you approve it. The test copies do receive a share of live traffic while the test runs.',
   },
   {
     q: 'Does Sniffdog change my cluster without approval?',
-    a: 'No. Investigation is read-only: Sniffdog lists and reads pods, Deployments, events, logs and metrics. The agent is never given Secrets or environment values. When a change replaces a setting, the approval shows you its current value, unless it comes from a Secret or looks like one. Access follows the kubeconfig you provide, and running a test also needs permission to create and delete Deployments. A person approves every test and every fix. Automatic remediation is off by default.',
+    a: 'No. Investigation is read-only: Sniffdog lists and reads pods, Deployments, events, logs, metrics and the settings around a workload, such as its Services and ConfigMaps. Investigation does not read Secrets, and settings that look like credentials are hidden. When a change replaces a setting, the approval shows what is there now, with anything that could be a secret hidden. Access follows the kubeconfig you provide; testing and applying a fix also needs permission to change what the fix touches. A person approves every test and every fix. Automatic remediation is off by default.',
   },
   {
     q: 'Do the test copies receive real traffic, and which fixes can be tested this way?',
-    a: 'Yes. Both test copies take a share of live traffic alongside the original pods. The copy with the fix serves real requests until the test ends or a guardrail stops it, and the copies add pods (quota and cost) for the duration. The original Deployment is not changed until you approve a proven fix. Today Sniffdog tests container changes to a single Deployment that a Service routes traffic to: image, environment variables, resources and restarts. Other changes, such as scaling, StatefulSets and DaemonSets, are reported as “can’t test on a copy”. If a workload isn’t safe to copy, a fix from another agent is blocked. Sniffdog’s own fix falls back to a before/after test that changes the Deployment after your approval, and the verdict is labelled as weaker evidence.',
+    a: 'Yes. Both test copies take a share of live traffic alongside the original pods. The copy with the fix serves real requests until the test ends or a guardrail stops it, and the copies add pods (quota and cost) for the duration. During a test on a copy, the original Deployment is not changed until you approve a proven fix. Sniffdog tests changes to a Deployment that a Service routes traffic to: image, environment variables, resources, command, arguments, health probes, scheduling, restarts and rollbacks to an earlier revision. Changes to a Service, ConfigMap, network policy, resource quota or rollout strategy cannot be tried on a copy: they are applied to your cluster when you approve them, checked, undone if they do not help, and not reported as proven. If a workload isn’t safe to copy, a fix from another agent is blocked. Sniffdog’s own fix falls back to a before/after test that changes the Deployment after your approval, and the verdict is labelled as weaker evidence.',
   },
   {
     q: 'Which metrics does it need?',
-    a: 'Sniffdog reads Prometheus. If no URL is configured, it finds the Prometheus service in your cluster and queries it with your existing credentials, so there is nothing to port-forward. kube-prometheus-stack works without configuration. Without metrics, a fix is held rather than applied unverified.',
+    a: 'Sniffdog reads Prometheus. If no URL is configured, it finds the Prometheus service in your cluster and queries it with your existing credentials, so there is nothing to port-forward. kube-prometheus-stack works without configuration. Without metrics, some broken workloads, such as one whose containers keep crashing, can still be judged on their health in Kubernetes. Where nothing can judge a fix, it is held rather than applied unverified.',
   },
   {
     q: 'Which language models does it support?',
@@ -63,7 +63,7 @@ export const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'Where is my data stored?',
-    a: 'Fix history, receipts and notes stay on your machine. Nothing about your cluster is sent to Sniffdog, unless your team uses the Team plan: then fix records, comments and history are shared through our hosted service, with the values a fix changes encrypted by a key only your team holds. The model provider you configure (Anthropic, OpenAI, Groq, Google, OpenRouter or your own endpoint) receives your questions and the context the agent reads to answer them: pod logs with secrets redacted and output truncated, events, metric query results and saved notes. Sniffdog itself receives usage statistics, such as the version and counts of sessions and fixes, and your email if you choose to register. Turn statistics off with SNIFFDOG_TELEMETRY=off, and run sniffdog unregister to delete both. See the privacy policy at sniffdog.dev/privacy.',
+    a: 'Fix history, receipts and notes stay on your machine. Nothing about your cluster is sent to Sniffdog, unless your team uses the Team plan: then fix records, comments and history are shared through our hosted service, with the environment values, commands and ConfigMap entries a fix sets encrypted by a key only your team holds. The model provider you configure (Anthropic, OpenAI, Groq, Google, OpenRouter or your own endpoint) receives your questions and the context the agent reads to answer them: pod logs with secrets redacted and output truncated, events, metric query results, workload settings with values that look like credentials hidden, and saved notes. Sniffdog itself receives usage statistics, such as the version and counts of sessions and fixes, and your email if you choose to register. Turn statistics off with SNIFFDOG_TELEMETRY=off, and run sniffdog unregister to delete both. See the privacy policy at sniffdog.dev/privacy.',
   },
   {
     q: 'How much does Sniffdog cost?',
@@ -82,7 +82,7 @@ export const PRICING_FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'What is in the Team plan, and what does it cost?',
-    a: '$199 a month, or $1,990 a year, for 10 people; each extra person is $15 a month, and agent keys are free. It is a hosted service that keeps your team’s fixes, verdicts, receipts, comments and history in one place, lets a teammate approve and run a fix someone else proposed with their own cluster access, and makes suggestions better with your whole team’s history. The values a fix changes are encrypted with a key only your team holds. Every Team plan starts with a 14-day free trial, no card required.',
+    a: '$199 a month, or $1,990 a year, for 10 people; each extra person is $15 a month, and agent keys are free. It is a hosted service that keeps your team’s fixes, verdicts, receipts, comments and history in one place, lets a teammate approve and run a fix someone else proposed with their own cluster access, and makes suggestions better with your whole team’s history. The environment values, commands and ConfigMap entries a fix sets are encrypted with a key only your team holds. Every Team plan starts with a 14-day free trial, no card required.',
   },
   {
     q: 'Will the free features become paid?',
@@ -121,7 +121,7 @@ export const FEATURES: Feature[] = [
   {
     id: 'verification',
     title: 'Know a fix worked before you ship it',
-    lead: 'Sniffdog tests a fix on a copy of your workload next to an unchanged copy, on the same live traffic. You get a verdict before the original Deployment is changed.',
+    lead: 'Sniffdog tests a fix on a copy of your workload next to an unchanged copy, on the same live traffic. Where a change can be tried on a copy, you get a verdict before the original Deployment is changed.',
     points: [
       'Separates the effect of the fix from traffic changes, cache warm-up and upstream recovery',
       'A statistical test decides whether the difference is real, and stops early if things get worse',
@@ -131,7 +131,8 @@ export const FEATURES: Feature[] = [
       'Guardrails stop the test if error rate, p99 latency or restarts get worse',
       'Test copies take a share of live traffic. The copy with the fix serves real requests until the test ends or a guardrail stops it',
       'Won’t copy a workload that isn’t safe to copy, and tells you why',
-      'Tests container changes (image, environment, resources, restart) to a single Deployment that a Service routes traffic to. Anything else is reported as “can’t test on a copy”',
+      'Tests changes to a Deployment that a Service routes traffic to: image, environment, resources, command, probes, scheduling, restart and rollback',
+      'Changes to a Service, ConfigMap, network policy, quota or rollout strategy are applied when you approve them, checked, and undone if they do not help. They are reported as improved, not proven',
     ],
     link: ['/docs/verification', 'How verification works'],
   },
@@ -141,10 +142,10 @@ export const FEATURES: Feature[] = [
     lead: 'Every proposed fix states the change, the metric it should move, by how much and by when, and when to stop.',
     points: [
       'Suggests fixes that worked on similar incidents first',
-      'Proposes config, image and resource fixes itself (an environment variable, an image tag, a limit). Each is tested on a copy, like any agent’s fix, and shipped when a person approves the proven result',
+      'Proposes fixes itself, such as an environment variable, an image tag, a limit, a probe or a rollback. Those that can be tried on a copy are tested like any agent’s fix and shipped when you approve the proven result; the rest are applied when you approve them, and checked',
       'Dry-runs the change and its rollback before anything is applied',
-      'Limits changes to the workload linked to the incident, with caps on change size and no scale-downs',
-      'Rolls a fix back automatically if it misses its target or a guardrail trips',
+      'Limits changes to the workload linked to the incident and the objects that serve it, with caps on change size and no scale-downs. Raising a quota affects its whole namespace, and the approval says so',
+      'Rolls a fix back automatically if it misses its target or a guardrail trips. What someone edited since is left as it is, and you are told',
       'Holds a change it cannot measure instead of applying it unverified',
     ],
   },
@@ -191,9 +192,10 @@ export const FEATURES: Feature[] = [
   {
     id: 'gitops',
     title: 'Proven fixes become pull requests',
-    lead: 'In clusters managed from Git, a proven fix arrives as a pull request instead of a change Argo CD would revert.',
+    lead: 'In clusters managed from Git, a proven change to an image, environment variable or resources arrives as a pull request instead of a change Argo CD would revert.',
     points: [
-      'Prepares each fix on its own branch, and pushes nothing until the fix is proven',
+      'Prepares each of these fixes on its own branch, and pushes nothing until the fix is proven',
+      'Changes it cannot write into Git, such as a rollback or a ConfigMap, are left for you to make in the repository',
       'Edits Helm values and manifests in place, keeping comments and formatting',
       'Opens the pull request with the change and its receipt',
       'Handles Argo CD self-heal for the affected application, so it doesn’t undo a proven fix',

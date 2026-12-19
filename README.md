@@ -1,8 +1,8 @@
 # Sniffdog: know a Kubernetes fix worked before you ship it
 
 Sniffdog is an AI SRE agent for Kubernetes. It investigates an incident, proposes a fix, and tests the fix on a copy of
-your workload next to an unchanged copy under the same live traffic, so you get a verdict before the original
-Deployment is changed. It also tests fixes from Claude Code, Cursor and other AI agents. You bring your own model key
+your workload next to an unchanged copy under the same live traffic. Where a change can be tried on a copy, you get a
+verdict before the original Deployment is changed. It also tests fixes from Claude Code, Cursor and other AI agents. You bring your own model key
 (Anthropic, OpenAI, Groq, Google, OpenRouter or your own endpoint).
 
 Free and open source under Apache-2.0. Teams can add the paid [Team plan](#plans).
@@ -24,7 +24,7 @@ port-forward and nothing to deploy in the cluster. Nothing broken? In the chat, 
 incident in its own namespace.
 
 Start on staging, and give Sniffdog a read-only kubeconfig where you can. Running a test also needs permission to create
-and delete Deployments.
+and delete Deployments, and applying a fix needs write access to what it changes (see [Permissions](#permissions)).
 
 ## What you get
 
@@ -34,10 +34,12 @@ and delete Deployments.
   statistical test decides whether the difference is real, and stops early if things get worse. You get a verdict (proven,
   not proven, made things worse, couldn't tell, blocked) with the measured effect and its 95% interval. False "proven"
   verdicts are kept under 5% in our tests, which include live traffic. That is not yet checked on a large set of production
-  incidents.
+  incidents. A change that can't be tried on a copy is checked before and after instead, and reported as improved or
+  not improved.
 - **Fix proposals you can check.** Each proposal states the change, the metric it should move, by how much and by when,
-  and when to stop. Sniffdog proposes config, image and resource fixes itself, holds a change it can't measure, and
-  rolls a fix back if it misses its target or a guardrail trips.
+  and when to stop. Sniffdog proposes fixes itself (settings, images, limits, probes, rollbacks and more), holds a
+  change it can't measure, and rolls a fix back if it misses its target or a guardrail trips. An undo leaves alone what
+  was edited since, and says so.
 - **A record of every fix.** A fix tracker, and a tamper-evident receipt for each fix (HTML, Markdown or JSON) that you
   can attach to a change review and check offline.
 - **Memory that shortens the next incident.** Every fix and its verdict is recalled when a similar incident happens.
@@ -45,8 +47,8 @@ and delete Deployments.
   owners, production namespaces and maintenance windows.
 - **Ship AI-agent fixes with proof.** Claude Code, Cursor and your own agents submit the fixes they want to make;
   Sniffdog tests each one and keeps a scorecard. See [Claude Code and other agents](#claude-code-and-other-agents).
-- **Proven fixes become pull requests.** In clusters managed from Git, a proven fix arrives as a pull request instead
-  of a change Argo CD would revert.
+- **Proven fixes become pull requests.** In clusters managed from Git, a proven change to an image, environment
+  variables or resources arrives as a pull request instead of a change Argo CD would revert.
 - **Your model, your key, your budget.** Keys live in your operating system keychain. Add fallback providers, see the
   token usage and cost of every answer, and cap a session with a budget.
 - **Quiet by default.** The home screen and the morning brief open with what needs you: approvals waiting, a change
@@ -77,24 +79,29 @@ first. The test said "not proven", Sniffdog wouldn't ship it, and the smaller ca
 - A verdict needs enough traffic. Quiet services often get "couldn't tell", which is not a pass.
 - Comparing with an unchanged copy is an established idea for releases (Kayenta, Flagger, Argo Rollouts). Sniffdog applies
   it to incident fixes.
-- Image, environment, resources and restart changes can be tested. Scaling and other changes are reported as "can't test
-  on a copy", and you decide how to roll them out.
+- Image, environment, resources, command, arguments, probe, scheduling, restart and rollback changes can be tested on a
+  copy. Changes to a Service, ConfigMap, network policy, resource quota or rollout strategy can't be: they are applied
+  when you approve them, checked, and undone if they don't help. Scaling is not tested on a copy.
 - Both test copies take a share of live traffic while the test runs. The copy with the fix serves real requests until
-  the test ends or a guardrail stops it, and the copies add pods (quota and cost) for the duration. The original
-  Deployment isn't changed until you approve a proven fix.
+  the test ends or a guardrail stops it, and the copies add pods (quota and cost) for the duration. A test on a copy
+  leaves the original Deployment unchanged until you approve a proven fix.
 - Sniffdog won't copy a workload that isn't safe to copy, such as a queue consumer or job runner, or one with persistent
   volumes or host networking, and it tells you why. Annotate a Deployment `sniffdog.io/clone-safe: "false"` to forbid
   copies, or `"true"` to vouch for one. `SNIFFDOG_CLONE=annotated` copies only annotated Deployments. A workload with
   side effects can look like an ordinary web service, so check the workload named in the approval prompt.
-- When a workload can't be copied or has no per-workload metrics, a fix from another agent is blocked. Sniffdog's own
+- When a workload can't be copied, or has neither per-workload metrics nor a health problem that the copies can show, a
+  fix from another agent is blocked. Sniffdog's own
   fix falls back to a before/after test that changes the Deployment after your approval, and the verdict says so.
 - A person approves every test and every fix at a terminal. Automatic remediation is off by default.
-- Metrics come from Prometheus. Without metrics, a fix is held rather than applied unverified.
+- Metrics come from Prometheus. Without metrics, some broken workloads, such as one whose containers keep crashing, can
+  still be judged on their health in Kubernetes. Where nothing can judge a fix, it is held rather than applied
+  unverified.
 
 ## Privacy
 
 Without the Team plan, nothing about your cluster is sent to us. The model provider you configure receives your
-questions and what the agent reads to answer them: pod logs (secrets redacted, output truncated), events, metric query results and saved notes.
+questions and what the agent reads to answer them: pod logs (secrets redacted, output truncated), events, metric query results, workload settings (values that look like
+credentials hidden) and saved notes.
 Sniffdog receives usage statistics (a random install ID, the version, operating system and processor, and counts of
 sessions, fixes and verdicts) and, if you register, your email. Registration is optional. `SNIFFDOG_TELEMETRY=off` (or
 `DO_NOT_TRACK=1`) stops the statistics, and `sniffdog unregister` deletes your email and this install's usage records.
@@ -182,7 +189,8 @@ checks (`check_cluster`).
 
 **`try`** runs any command, compares the namespace's Deployments, StatefulSets, DaemonSets, ConfigMaps, Services and
 autoscalers before and after, and arms an undo for what changed. The undo is armed in the cluster, so it fires even if
-your laptop closes. While you watch, it undoes at once when new pods crash-loop, can't start within 45 seconds or are
+your laptop closes. What someone edits after your command is left as it is, and you are told (`sniffdog try undo --force`
+puts it back anyway). While you watch, it undoes at once when new pods crash-loop, can't start within 45 seconds or are
 OOMKilled, or when error rate or p99 latency gets more than 20% worse. `k` keeps, `u` undoes, `+` adds five minutes.
 Options include `--for DURATION`, `--detach` and `--no-auto`. Limits: Secrets are not undone, and a Helm release's own
 record is not rolled back (`helm rollback` is). Arming the in-cluster undo needs permission to create a ServiceAccount,
@@ -261,7 +269,8 @@ Before a proven fix is promoted, Sniffdog pauses self-heal on that one Argo CD A
 promotion is blocked. The verified values are written into the file in place, comments and formatting kept, and a pull
 request is opened with the Git-versus-live table and the receipt (`SNIFFDOG_GITHUB_TOKEN`; without a token the branch is
 pushed for you to open). Self-heal is restored when the fix is refuted, merged or closed (`sniffdog gitops sync` checks
-open pull requests now). Restarts are not declarative and need no pull request. It needs `get` and `patch` on
+open pull requests now). Restarts are not declarative and need no pull request. Changes to an image, environment
+variables, resources and the replica count can be written into Git; other kinds are yours to make in the repository. It needs `get` and `patch` on
 `applications.argoproj.io` in the Argo CD namespace (`SNIFFDOG_ARGOCD_NAMESPACE`, default `argocd`);
 `SNIFFDOG_ARGOCD=off` disables it.
 
@@ -329,8 +338,9 @@ you are on a team and in sync.
 
 | Task | Access |
 |---|---|
-| Investigate | get and list on pods, deployments, events and services; get on pods/log |
+| Investigate | get and list on pods, deployments, replicasets, events, services, endpointslices, configmaps, networkpolicies and resourcequotas; get on pods/log |
 | Test a fix on a copy | create and delete on deployments; get on deployments/status |
+| Apply an approved fix | patch on deployments and deployments/scale, and on the service, configmap, networkpolicy or resourcequota it changes; list on statefulsets, daemonsets and cronjobs |
 | Pause Argo CD self-heal | get and patch on applications.argoproj.io in the Argo CD namespace |
 
 ### Configuration

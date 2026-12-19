@@ -1,8 +1,9 @@
 # Sniffdog
 
 > Sniffdog is an AI SRE agent for Kubernetes. It investigates incidents, proposes a fix and tests the fix on a copy
-> of the workload next to an unchanged control copy under the same traffic, where the workload can safely be copied.
-> The original Deployment is not changed until a proven fix is promoted. It also tests fixes from Claude Code, Cursor
+> of the workload next to an unchanged control copy under the same traffic, where the workload and the change can be
+> tried on a copy. During such a test the original Deployment is not changed until a proven fix is promoted. Other
+> changes, such as to a Service or a ConfigMap, are applied after approval, checked and undone if they do not help. It also tests fixes from Claude Code, Cursor
 > and other AI agents. Free and open source (Apache-2.0); the hosted Team plan is $199 a month for 10 people.
 
 ## Docs
@@ -23,9 +24,10 @@
 - Metrics: Prometheus, found in the cluster automatically or set with `SNIFFDOG_PROMETHEUS_URL`.
 - Claude Code: `/plugin marketplace add sniffdog-dev/sniffdog_plugin`, then `/plugin install sniffdog@sniffdog`.
 - MCP tools: `submit_fix`, `get_verdict`, `scorecard`. They have no approve or promote operation. The approval commands (`sniffdog review --approve`, `sniffdog referee approve`, `sniffdog referee promote`) need a person at a terminal, and the Claude Code plugin blocks Claude from running them.
-- The copies share the workload's live traffic while the test runs. The original Deployment is not changed until you approve a proven fix.
+- The copies share the workload's live traffic while the test runs. A test on a copy does not change the original Deployment; you approve a proven fix before it does.
+- Changes: image, environment variables, resources, command, arguments, probes, scheduling, restart and rollback are tested on a copy. Service, ConfigMap, NetworkPolicy, ResourceQuota and rollout strategy changes cannot be, and are applied after approval.
 - Limits: only Deployments that a Service routes traffic to can be copied. Capacity (scaling) changes are never copied. If the problem sits in something both copies share, such as a database, the verdict can mislead. Quiet services often get "couldn't tell". Where a workload cannot be copied or has no per-workload metrics, a fix submitted by another agent is blocked, and Sniffdog's own fix falls back to a before/after test that changes the Deployment directly after approval; the verdict says so.
-- Verdicts: proven, not proven, made things worse, couldn't tell, blocked.
-- Nothing about your cluster is sent to Sniffdog by the free product; fix history stays on your machine. The model provider you configure receives your questions and what the agent reads to answer them (logs with secrets redacted, events, metric results, notes). Sniffdog receives usage statistics and, if you register, your email; `SNIFFDOG_TELEMETRY=off` stops statistics and `sniffdog unregister` deletes your records. With the Team plan, your team's fix records are stored on the Team service. Privacy: https://sniffdog.dev/privacy
+- Verdicts: proven, not proven, made things worse, couldn't tell, blocked. A change checked before and after is reported as improved or not improved, and as resolved when the original trouble is gone.
+- Nothing about your cluster is sent to Sniffdog by the free product; fix history stays on your machine. The model provider you configure receives your questions and what the agent reads to answer them (logs with secrets redacted, events, metric results, workload settings with values that look like credentials hidden, notes). Sniffdog receives usage statistics and, if you register, your email; `SNIFFDOG_TELEMETRY=off` stops statistics and `sniffdog unregister` deletes your records. With the Team plan, your team's fix records are stored on the Team service. Privacy: https://sniffdog.dev/privacy
 - Pricing: free and open source for individuals. Sniffdog Team (shared fix history, verdicts and approvals, incident rooms, a team policy every member's agent follows) is $199 a month or $1,990 a year for 10 people, $15 a month per extra person, with a free 14-day trial and no card. https://sniffdog.dev/pricing
 - Source: https://github.com/sniffdog-dev/SniffDog, Apache-2.0.

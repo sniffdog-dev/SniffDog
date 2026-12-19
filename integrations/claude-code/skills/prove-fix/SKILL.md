@@ -1,6 +1,6 @@
 ---
 name: prove-fix
-description: Use when you are about to fix a problem in a running Kubernetes workload (a crash loop, OOM kills, high error rate or latency, a bad image or env var, wrong resource limits). Sends the fix to the Sniffdog referee, which tests it on a copy of the workload against an unchanged copy before the original Deployment changes, instead of changing the live cluster with kubectl or helm.
+description: Use when you are about to fix a problem in a running Kubernetes workload (a crash loop, OOM kills, high error rate or latency, a bad image or env var, wrong resource limits). Sends the fix to the Sniffdog referee, which tests it on a copy of the workload against an unchanged copy where that is possible, instead of changing the live cluster with kubectl or helm.
 argument-hint: "[what's wrong, e.g. checkout is OOMKilled in shop]"
 ---
 
@@ -24,19 +24,22 @@ fixes it.
 - `team_notes` are facts teammates shared. Follow the ones that limit what may be done here; ask if one looks out of date.
 - `fix_can_be_tested_on_a_copy` is false: tell the person why (`why_not`) before going further.
 
-## 2. Write the fix as a container change
+## 2. Write the fix
 
-Sniffdog tests changes to one deployment's containers:
+Sniffdog tests these on a copy of the deployment first:
 
-- `image`: a new image, e.g. a rollback to the last good tag
-- `env`: set variables, or `null` to unset one
-- `resources`: `limits` and `requests` (memory, cpu)
+- `change`, per container: `image`, `env` (`null` unsets), `resources` (`limits` and `requests`), `command`, `args`, `probes`
+- `rollback`: `{}` for the previous revision, or `{"revision": 4}`
+- `scheduling`: where the pods may run
 
-If the fix is something else (a ConfigMap, a Service, scaling, a Helm values change that isn't one of the above), say
-so: Sniffdog can't test it on a copy. Offer the undo timer instead: `sniffdog try --detach -- <command>` makes the change
-after the person allows it, and what it changes in Deployments, StatefulSets, DaemonSets, ConfigMaps, Services and
-autoscalers reverts by itself unless they keep it. That is a way back, not a proof: don't call it one. Don't force a fix
-into the wrong shape.
+These can't be tried on a copy: `strategy`, `service`, `configmap` (read only by this workload), `network_policy` (selecting
+only this workload) and `quota` (which covers the whole namespace). Approving one applies it to the cluster itself. Sniffdog
+checks it before and after and undoes it if it does not help. Tell the person this before asking them.
+
+For anything else (scaling, Helm values beyond these), say Sniffdog can't test it, and offer the undo timer instead:
+`sniffdog try --detach -- <command>` makes the change after the person allows it, and what it changes in Deployments,
+StatefulSets, DaemonSets, ConfigMaps, Services and autoscalers reverts by itself unless they keep it. That is a way back,
+not a proof: don't call it one. Don't force a fix into the wrong shape.
 
 If it changes a **memory limit**, call `backtest` first. `buys_time` means a leak: say so, and don't offer the higher limit as
 the fix. If the result of `submit_fix` has `scars` or a `backtest` warning, tell the person before asking them anything.
@@ -82,8 +85,9 @@ change directly.
 ## 5. Put it to the person
 
 Say what you found and the change you submitted, in one or two sentences. Then call `ask_person` with the submission id.
-They see the exact change in a dialog and decide whether to test it. The copies take live traffic; the deployment itself
-isn't changed.
+For a test on a copy they see the exact change in a dialog and decide whether to run it: the copies take live traffic and
+the deployment itself isn't changed. A change that can't be tried on a copy is never approved in a chat: give them the
+command for their own terminal.
 
 - They choose **Run the test**: go on to step 6.
 - **Not now** or a closed dialog: stop there. Don't ask again.
@@ -105,7 +109,9 @@ are up. Quote its `sentence` first. Then the effect and its 95% interval, and an
   workload's manifests live in this repository, offer to make the same change there and put the output of `proof` in the
   pull request.
 - **not proven**: the fix didn't move the metric enough. Go back to step 1; the cause may be elsewhere.
-- **made things worse**: it was rolled back on the copy. Say so plainly.
+- **made things worse**: say so plainly, and whether it was undone or is still applied.
+- **improved** or **not improved**: a change checked before and after, not on a copy. Never call it proven.
+- **resolved**: the original trouble is gone.
 - **couldn't tell**: not enough data. Say what's missing.
 
-Don't say a fix worked until the verdict is proven.
+Don't say a fix is proven unless the verdict says so, or that the trouble is fixed unless it says resolved.

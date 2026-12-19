@@ -1,4 +1,4 @@
-const UPDATED = '12 December 2026';
+const UPDATED = '20 December 2026';
 
 const COLLECTED: Array<[string, string]> = [
   ['Registration (optional)', 'Your email address and, if you choose to provide them, your name and company. Sniffdog offers registration once, on the first interactive run, and you can skip it. It is never offered when telemetry is turned off or in non-interactive environments such as CI. You can register later with sniffdog register. We send one email to confirm the address is yours and send nothing further until it is confirmed.'],
@@ -77,7 +77,8 @@ export function Privacy() {
             Sniffdog sends requests directly to the model provider you configure (Anthropic, OpenAI, Groq, Google,
             OpenRouter or your own endpoint). We do not proxy or see this traffic. The provider receives your questions
             and the context the agent gathers to answer them: pod logs (with secrets redacted and output truncated),
-            events, metric query results and saved notes. That data is governed by your provider’s terms, which you
+            events, metric query results, workload settings (with values that look like credentials hidden) and saved
+            notes. That data is governed by your provider’s terms, which you
             should review before using Sniffdog with a production cluster.
           </p>
         </section>
@@ -108,8 +109,10 @@ export function Privacy() {
           </p>
           <ul>{TEAM_LIVE.map((t) => <li key={t}>{t}</li>)}</ul>
           <p>
-            The values a fix or a change sets, such as environment values and configuration snapshots, are encrypted on
-            your machines with a key only your team holds, before they are sent. We store them but cannot read them.
+            The environment values, command lines, probe commands and ConfigMap entries a fix sets, the descriptions of
+            what they replace, and the snapshots kept for undo are encrypted on your machines with a key only your team
+            holds, before they are sent. We store them but cannot read them. Other parts of a fix record stay readable,
+            such as names, images, resource amounts, selectors, ports and network rules.
             The service never receives kubeconfigs, cluster credentials, model API keys or Git credentials, and never
             runs anything against your systems: fixes run on your team members’ machines, with their own access.
           </p>

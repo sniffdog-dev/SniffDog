@@ -7,7 +7,7 @@ import { INSTALL_UNIX, INSTALL_WINDOWS, SOURCE_REPO, TEAM_PRICE } from '../conte
 // a real sequence, so the list is numbered
 const STEPS = [
   { t: 'Find the cause', d: 'Start from an alert or a question. Sniffdog reads pods, events, logs and Prometheus metrics with read-only access.' },
-  { t: 'Test the fix on a copy', d: 'The fix runs on a copy next to an unchanged copy, each taking a share of live traffic. A statistical test decides whether the difference is real, and stops early if things get worse.' },
+  { t: 'Test the fix on a copy', d: 'The fix runs on a copy next to an unchanged copy, each taking a share of live traffic. A statistical test decides whether the difference is real, and stops early if things get worse. A change that can’t be tried on a copy is labelled, and checked after you approve it.' },
   { t: 'You decide', d: 'The original Deployment isn’t changed until you approve. A proven fix ships directly, or as a pull request with a receipt of the test.' },
 ];
 
@@ -54,7 +54,7 @@ export function Home() {
           <div>
             <p className="lead">
               Sniffdog finds the cause of an incident, then tests the fix on a copy of your workload next to an
-              unchanged copy. You get a verdict before the original Deployment is changed.
+              unchanged copy. Where a change can be tried on a copy, you get a verdict before the original Deployment is changed.
             </p>
             <div className="actions">
               <a className="button" href="/docs/install">Get started free</a>
