@@ -1222,3 +1222,126 @@ def test_a_pending_loadbalancer_says_its_age_in_a_unit_a_person_reads():
     assert "5 days" in f.title
     (g,) = mine(healthy(objects={"services": [svc(), lb(age=7200)]}))
     assert "2 hours" in g.title
+
+
+# ── Calico: which nodes tell each other their routes ─────────────────────────
+
+MASTER = "node-role.kubernetes.io/master"
+
+
+def calico(peers, *, mesh=False, pools=({"ipipMode": "Always"},), labels=({"node-role.kubernetes.io/control-plane": ""}, {}, {}),
+           runs=None, backend="bird"):
+    """``runs``: the nodes (by number) with a calico-node pod; all of them by default."""
+    agents = [{"metadata": {"name": f"calico-node-{i}", "namespace": "kube-system"}, "spec": {"nodeName": f"n{i}", "containers": [
+        {"name": "calico-node", "env": [{"name": "CALICO_NETWORKING_BACKEND", "value": backend}]}]}}
+        for i in (range(len(labels)) if runs is None else runs)]
+    return Snapshot(now=NOW, objects={
+        "pods": agents, "nodes": [{"metadata": {"name": f"n{i}", "labels": {"kubernetes.io/hostname": f"n{i}", **lab},
+                                   "annotations": {"projectcalico.org/IPv4Address": f"10.0.0.{i + 1}/24"}}} for i, lab in enumerate(labels)],
+        "bgpconfigurations": [{"metadata": {"name": "default"}, "spec": {"nodeToNodeMeshEnabled": mesh}}],
+        "bgppeers": [{"metadata": {"name": f"peer-{i}"}, "spec": p} for i, p in enumerate(peers)],
+        "ippools": [{"metadata": {"name": f"pool-{i}"}, "spec": p} for i, p in enumerate(pools)]})
+
+
+def test_outage_reddit_route_reflectors_chosen_by_a_label_that_is_gone():
+    rr = {"nodeSelector": "all()", "peerSelector": f"has({MASTER})"}
+    [f] = by(mine(calico([rr])), "calico_nodes_without_peers")
+    assert (f.severity, f.ref) == ("broken", "bgppeer/peer-0")
+    assert MASTER in f.cause and "1.24" in f.cause and "control-plane" in f.next_step and f.affects == 3
+    well = calico([rr], labels=({MASTER: ""}, {}, {}))
+    assert by(mine(well), "calico_nodes_without_peers") == []
+
+
+def test_calico_nodes_that_do_have_a_way_to_learn_routes_are_silent():
+    rr = {"nodeSelector": "all()", "peerSelector": "route-reflector == 'true'"}
+    for i, s in enumerate([
+        calico([rr], mesh=True),  # every node talks to every other
+        calico([rr], pools=({"vxlanMode": "Always"},)),  # routes do not travel over BGP
+        calico([{"peerIP": "10.0.0.1", "asNumber": 64512}]),  # a router outside the cluster passes them on
+        calico([rr], labels=({"route-reflector": "true"}, {}, {})),
+        calico([rr], labels=({},)),  # one node: nobody to reach
+    ]):
+        assert by(mine(s), "calico_nodes_without_peers") == [], i
+    assert by(mine(Snapshot(now=NOW, objects={"nodes": [], "pods": []})), "calico_nodes_without_peers") == []  # no Calico
+
+
+def test_calico_settings_that_may_not_be_read_are_said_only_where_calico_runs():
+    denied = {"bgppeers": "no permission", "bgpconfigurations": "no permission", "ippools": "no permission"}
+    s = Snapshot(now=NOW, missing=denied, objects={"nodes": [], "pods": [{"metadata": {"name": "calico-node-x", "namespace": "kube-system"}}]})
+    try:
+        list(network.calico_nodes_without_peers(s))
+    except base.NotChecked as e:
+        assert "no permission" in str(e)
+    else:
+        raise AssertionError("a Calico that could not be read must not pass for a working one")
+    s.objects["pods"] = []
+    assert list(network.calico_nodes_without_peers(s)) == []
+
+
+def test_calico_names_the_nodes_that_are_cut_off_when_others_are_not():
+    per_rack = [{"nodeSelector": "rack == 'a'", "peerSelector": "rr in {'a'}"}, {"nodeSelector": "rack == 'b'", "peerSelector": "rr in {'b'}"}]
+    s = calico(per_rack, labels=({"rack": "a", "rr": "a"}, {"rack": "a"}, {"rack": "b"}, {"rack": "b"}))
+    [f] = by(mine(s), "calico_nodes_without_peers")
+    assert f.severity == "broken" and "n2, n3" in f.title and f.ref == "bgppeer/peer-1"
+
+
+def test_calico_selectors():
+    on = network.calico_selects
+    lab = {"a": "1", "zone/x": "eu-west"}
+    yes = ["all()", "", "has(a)", "!has(b)", "a == '1'", 'a == "1"', "b != '1'", "a in {'1','2'}", "a not in {'3'}", "zone/x starts with 'eu'",
+           "has(b) || has(a)", "has(a) && (has(b) || a == '1')", "!(has(b))", "zone/x contains 'west'", "zone/x ends with 'st'"]
+    no = ["has(b)", "a == '2'", "a != '1'", "a in {'2'}", "has(a) && has(b)", "!has(a)", "global()"]
+    assert [x for x in yes if not on(x, lab)] == [] and [x for x in no if on(x, lab)] == []
+    for bad in ("has(", "a ~ 'b'", "a == '1' has(b)"):
+        try:
+            on(bad, lab)
+        except base.NotChecked:
+            continue
+        raise AssertionError(bad)
+
+
+def test_calico_adds_the_way_back_to_a_reflector_named_by_its_address():
+    """A BGPPeer with peerIP that is a node's own address: Calico configures that node's side by itself."""
+    labels = ({"rr": "true"}, {}, {})
+    to_rr = {"nodeSelector": "!has(rr)", "peerIP": "10.0.0.1", "asNumber": 64512}
+    assert by(mine(calico([to_rr], labels=labels)), "calico_nodes_without_peers") == []
+    assert by(mine(calico([{**to_rr, "peerIP": "10.0.0.1:179"}], labels=labels)), "calico_nodes_without_peers") == []
+    [f] = by(mine(calico([{**to_rr, "reversePeering": "Manual"}], labels=labels)), "calico_nodes_without_peers")
+    assert f.affects == 1  # only then is the reflector really on its own
+
+
+def test_calico_pools_for_load_balancers_are_not_the_pod_network():
+    pools = ({"vxlanMode": "Always"}, {"allowedUses": ["LoadBalancer"]})
+    assert by(mine(calico([], pools=pools)), "calico_nodes_without_peers") == []
+
+
+def test_calico_judges_only_the_nodes_it_runs_on():
+    rr = {"nodeSelector": "has(calico)", "peerSelector": "has(calico)"}
+    assert by(mine(calico([], runs=())), "calico_nodes_without_peers") == []  # settings left over from another network
+    with_virtual = calico([rr], labels=({"calico": ""}, {"calico": ""}, {}), runs=(0, 1))
+    assert by(mine(with_virtual), "calico_nodes_without_peers") == []
+    assert by(mine(calico([], backend="vxlan")), "calico_nodes_without_peers") == []  # BGP is not in use
+    assert by(mine(calico([], backend="none")), "calico_nodes_without_peers") == []
+
+
+def test_calico_backend_kept_in_a_configmap():
+    s = calico([])
+    for p in s.objects["pods"]:
+        p["spec"]["containers"][0]["env"] = [{"name": "CALICO_NETWORKING_BACKEND", "valueFrom": {
+            "configMapKeyRef": {"name": "calico-config", "key": "calico_backend"}}}]
+    s.objects["configmaps"] = [{"metadata": {"name": "calico-config", "namespace": "kube-system"}, "data": {"calico_backend": "vxlan"}}]
+    assert by(mine(s), "calico_nodes_without_peers") == []
+    s.objects["configmaps"][0]["data"]["calico_backend"] = "bird"
+    assert len(by(mine(s), "calico_nodes_without_peers")) == 1
+
+
+
+def test_outage_reddit_as_they_had_it_reflectors_among_themselves_and_everyone_else_to_them():
+    mesh = {"nodeSelector": f"has({MASTER})", "peerSelector": f"has({MASTER})", "peerIP": "", "asNumber": 0}
+    to_them = {"nodeSelector": f"!has({MASTER})", "peerSelector": f"has({MASTER})"}
+    for peers in ([mesh, to_them], [mesh]):
+        [f] = by(mine(calico(peers)), "calico_nodes_without_peers")
+        assert f.severity == "broken" and f.affects == 3 and MASTER in f.cause and "1.24" in f.cause
+        assert f.next_step.startswith("Put the label")
+    [f] = by(mine(calico([mesh, to_them])), "calico_nodes_without_peers")
+    assert "peer-0" in f.next_step and "peer-1" in f.next_step  # both look for the label, so both must change

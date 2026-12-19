@@ -49,6 +49,9 @@ RESOURCES: dict[str, tuple[str, bool]] = {
     "certificates": ("/apis/cert-manager.io/v1/certificates", True),
     "gateways": ("/apis/gateway.networking.k8s.io/v1/gateways", True),
     "httproutes": ("/apis/gateway.networking.k8s.io/v1/httproutes", True),
+    "bgppeers": ("/apis/crd.projectcalico.org/v1/bgppeers", True),
+    "bgpconfigurations": ("/apis/crd.projectcalico.org/v1/bgpconfigurations", True),
+    "ippools": ("/apis/crd.projectcalico.org/v1/ippools", True),
     "nodepools": ("/apis/karpenter.sh/v1/nodepools", True), "nodeclaims": ("/apis/karpenter.sh/v1/nodeclaims", True),
 }
 
@@ -61,6 +64,7 @@ class Snapshot:
     missing: dict[str, str] = field(default_factory=dict)  # key -> why it could not be read
     metrics: dict[str, list[dict]] = field(default_factory=dict)  # METRICS name -> Prometheus vector; absent: not read
     now: float = field(default_factory=time.time)
+    server_now: float | None = None  # the API server's clock; this machine's may be off. None: it did not say
     version: str = ""  # the API server's, e.g. "v1.33.2"
     health: dict[str, str] = field(default_factory=dict)  # /readyz?verbose, per check: "ok" or what it said
 

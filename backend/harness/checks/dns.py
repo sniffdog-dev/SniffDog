@@ -312,7 +312,7 @@ def dns_pods_down(snap: Snapshot):
             title = (
                 f"Cluster DNS is down: the only {flavour} pod is {kind}"
                 if total == 1
-                else f"Cluster DNS is down: all {total} {flavour} pods are {kind}"
+                else f"Cluster DNS is down: {'both' if total == 2 else f'all {total}'} {flavour} pods are {kind}"
             )
         else:
             severity = "at_risk"

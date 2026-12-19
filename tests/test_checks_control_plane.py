@@ -937,3 +937,89 @@ def test_an_apiservice_whose_pods_cannot_pull_follows_from_the_pull_finding():
     report = base.run(s, only=["access", "control_plane"])
     assert [f.check for f in report.findings] == ["image_pull_denied"]
     assert [a["check"] for a in report.findings[0].also] == ["apiservice_unavailable"]
+
+
+# ── a webhook that every node's heartbeat waits for ──────────────────────────
+
+
+def node_lease(name, age):
+    return {"metadata": {"name": name, "namespace": "kube-node-lease"}, "spec": {"renewTime": iso(age)}}
+
+
+def frozen(hooks, ages=(90, 95, 92), *, age=DAY, server=True, ready=(True,)):
+    """A webhook with a ready pod behind it, and nodes whose leases are this old."""
+    s = webhook_snap(
+        vwc=[config("opa-validating-webhook", hooks, age=age)],
+        services=[svc("opa", "opa", {"app": "opa"})],
+        slices=[eslice("opa", "opa", list(ready))],
+        nss=namespaces("default", "kube-system", "kube-node-lease", "opa"),
+    )
+    s.objects["leases"] = [node_lease(f"n{i}", a) for i, a in enumerate(ages)]
+    s.objects["nodes"] = [{"metadata": {"name": f"n{i}", "creationTimestamp": iso(DAY)}, "status": {"conditions": [
+        {"type": "Ready", "status": "True"}]}} for i in range(len(ages))]
+    s.server_now = s.now if server else None
+    return s
+
+
+def opa(**kw):
+    return hook("validating-webhook.openpolicyagent.org", "opa", "opa", **kw)
+
+
+def test_outage_jetstack_a_webhook_that_hangs_stops_every_node():
+    s = frozen([opa()])
+    [f] = found(cp.admission_webhook_not_answering, s)
+    assert (f.severity, f.ref) == ("broken", "validatingwebhookconfiguration/opa-validating-webhook")
+    assert "not answering" in f.title and "likely" in f.cause and "opa/opa" in f.cause
+    assert "delete" in f.next_step and any("3 of 3 nodes" in e for e in f.evidence)
+    assert found(cp.admission_webhook_covers_nodes, s) == []  # said once
+    from backend.harness.checks import nodes as N
+
+    s.objects["leases"] = [node_lease(f"n{i}", 900) for i in range(3)]
+    assert list(N.node_stale_lease(s)) == []  # the webhook explains it: no second, wrong suspect
+
+
+def test_a_hanging_webhook_is_only_blamed_when_it_can_be_the_cause():
+    quiet = [
+        frozen([opa()], (5, 6, 4)),  # every node renews
+        frozen([opa()], (900, 5, 6)),  # one node is gone: that is the node
+        frozen([opa(policy="Ignore")]),
+        frozen([opa(operations=("CREATE",))]),
+        frozen([opa(resources=("ingresses", "services"))]),
+        frozen([opa(ns_selector={"matchExpressions": [
+            {"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kube-node-lease"]}]})]),
+        frozen([opa(extra={"objectSelector": {"matchLabels": {"policy": "on"}}})]),
+        frozen([opa()], age=30),  # made after the nodes fell silent
+        frozen([opa()], server=False),  # this machine's clock may be off by a minute
+        frozen([opa()], ready=(False,)),  # nothing behind it: the other check says so
+    ]
+    for i, s in enumerate(quiet):
+        assert found(cp.admission_webhook_not_answering, s) == [], i
+    scoped = opa()
+    scoped["rules"][0]["scope"] = "Cluster"
+    assert found(cp.admission_webhook_not_answering, frozen([scoped])) == []
+    assert len(found(cp.admission_webhook_not_answering, frozen([opa()], (400, 410, 420), server=False))) == 1
+
+
+def test_a_webhook_every_node_waits_for_is_a_risk_while_all_is_well():
+    [f] = found(cp.admission_webhook_covers_nodes, frozen([opa()], (5, 6, 4)))
+    assert f.severity == "at_risk" and "every node" in f.title and "kube-node-lease" in f.next_step
+    assert found(cp.admission_webhook_covers_nodes, frozen([opa(resources=("ingresses",))], (5, 6, 4))) == []
+
+
+def test_nodes_that_stopped_one_by_one_are_not_a_hanging_webhook():
+    day = 86400
+    assert found(cp.admission_webhook_not_answering, frozen([opa()], (3 * day, day, 600))) == []
+    assert found(cp.admission_webhook_not_answering, frozen([opa()], (600,))) == []  # one node: it may just be off
+    [f] = found(cp.admission_webhook_not_answering, frozen([opa()], (3 * day, 100, 95)))  # one was already gone
+    assert any("2 of 3 nodes" in e for e in f.evidence)
+
+
+def test_when_two_webhooks_could_be_the_hanging_one_neither_is_to_be_deleted():
+    s = frozen([opa()])
+    s.objects["mutatingwebhookconfigurations"] = [config("injector", [hook("mutate.inject.io", "opa", "opa")])]
+    [f] = found(cp.admission_webhook_not_answering, s)
+    both = f.title + f.cause + f.next_step
+    assert "opa-validating-webhook" in both and "injector" in both
+    assert "delete validatingwebhookconfiguration" not in f.next_step and "one at a time" not in f.cause
+    assert "which one" in f.next_step
+

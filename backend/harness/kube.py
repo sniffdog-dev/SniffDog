@@ -150,8 +150,9 @@ class ApiError(Exception):
 
 
 def request(api, method: str, path: str, *, params: list | None = None, body: dict | None = None,
-            timeout: float | None = None) -> tuple[int, bytes]:
+            timeout: float | None = None, headers_to: dict | None = None) -> tuple[int, bytes]:
     """One plain HTTP call to the API server: (status, body). Network failures raise as they are.
+    ``headers_to`` is filled with the answer's headers, names in lower case.
 
     It uses the client's own connection pool (certificates, proxy) and its own credentials, but not its
     ``call_api``, whose signature differs between releases of the client library."""
@@ -173,7 +174,21 @@ def request(api, method: str, path: str, *, params: list | None = None, body: di
                   getattr(api, "sniffdog_timeout", None) or os.getenv("SNIFFDOG_KUBE_TIMEOUT", "10"))
     response = api.rest_client.pool_manager.request(
         method, url, headers=headers, retries=False, timeout=urllib3.Timeout(connect=limit, read=limit), **extra)
+    if headers_to is not None:
+        headers_to.update({k.lower(): v for k, v in response.headers.items()})
     return response.status, response.data
+
+
+def server_time(api, timeout: float | None = None) -> float | None:
+    """The API server's clock, from the Date of an answer. None when it can't be had."""
+    from email.utils import parsedate_to_datetime
+
+    try:
+        headers: dict = {}
+        request(api, "GET", "/version", timeout=timeout, headers_to=headers)
+        return parsedate_to_datetime(headers["date"]).timestamp()
+    except Exception:  # noqa: BLE001 - only a better clock: whoever asks does without
+        return None
 
 
 def get_json(api, path: str, timeout: float | None = None, params: list | None = None) -> dict:

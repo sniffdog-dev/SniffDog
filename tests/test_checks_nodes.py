@@ -280,7 +280,8 @@ def test_an_eviction_message_names_who_was_using_the_memory():
     s = snap(node_list=[node("n1", flags={"MemoryPressure": "True"})],
              pods=[pod("loader-1", "n1", "etl", phase="Failed", reason="Evicted", message=msg)])
     [f] = findings(s, "node_out_of_memory")
-    assert "etl/loader-1" in f.cause + " ".join(f.evidence) and "6Gi" in " ".join(f.evidence)
+    assert "etl/loader-1" in f.cause and "etl/loader-1" in f.next_step and "6Gi" in " ".join(f.evidence)
+    assert "memory pressure" in f.title and "reports memory pressure" not in f.cause  # said once
 
 
 def test_container_limit_kills_and_old_events_are_not_a_node_out_of_memory():
@@ -662,3 +663,13 @@ def test_other_node_findings_cover_the_pods_they_name():
     stuck = snap(node_list=[node("n1")], pods=[pod(f"b-{i}", "n1", age=10 * MIN, started=False, phase="Pending")
                                                 for i in range(2)])
     assert findings(stuck, "node_kubelet_not_acting")[0].covers == {"default/pod/b-0", "default/pod/b-1"}
+
+
+def test_the_evicted_container_is_said_to_have_no_limit_only_when_it_has_none():
+    msg = ("The node was low on resource: memory. Threshold quantity: 100Mi, available: 80Mi. Container main was using 3Gi, "
+           "request is 1Gi, has larger consumption of memory.")
+    web = pod("web-1", phase="Failed", reason="Evicted", message=msg, limits={"memory": "4Gi"})
+    web["spec"]["containers"].append({"name": "sidecar", "resources": {}})
+    [f] = findings(snap(node_list=[node("n1", flags={"MemoryPressure": "True"})], pods=[web]), "node_out_of_memory")
+    assert "3.0Gi" in f.cause and "no memory limit" not in f.cause
+

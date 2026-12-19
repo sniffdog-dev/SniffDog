@@ -295,9 +295,15 @@ def _memory_story(snap: Snapshot, node_name: str, by_node: dict[str, list[dict]]
                        if _no_memory_limit(top) else "") + ".")
         return (sentence, lines, f"Set a memory limit and request on {namespace(top)}/{name(top)}, and look for "
                 "restarts in every namespace, not just the application's.", named)
-    if lines:
-        return ("The kubelet's own eviction message names the container using the most.", lines,
-                "Set a memory limit and a realistic request on that container.", named)
+    if evicted:
+        top, _ = max(evicted, key=lambda e: quantity(_EVICTION.search(status(e[0]).get("message") or "").group(3)) or 0)
+        m = _EVICTION.search(status(top).get("message") or "")
+        who = f"{namespace(top)}/{name(top)}"
+        it = next((c for c in spec(top).get("containers") or [] if c.get("name") == m.group(2)), None)
+        unlimited = it is not None and not quantity(((it.get("resources") or {}).get("limits") or {}).get("memory"))
+        return (f"The kubelet evicted {who}: its container {m.group(2)} was using {_bytes(quantity(m.group(3)) or 0)}"
+                + (" and has no memory limit" if unlimited else "") + ".", lines,
+                f"Set a memory limit and a realistic request on {who}.", named)
     return "", lines, "", []
 
 
@@ -331,6 +337,7 @@ def node_out_of_memory(snap: Snapshot):
              if first["events"] else ""),
             (f"only {first['free']:.0%} of memory is available" if first["free"] is not None else "")]
     what = "; ".join(s for s in seen if s)
+    extra = "; ".join(s for s in seen[1:] if s)  # the title already says there is memory pressure
     evidence: list[str] = []
     for who in names:
         evidence += stories[who][1][:3]
@@ -342,9 +349,10 @@ def node_out_of_memory(snap: Snapshot):
                 "every container a memory limit; look at restarts in all namespaces, DaemonSets included.")
     lead = ("The node itself ran out of memory ({}), so the kernel killed processes outside any container limit."
             if killed else
-            "The kubelet reports memory pressure ({}), so it is evicting pods to protect the node." if pressed else
+            "The kubelet is evicting pods to protect the node." if pressed and not extra else
+            "The kubelet is evicting pods to protect the node ({})." if pressed else
             "Little memory is left on the node ({}); no kill has been seen yet.")
-    cause = (lead.format(what) + " " + (sentence + " " if sentence else "")
+    cause = (lead.format(what if killed else extra or what) + " " + (sentence + " " if sentence else "")
              + ("This is likely an overcommitted node: pods using far more than they requested." if sentence
                 else "Nothing the API keeps says which pod it was." if killed or pressed else "")).strip()
     plural = len(names) > 1
@@ -759,6 +767,11 @@ def node_stale_lease(snap: Snapshot):
         return
     names = [name(n) for n, _ in stale]
     everywhere = len(stale) == seen and seen >= 2
+    if len(stale) == seen:
+        from .control_plane import hanging_lease_webhooks
+
+        if hanging_lease_webhooks(snap)[0]:
+            return  # the webhook check reports this
     yield Finding(
         "node_stale_lease", "nodes", "at_risk", _ref(names),
         f"Node {names[0]}'s kubelet stopped renewing its lease {dur(stale[0][1])} ago but the node still says Ready"

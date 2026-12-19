@@ -328,6 +328,121 @@ def admission_webhook_unreachable(snap: Snapshot):
         )
 
 
+# ── admission webhooks that reach the whole cluster ───────────────────────────
+
+SILENT = 60  # seconds
+SILENT_UNSURE = 300  # seconds, without the API server's clock
+TOGETHER = 60  # seconds
+
+
+def _lease_webhooks(snap: Snapshot) -> list[dict]:
+    """Webhooks in scope for these checks."""
+    labels = _namespace_labels(snap, "kube-node-lease")["kube-node-lease"]
+    out = []
+    for key, kind in WEBHOOK_KINDS:
+        for cfg in snap.get(key):
+            for h in cfg.get("webhooks") or []:
+                if ((h.get("failurePolicy") or "Fail") != "Fail" or h.get("objectSelector") or h.get("matchConditions")
+                        or not selects(h.get("namespaceSelector") or {}, labels)):
+                    continue
+                rules = [r for r in h.get("rules") or [] if (r.get("scope") or "*") != "Cluster"
+                         and {"UPDATE", "*"} & set(r.get("operations") or [])]
+                _, pairs = _rule_sets({"rules": rules})
+                if not _hits(pairs, "leases"):
+                    continue
+                client = h.get("clientConfig") or {}
+                ref = client.get("service") or {}
+                out.append({
+                    "kind": kind, "cfg": name(cfg), "hook": h.get("name") or "?", "pairs": pairs,
+                    "timeout": f"{h.get('timeoutSeconds') or 10}s", "born": ts(meta(cfg).get("creationTimestamp")),
+                    "target": f"Service {ref.get('namespace')}/{ref.get('name')}" if ref else "the address it calls",
+                    "dead": _problem(snap, client) is not None and _old_enough(snap, cfg)})
+    return out
+
+
+def _last_renewals(snap: Snapshot) -> list[float]:
+    """When each node of the cluster last renewed its lease."""
+    nodes = {name(n) for n in snap.get("nodes")}
+    return [t for x in snap.get("leases") if name(x) in nodes and (t := ts(spec(x).get("renewTime")))]
+
+
+def _stopped_together(renewed: list[float]) -> int:
+    return sum(1 for t in renewed if max(renewed) - t <= TOGETHER)
+
+
+def hanging_lease_webhooks(snap: Snapshot) -> tuple[list[dict], float]:
+    """(webhooks that likely hang, seconds since the last sign of life)."""
+    renewed = _last_renewals(snap)
+    if not renewed:
+        return [], 0.0
+    age = (snap.server_now or snap.now) - max(renewed)
+    if age < (SILENT if snap.server_now else SILENT_UNSURE) or _stopped_together(renewed) < 2:
+        return [], age
+    return [w for w in _lease_webhooks(snap) if w["born"] is None or w["born"] <= max(renewed) + 15], age
+
+
+_LEASES = ("validatingwebhookconfigurations", "mutatingwebhookconfigurations", "leases", "nodes", "services",
+           "endpointslices", "namespaces")
+
+
+@check(AREA, needs=_LEASES)
+def admission_webhook_not_answering(snap: Snapshot):
+    """A webhook that has likely stopped answering."""
+    hung, age = hanging_lease_webhooks(snap)
+    if not hung or any(w["dead"] for w in hung):  # nothing behind one of them: admission_webhook_unreachable says it
+        return
+    renewed = _last_renewals(snap)
+    n, together = len(renewed), _stopped_together(renewed)
+    found: dict[tuple[str, str], dict] = {}
+    for one in hung:
+        found.setdefault((one["kind"], one["cfg"]), one)
+    w, *others = found.values()
+    silent = f"No node has renewed its lease for {_span(age)}, and {together} of {n} stopped within the same minute."
+    if others:  # any of them would do this, and nothing the cluster keeps says which one did
+        named = "; ".join(f"{o['kind']} {o['cfg']} (calls {o['target']})" for o in found.values())
+        title = "An admission webhook is likely not answering, and every write it checks is refused"
+        cause = (f"{silent} Each renewal must first be approved by these webhooks: {named}. The likely cause is that one of "
+                 "them has stopped answering, even if its pods look ready.")
+        step = ("Find which one it is: the API server's error for a refused write names the webhook. Restart the pods behind "
+                "it; if that is refused too, delete its configuration (webhook configurations are exempt from webhooks).")
+        command = "kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations"
+    else:
+        title = f"Admission webhook {w['hook']} is likely not answering, and every write it checks is refused"
+        cause = (f"{silent} Each renewal must first be approved by this webhook, so the likely cause is that {w['target']} "
+                 f"has stopped answering, even if its pods look ready. With failurePolicy Fail, every write of "
+                 f"{_describe(w['pairs'])} it covers waits {w['timeout']} and is then refused.")
+        step = (f"Restart the pods behind {w['target']}; if that is refused too, delete {w['kind']} {w['cfg']} (webhook "
+                "configurations are exempt from webhooks). Then limit it to the namespaces and resources its policy is for.")
+        command = f"kubectl get {w['kind']} {w['cfg']} -o yaml"
+    yield Finding(
+        "admission_webhook_not_answering", AREA, "broken", f"{w['kind']}/{w['cfg']}", title, cause, step, command,
+        [f"{together} of {n} nodes stopped renewing their leases within the same minute; the last one did {_span(age)} ago"]
+        + [f"webhook {o['hook']}: failurePolicy Fail, timeout {o['timeout']}, covers leases in kube-node-lease"
+           for o in list(found.values())[:3]],
+        affects=n)
+
+
+@check(AREA, needs=_LEASES)
+def admission_webhook_covers_nodes(snap: Snapshot):
+    """A webhook whose failure would reach the whole cluster."""
+    if hanging_lease_webhooks(snap)[0]:
+        return
+    risky: dict[tuple[str, str], dict] = {}
+    for w in _lease_webhooks(snap):
+        if not w["dead"]:
+            risky.setdefault((w["kind"], w["cfg"]), w)
+    for w in risky.values():
+        yield Finding(
+            "admission_webhook_covers_nodes", AREA, "at_risk", f"{w['kind']}/{w['cfg']}",
+            f"If admission webhook {w['hook']} stops answering, every node goes silent with it",
+            f"It checks {_describe(w['pairs'])} with failurePolicy Fail, and that includes the lease each node renews every "
+            f"few seconds to say it is alive. If {w['target']} hangs or goes away, no node can report any more.",
+            "Exclude kube-node-lease and kube-system with a namespaceSelector, or limit its rules to the resources its "
+            "policy is about.",
+            f"kubectl get {w['kind']} {w['cfg']} -o yaml",
+            [f"webhook {w['hook']}: failurePolicy Fail, timeout {w['timeout']}, covers leases in kube-node-lease"])
+
+
 @check(AREA, metrics=("webhook_p99",))
 def admission_webhook_slow(snap: Snapshot):
     """Webhooks whose p99 latency eats most of their timeout: every matching write pays it."""

@@ -73,13 +73,18 @@ def snapshot(clients, prom=None, now: float | None = None, reading=None) -> Snap
     except Exception as exc:  # noqa: BLE001
         if getattr(exc, "status", None) is None:
             raise
+    def clock() -> None:
+        before, said, after = time.time(), kube.server_time(api, timeout=10), time.time()
+        if said is not None:  # as of ``now``, like everything else in the snapshot
+            snap.server_now = snap.now + said - (before + after) / 2
+
     with ThreadPoolExecutor(READERS) as pool:
         lists = {key: pool.submit(_list, api, path) for key, (path, _) in RESOURCES.items()}
         if reading is not None:
             count = itertools.count(1)
             for f in lists.values():
                 f.add_done_callback(lambda _: reading(next(count), len(lists)))
-        extra = [pool.submit(health)]
+        extra = [pool.submit(health), pool.submit(clock)]
         extra += [pool.submit(metric, m) for m in METRICS] if prom is not None else []
     failed: Exception | None = None
     for key, got in lists.items():

@@ -435,7 +435,7 @@ def render(console, b: dict, context: str, now: float, *, timers: list[dict] | N
         console.print(f"\n  [muted]the cluster itself could not be checked: {escape(cluster['error'])}[/]")
     if (not b["casualties"] and not b.get("heading") and b["window"]["seconds"] >= 6 * 3600
             and not wrong_in_cluster(b)):
-        console.print("  [ok]A quiet night.[/]")
+        console.print("  [ok]A quiet night.[/] [muted]Read from the cluster's records; traffic between pods is not tested.[/]")
     for c in b["casualties"]:
         console.print()
         render_casualty(console, c, now, plain)
@@ -545,7 +545,8 @@ def to_html(b: dict, context: str, now: float) -> str:
                     f'{e(f["title"])}</span><dl><dt>why</dt><dd>{e(f["cause"])}</dd><dt>next</dt><dd>{e(f["next_step"])}'
                     f'</dd></dl></section>' for f in wrong_in_cluster(b))
     wrong = ('<h2 style="font-size:15px;margin-top:20px">The cluster itself</h2>' + wrong) if wrong else ""
-    quiet = "" if b["casualties"] or b.get("heading") or wrong else '<p class="quiet">A quiet night.</p>'
+    quiet = "" if b["casualties"] or b.get("heading") or wrong else ('<p class="quiet">A quiet night.</p><p class=sub>Read from the cluster\'s records; traffic between pods is not tested.'
+                                                                             '</p>')
     soon = "".join(f'<section class="card dead"><span class="ref">{e(h["ref"])}</span><span class="what">'
                    f'{e(heading_line(h, now))}</span><dl><dt>next</dt><dd><code>{e(h.get("next_step") or "")}</code>'
                    f'<br><span class=sub>{e(h.get("next_note") or "")}</span></dd></dl></section>'

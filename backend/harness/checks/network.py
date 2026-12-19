@@ -14,6 +14,7 @@ from collections import Counter, defaultdict
 from ..casualties import ts
 from .base import (
     Finding,
+    NotChecked,
     Snapshot,
     check,
     condition,
@@ -1334,3 +1335,193 @@ def loadbalancer_pending(snap: Snapshot):
             affects=len(silent),
             namespaces=sorted({namespace(s) for s in silent}),
         )
+
+
+# ── Calico ────────────────────────────────────────────────────────────────
+
+_TOKEN = re.compile(r"""\s*(?:(\|\||&&|==|!=|!|[(){},])|'([^']*)'|"([^"]*)"|([A-Za-z0-9_./-]+))""")
+
+
+def calico_selects(selector: str, labels: dict) -> bool:
+    """Calico's own selector language, over a node's labels. Raises NotChecked for what it can't read: a guess here
+    would call a working network broken."""
+    tokens, at = [], 0  # (kind, text): "op", "str" or "word"
+    text = (selector or "").strip()
+    while at < len(text):
+        m = _TOKEN.match(text, at)
+        if not m:
+            raise NotChecked(f"a Calico selector could not be read: {_short(selector, 80)}")
+        op, one, two, word = m.groups()
+        tokens.append(("op", op) if op else ("word", word) if word is not None else ("str", one if one is not None else two))
+        at = m.end()
+    if not tokens:
+        return True
+    pos = 0
+
+    def peek(*want: str) -> bool:
+        return pos < len(tokens) and tokens[pos][0] != "str" and tokens[pos][1] in want
+
+    def take(kind: str, *want: str) -> str:
+        nonlocal pos
+        if pos >= len(tokens) or tokens[pos][0] != kind or (want and tokens[pos][1] not in want):
+            raise NotChecked(f"a Calico selector could not be read: {_short(selector, 80)}")
+        pos += 1
+        return tokens[pos - 1][1]
+
+    def either() -> bool:
+        got = both()
+        while peek("||"):
+            take("op")
+            got = both() or got
+        return got
+
+    def both() -> bool:
+        got = one_term()
+        while peek("&&"):
+            take("op")
+            got = one_term() and got
+        return got
+
+    def one_term() -> bool:
+        if peek("!"):
+            take("op")
+            return not one_term()
+        if peek("("):
+            take("op")
+            got = either()
+            take("op", ")")
+            return got
+        key = take("word")
+        if key in ("all", "global", "has") and peek("("):
+            take("op")
+            label = take("word") if key == "has" else ""
+            take("op", ")")
+            return label in labels if key == "has" else key == "all"
+        have = labels.get(key)
+        if peek("==", "!="):
+            same = take("op") == "=="
+            return (have == take("str")) is same
+        verb = take("word", "in", "not", "contains", "starts", "ends")
+        if verb in ("in", "not"):
+            if verb == "not":
+                take("word", "in")
+            take("op", "{")
+            values = []
+            while not peek("}"):
+                values.append(take("str"))
+                if peek(","):
+                    take("op")
+            take("op", "}")
+            return (have in values) is (verb == "in")
+        if verb in ("starts", "ends"):
+            take("word", "with")
+        want = take("str")
+        return have is not None and (want in have if verb == "contains" else
+                                     have.startswith(want) if verb == "starts" else have.endswith(want))
+
+    result = either()
+    if pos != len(tokens):
+        raise NotChecked(f"a Calico selector could not be read: {_short(selector, 80)}")
+    return result
+
+
+def _calico_backend(snap: Snapshot, agent: dict) -> str:
+    """CALICO_NETWORKING_BACKEND of a calico-node pod ("bird", "vxlan", "none"), or "" when it can't be told."""
+    for c in spec(agent).get("containers") or []:
+        for e in c.get("env") or []:
+            if e.get("name") != "CALICO_NETWORKING_BACKEND":
+                continue
+            ref = (e.get("valueFrom") or {}).get("configMapKeyRef")
+            if not ref:
+                return e.get("value") or ""
+            return next((str((m.get("data") or {}).get(ref.get("key")) or "") for m in snap.get("configmaps")
+                         if name(m) == ref.get("name") and namespace(m) == namespace(agent)), "")
+    return ""
+
+
+def _host(peer_ip: str) -> str:
+    """The address of a BGPPeer's peerIP, without its port."""
+    if peer_ip.startswith("["):
+        return peer_ip[1:].partition("]")[0]
+    return peer_ip.partition(":")[0] if peer_ip.count(":") == 1 else peer_ip
+
+
+def _addresses(node: dict) -> list[str]:
+    notes = meta(node).get("annotations") or {}
+    own = [str(notes.get(f"projectcalico.org/{k}") or "").partition("/")[0] for k in ("IPv4Address", "IPv6Address")]
+    return [a for a in own + [a.get("address") for a in status(node).get("addresses") or []
+                              if a.get("type") == "InternalIP"] if a]
+
+
+@check("network", needs=("nodes", "pods"), rank=20)
+def calico_nodes_without_peers(snap: Snapshot):
+    """Calico nodes whose pods cannot reach the rest of the cluster."""
+    mine = [p for p in snap.get("pods") if name(p).startswith("calico-node-")]
+    agents = {spec(p)["nodeName"]: p for p in mine if spec(p).get("nodeName")}
+    unread = [k for k in ("bgpconfigurations", "bgppeers", "ippools") if k not in snap.objects]
+    if unread:  # worth saying only where Calico runs: most clusters don't have these, and may refuse to say so
+        if mine:
+            raise NotChecked("; ".join(f"Calico's {k}: {snap.missing.get(k, 'not read')}" for k in unread))
+        return
+    config = next((c for c in snap.get("bgpconfigurations") if name(c) == "default"), None)
+    ours = [n for n in snap.get("nodes") if name(n) in agents]
+    nodes = {name(n): _labels(n) for n in ours}
+    if config is None or spec(config).get("nodeToNodeMeshEnabled") is not False or len(nodes) < 2:
+        return  # no Calico here, or every node talks to every other
+    if any(_calico_backend(snap, p) not in ("", "bird") for p in agents.values()):
+        return
+    pools = [p for p in snap.get("ippools") if not spec(p).get("disabled")
+             and "Workload" in (spec(p).get("allowedUses") or ["Workload"])]
+    if not pools or all((spec(p).get("vxlanMode") or "Never") != "Never" for p in pools):
+        return
+    served: set[str] = set()
+    at = {a: name(n) for n in ours for a in _addresses(n)}
+    empty = []  # (peer, the nodes it should have served, its selector)
+    for p in snap.get("bgppeers"):
+        sp = spec(p)
+        here = {n for n, lab in nodes.items() if (n == sp["node"] if sp.get("node") else
+                                                   calico_selects(sp.get("nodeSelector") or "", lab))}
+        if sp.get("peerIP"):
+            served |= here
+            other = at.get(_host(str(sp["peerIP"])))
+            if other and sp.get("reversePeering") != "Manual" and here - {other}:
+                served.add(other)
+        elif sp.get("peerSelector"):
+            there = {n for n, lab in nodes.items() if calico_selects(sp["peerSelector"], lab)}
+            if not there:
+                empty.append((p, here, sp["peerSelector"]))
+            for a in here:
+                if there - {a}:
+                    served |= {a} | (there - {a})
+    alone = sorted(set(nodes) - served)
+    if not alone:
+        return
+    blamed = next(((p, sel) for p, here, sel in empty if here & set(alone)), empty[0][::2] if empty else None)
+    everyone = len(alone) == len(nodes)
+    who = "any other node" if everyone else f"the rest of the cluster from {', '.join(alone[:4])}" + (
+        f" and {len(alone) - 4} more" if len(alone) > 4 else "")
+    cause = ("Calico's node-to-node mesh is off, so nodes learn each other's routes only from the peers set in BGPPeer, and "
+             + ("no node has one." if everyone else f"{len(alone)} of {len(nodes)} nodes have none."))
+    step = "Give these nodes a peer: label a route reflector so a BGPPeer selects it, or turn the node-to-node mesh back on."
+    if blamed:
+        cause += f" BGPPeer {name(blamed[0])} looks for route reflectors with `{_short(blamed[1], 120)}`, and no node matches."
+        step = f"Label the route reflector nodes so they match again, or correct the peerSelector of BGPPeer {name(blamed[0])}."
+        if "node-role.kubernetes.io/master" in blamed[1]:
+            cause += " kubeadm removed the label node-role.kubernetes.io/master from control plane nodes in Kubernetes 1.24."
+            stale = [name(p) for p, _, sel in empty if "node-role.kubernetes.io/master" in sel]
+            step = ("Put the label node-role.kubernetes.io/master back on the route reflector nodes to restore traffic, then "
+                    f"change BGPPeer {' and '.join(stale)} to select node-role.kubernetes.io/control-plane.")
+    yield Finding(
+        "calico_nodes_without_peers",
+        "network",
+        "broken",
+        f"bgppeer/{name(blamed[0])}" if blamed else "bgpconfiguration/default",
+        "Pods cannot reach pods on " + who if everyone else f"Pods cannot reach {who}",
+        cause,
+        step,
+        f"kubectl get bgppeers.crd.projectcalico.org {name(blamed[0])} -o yaml" if blamed else
+        "kubectl get bgppeers.crd.projectcalico.org -o yaml",
+        _more(["nodeToNodeMeshEnabled: false"] + [f"BGPPeer {name(p)}: peerSelector {_short(sel, 100)} matches no node"
+                                                  for p, _, sel in empty] + [f"{n}: no peer" for n in alone], 5),
+        affects=len(alone),
+    )
