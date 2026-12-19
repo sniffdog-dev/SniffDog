@@ -33,7 +33,7 @@ and delete Deployments.
 - **Know a fix worked before you ship it.** A fix is tested on a copy next to an unchanged copy on the same traffic. A
   statistical test decides whether the difference is real, and stops early if things get worse. You get a verdict (proven,
   not proven, made things worse, couldn't tell, blocked) with the measured effect and its 95% interval. False "proven"
-  verdicts are kept under 5%, checked in simulation and on live traffic in our CI, not yet on a large set of production
+  verdicts are kept under 5% in our tests, which include live traffic. That is not yet checked on a large set of production
   incidents.
 - **Fix proposals you can check.** Each proposal states the change, the metric it should move, by how much and by when,
   and when to stop. Sniffdog proposes config, image and resource fixes itself, holds a change it can't measure, and
@@ -300,6 +300,12 @@ The tools have no approve or promote operation. The approval commands (`sniffdog
 `sniffdog referee approve`, `sniffdog referee promote`) need a person at a terminal, and the Claude Code plugin blocks
 Claude from running them. Dialogs are used with Claude Code; `SNIFFDOG_CHAT_APPROVE=on` allows them in another client
 (some clients answer dialogs without asking anyone), `off` turns them off.
+
+### Sniffdog on Glama
+
+[![Sniffdog MCP server](https://glama.ai/mcp/servers/sniffdog-dev/SniffDog/badges/score.svg)](https://glama.ai/mcp/servers/sniffdog-dev/SniffDog)
+
+Browse Sniffdog's MCP tools and check its quality score on [Glama](https://glama.ai/mcp/servers/sniffdog-dev/SniffDog), or connect to it with the [MCP Inspector](https://glama.ai/mcp/inspector). Investigating and testing fixes needs access to a Kubernetes cluster.
 
 ### Teams
 
