@@ -49,9 +49,9 @@ export function Home() {
   return (
     <>
       <section className="hero frame">
+        <h1 className="home-title">Know a Kubernetes fix worked before you ship it</h1>
         <div className="hero-top">
           <div>
-            <h1>Know a Kubernetes fix worked before you ship it</h1>
             <p className="lead">
               Sniffdog finds the cause of an incident, then tests the fix on a copy of your workload next to an
               unchanged copy. You get a verdict before the original Deployment is changed.
@@ -66,6 +66,14 @@ export function Home() {
           <Install id="install" />
         </div>
         <Recording />
+      </section>
+
+      <section className="frame block plain" aria-labelledby="outages-title">
+        <h2 id="outages-title">Tested on real outages</h2>
+        <p className="sub">
+          Public Kubernetes outages, rebuilt and tested. Results include the misses.
+        </p>
+        <p className="more"><a className="link" href="/outages">View results</a></p>
       </section>
 
       <section className="frame block" id="how" aria-labelledby="how-title">

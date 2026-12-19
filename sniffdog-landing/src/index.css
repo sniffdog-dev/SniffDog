@@ -41,13 +41,13 @@ p { margin: 0; }
 .bar-in { display: flex; align-items: center; gap: 28px; height: 60px; }
 .brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none;
   font-weight: 760; font-stretch: 118%; font-size: 1.125rem; }
-.bar nav { display: flex; gap: 24px; margin-left: auto; font-size: .95rem; }
-.bar nav a { text-decoration: none; color: var(--ink-2); white-space: nowrap; }
+.bar-in > nav { display: flex; gap: 24px; margin-left: auto; font-size: .95rem; }
+.bar-in > nav a, .menu a { text-decoration: none; color: var(--ink-2); white-space: nowrap; }
 @media (max-width: 760px) {
-  .bar-in, .bar nav { gap: 16px; }
-  .bar nav a:first-child { display: none; }  /* "How it works": the hero links it too */
+  .bar-in, .bar-in > nav { gap: 16px; }
+  .bar-in > nav a:first-child { display: none; }  /* "How it works": the hero links it too */
 }
-.bar nav a:hover, .bar nav a[aria-current='page'] { color: var(--ink); text-decoration: underline;
+.bar-in > nav a:hover, .bar-in > nav a[aria-current='page'], .menu a[aria-current='page'] { color: var(--ink); text-decoration: underline;
   text-underline-offset: 4px; }
 .skip { position: absolute; left: -9999px; top: 8px; z-index: 20; background: var(--ink); color: var(--paper);
   padding: 8px 12px; border-radius: 6px; }
@@ -372,9 +372,8 @@ sup a { text-decoration: none; color: var(--pen); font-weight: 600; padding-left
 }
 @media (max-width: 640px) {
   .frame { padding-inline: 16px; }
-  .bar nav { gap: 16px; }
-  .bar nav a:not(:last-child) { display: none; }  /* phones keep the Docs link */
-  .bar-in { justify-content: space-between; }
+  .bar-in > nav { display: none; }  /* phones use the menu */
+  .menu { display: block; margin-left: auto; }
   .bar .button { height: 36px; padding: 0 12px; font-size: .85rem; }
   .hero { padding-top: 44px; }
   .lead { font-size: 1.1rem; }
@@ -405,3 +404,108 @@ sup a { text-decoration: none; color: var(--pen); font-weight: 600; padding-left
 .vision .after { margin-top: 24px; color: var(--ink-2); }
 .cards .road { display: flex; flex-direction: column; gap: 12px; }
 .cards .road p { flex: none; }
+
+/* the outage pages: the answer first, then each outage with what broke beside what Sniffdog said */
+.hero.compact { padding-top: 56px; padding-bottom: 0; }
+.block.tight { padding-top: 72px; }
+.chip { display: inline-block; padding: 1px 9px; border-radius: 4px; font-size: .82rem; font-weight: 650; line-height: 1.6;
+  border: 1px solid currentColor; white-space: nowrap; }
+.chip.hit { color: var(--pen); background: var(--pen-tint); }
+.chip.miss { color: var(--harm); background: var(--harm-tint); }
+.chip.other { color: var(--ink-2); border-style: dashed; }
+
+.board { width: 100%; margin-top: 36px; border-collapse: collapse; background: var(--sheet);
+  border: 1px solid var(--grid-major); }
+.board th, .board td { padding: 12px 16px; text-align: left; border-bottom: 1px solid var(--grid); }
+.board thead th { font-size: .85rem; font-weight: 650; color: var(--ink-2); border-bottom-color: var(--grid-major); white-space: nowrap; }
+.board tbody th { font-weight: 550; }
+.board tbody th a { text-decoration: none; }
+.board tbody th a:hover { color: var(--pen); text-decoration: underline; text-underline-offset: 4px; }
+.board tbody tr:hover { background: var(--paper); }
+.board td { width: 9.5rem; }
+.board tfoot th, .board tfoot td { border-top: 2px solid var(--ink); border-bottom: 0; font-weight: 750; font-size: 1.15rem; }
+.board + .note { margin-top: 14px; max-width: 72ch; }
+
+.outages { list-style: none; margin: 28px 0 0; padding: 0; }
+.outages > li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 24px 56px; padding: 36px 0;
+  border-top: 1px solid var(--grid-major); scroll-margin-top: 68px; }
+.outages h3 { font-size: 1.35rem; font-stretch: 110%; line-height: 1.25; }
+.what p { margin-top: 12px; max-width: 56ch; }
+.what .from, .what .differs { font-size: .9rem; color: var(--ink-2); }
+.what .from { margin-top: 18px; }
+.what .differs { margin-top: 4px; }
+.answers { display: flex; flex-direction: column; gap: 12px; }
+.answer { background: var(--sheet); border: 1px solid var(--grid-major); border-radius: 8px; padding: 16px 20px; }
+.answer.missed { border-color: var(--harm); }
+.answer .who { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-weight: 700; font-size: .95rem; }
+.answer p + p { margin-top: 8px; }
+
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 56px; border-top: 1px solid var(--grid-major); }
+.pair h2 { font-size: 1.5rem; }
+.pair > .more, .pair > .note { grid-column: 1 / -1; }
+.pair > .more { margin-top: 36px; }
+.plain-list { margin: 16px 0 0; padding-left: 1.2em; max-width: 56ch; color: var(--ink-2); }
+.plain-list li { margin-top: 10px; }
+
+.log { padding-top: 36px; }
+.log table { width: 100%; border-collapse: collapse; background: var(--sheet); border: 1px solid var(--grid-major); }
+.log th, .log td { padding: 14px 12px; text-align: left; vertical-align: top; }
+.log thead th { font-size: .85rem; font-weight: 650; color: var(--ink-2); border-bottom: 1px solid var(--grid-major); }
+.log tbody { border-bottom: 1px solid var(--grid-major); }
+.log tbody tr + tr td { border-top: 1px solid var(--grid); }
+.log tbody th { width: 30%; font-weight: 500; }
+.log .name { display: block; font-weight: 700; }
+.log .why { display: block; margin-top: 4px; font-size: .86rem; line-height: 1.5; color: var(--ink-2); }
+.log td.version { font-weight: 650; white-space: nowrap; }
+.log td.none { color: var(--control); }
+.log .note { margin-top: 16px; }
+
+/* the menu, on phones */
+.menu { display: none; }
+.menu summary { list-style: none; cursor: pointer; font-weight: 640; font-size: .9rem; height: 36px; padding: 0 12px;
+  display: inline-flex; align-items: center; border: 1px solid var(--grid-major); border-radius: 6px; }
+.menu summary::-webkit-details-marker { display: none; }
+.menu[open] summary { border-color: var(--ink); }
+.menu nav { position: absolute; left: 0; right: 0; top: 60px; display: flex; flex-direction: column; padding: 6px 16px 12px;
+  background: var(--paper); border-bottom: 1px solid var(--grid-major); box-shadow: 0 14px 24px rgba(23, 33, 27, .08); }
+.menu a { padding: 11px 0; }
+@media (max-width: 640px) { .menu { display: block; } }
+
+/* the home headline runs the width of the page, so the recording starts higher */
+.hero h1.home-title { max-width: 24ch; }
+.home-title + .hero-top { margin-top: 0; }
+
+/* phones: wrap what would be cut off, stack what would be squeezed, leave out what can't be read */
+@media (max-width: 640px) {
+  .recording, #how .trace, .toc { display: none; }
+  .console pre, .snippet pre, .diff pre, .diff pre span, .install-box pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .table-wrap .ref, .ref thead, .ref tbody, .ref tr, .ref th, .ref td { display: block; width: auto; }
+  .ref thead { display: none; }
+  .ref tr { padding: 10px 14px; border-bottom: 1px solid var(--grid); }
+  .ref tr:last-child { border-bottom: 0; }
+  .ref th, .ref td { padding: 2px 0; border: 0; overflow-wrap: anywhere; }
+  .ref tbody th { white-space: normal; }
+}
+
+/* the outage pages on narrow screens: nothing scrolls sideways */
+@media (max-width: 860px) {
+  .outages > li, .pair { grid-template-columns: minmax(0, 1fr); }
+  .pair > div + div { margin-top: 40px; }
+  .log table, .log tbody, .log tr, .log th, .log td { display: block; width: auto; }
+  .log thead, .log td.none { display: none; }
+  .log tbody { padding: 14px 16px; }
+  .log tbody th { width: auto; padding: 0 0 6px; }
+  .log td { padding: 4px 0; }
+  .log tbody tr + tr { border-top: 1px solid var(--grid); margin-top: 8px; padding-top: 8px; }
+  .log tbody tr + tr td { border-top: 0; }
+  .log td[data-outage] { display: flex; justify-content: space-between; align-items: center; }
+  .log td[data-outage]::before { content: attr(data-outage); }
+  .log td.none[data-outage] { display: none; }
+  .log td.version[data-released]::before { content: 'Sniffdog '; }
+}
+@media (max-width: 640px) {
+  .board th, .board td { padding: 10px 8px; font-size: .9rem; }
+  .board thead th { white-space: normal; }
+  .board td { width: 4.8rem; }
+  .board tfoot th, .board tfoot td { font-size: 1rem; }
+}

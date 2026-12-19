@@ -1,7 +1,7 @@
 /**
  * The hero: a recorded session of the released program on a test cluster (.github/workflows/first-run.yml, paths=show).
  * Nothing in it is drawn for the site. It plays by itself, without sound, unless the visitor prefers less motion; the
- * controls pause it either way.
+ * controls pause it either way. Phones don't show it: its text is too small to read there.
  */
 
 import { useEffect, useRef } from 'react';
@@ -19,7 +19,7 @@ const RECORDING = {
 export function Recording() {
   const video = useRef<HTMLVideoElement>(null);
   useEffect(() => {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (window.matchMedia('(prefers-reduced-motion: reduce), (max-width: 640px)').matches) return;
     video.current?.play().catch(() => { /* the browser said no: the poster and the controls stay */ });
   }, []);
   return (

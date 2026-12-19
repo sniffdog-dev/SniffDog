@@ -25,6 +25,15 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
               <a key={href} href={href} aria-current={current(href) ? 'page' : undefined}>{label}</a>
             ))}
           </nav>
+          <details className="menu">
+            <summary>Menu</summary>
+            {/* a link to a part of this page leaves the page open, so the menu closes itself */}
+            <nav aria-label="Menu" onClick={(e) => e.currentTarget.parentElement?.removeAttribute('open')}>
+              {NAV.map(([href, label]) => (
+                <a key={href} href={href} aria-current={current(href) ? 'page' : undefined}>{label}</a>
+              ))}
+            </nav>
+          </details>
           <a className="button" href="/docs/install">Get started</a>
         </div>
       </header>
@@ -40,6 +49,7 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
             <a href="/#how">How it works</a>
             <a href="/features">Features</a>
             <a href="/docs/verification">Verification</a>
+            <a href="/outages">Outage tests</a>
             <a href="/features#security">Security</a>
             <a href="/pricing">Pricing</a>
             <a href="/features#faq">FAQ</a>

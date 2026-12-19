@@ -4,6 +4,8 @@ import { ClaudeCodeK8s, GuidesHome, VerifyFix, WhatIsAiSre } from './pages/Guide
 import { Home } from './pages/Home';
 import { ClaudeCodeDoc, CliDoc, DocsHome, InstallDoc, McpDoc, MemoryDoc, VerificationDoc } from './pages/Docs';
 import { NotFound } from './pages/NotFound';
+import { OutageLog } from './pages/OutageLog';
+import { Outages } from './pages/Outages';
 import { Pricing } from './pages/Pricing';
 import { Vision } from './pages/Vision';
 import { Privacy } from './pages/Privacy';
@@ -90,6 +92,20 @@ export const ROUTES: Route[] = [
     title: 'Sniffdog vision and roadmap',
     description: 'Where Sniffdog is going: what you can use today and what is coming next.',
     render: () => <Vision />,
+  },
+  {
+    updated: '2026-12-19',
+    path: '/outages', kind: 'page',
+    title: 'Kubernetes outage tests | Sniffdog',
+    description: 'Five public Kubernetes outages rebuilt on test clusters, with what Sniffdog found. Misses included.',
+    render: () => <Outages />,
+  },
+  {
+    updated: '2026-12-19',
+    path: '/outages/log', kind: 'page',
+    title: 'Outage test history | Sniffdog',
+    description: 'Test history for the rebuilt Kubernetes outages, including misses.',
+    render: () => <OutageLog />,
   },
   {
     updated: '2026-12-18',
