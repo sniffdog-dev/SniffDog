@@ -169,7 +169,8 @@ export function Privacy() {
           <h2>9. Access, correction and deletion</h2>
           <p>
             Run <code>sniffdog unregister</code> to delete your email and this install’s usage records from our
-            servers, and your registration from your machine. You can also email{' '}
+            servers, and your registration from your machine. If we have just mailed that address, a scrambled copy of
+            it is kept for up to a day, so it cannot be mailed over and over. You can also email{' '}
             <a href="mailto:hello@sniffdog.dev">hello@sniffdog.dev</a> from your registered address, or include the
             install ID from <code>~/.sniffdog/install.json</code>, and we will provide a copy of what we hold, correct
             it or delete it.
