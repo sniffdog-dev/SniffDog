@@ -60,6 +60,9 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
             <a href="/docs/cli">CLI reference</a>
             <a href="/docs/memory">Memory</a>
             <a href="/guides">Guides</a>
+            <a href="/guides/oomkilled">OOMKilled</a>
+            <a href="/guides/crashloopbackoff">CrashLoopBackOff</a>
+            <a href="/guides/kubernetes-rollback">Roll back a deployment</a>
             <a href="/docs">All docs</a>
           </nav>
           <nav aria-label="Integrations" className="foot-col">

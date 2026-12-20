@@ -12,10 +12,13 @@ const attr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').rep
 const ld = (o) => `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', ...o })
   .replace(/</g, '\\u003c')}</script>`;
 
-const ORG = { '@type': 'Organization', '@id': `${SITE}/#org`, name: 'Sniffdog', url: `${SITE}/`,
-  logo: `${SITE}/logo.png`, email: 'hello@sniffdog.dev', sameAs: [sourceRepo, pluginRepo] };
+// "Sniffdog" alone also names dog businesses: say which one this is
+const ALSO = 'Sniffdog SRE';
+const ORG = { '@type': 'Organization', '@id': `${SITE}/#org`, name: 'Sniffdog', alternateName: ALSO, url: `${SITE}/`,
+  logo: `${SITE}/logo.png`, email: 'hello@sniffdog.dev',
+  sameAs: [sourceRepo, pluginRepo, 'https://glama.ai/mcp/servers/sniffdog-dev/SniffDog'] };
 const ORG_REF = { '@type': 'Organization', name: 'Sniffdog', url: `${SITE}/`, logo: `${SITE}/logo.png` };
-const WEBSITE = { '@type': 'WebSite', '@id': `${SITE}/#website`, name: 'Sniffdog', url: `${SITE}/`,
+const WEBSITE = { '@type': 'WebSite', '@id': `${SITE}/#website`, name: 'Sniffdog', alternateName: ALSO, url: `${SITE}/`,
   publisher: { '@id': `${SITE}/#org` } };
 const APP = {
   '@type': 'SoftwareApplication', '@id': `${SITE}/#app`, name: 'Sniffdog', url: `${SITE}/`,

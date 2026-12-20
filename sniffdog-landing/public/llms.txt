@@ -17,6 +17,15 @@
 - [Memory](https://sniffdog.dev/docs/memory): fix history and notes kept between sessions
 - [CLI reference](https://sniffdog.dev/docs/cli): every command and environment variable
 
+## Guides
+
+- [OOMKilled: raise the memory limit, or is it a leak?](https://sniffdog.dev/guides/oomkilled)
+- [CrashLoopBackOff: how to find the cause](https://sniffdog.dev/guides/crashloopbackoff)
+- [How to roll back a Kubernetes deployment](https://sniffdog.dev/guides/kubernetes-rollback)
+- [How to verify that a Kubernetes fix worked](https://sniffdog.dev/guides/verify-kubernetes-fix)
+- [Using Claude Code with Kubernetes safely](https://sniffdog.dev/guides/claude-code-kubernetes)
+- [What is an AI SRE agent?](https://sniffdog.dev/guides/what-is-an-ai-sre-agent)
+
 ## Quick facts
 
 - Install: `curl -fsSL https://sniffdog.dev/install.sh | sh` (macOS, Linux) or `irm https://sniffdog.dev/install.ps1 | iex` (Windows). Then run `sniffdog`.

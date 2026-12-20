@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { Code } from '../components/ui';
 import { GUIDES, PLUGIN_INSTALL } from '../content';
 
-function Article({ path, title, lead, children }: { path: string; title: string; lead: string; children: ReactNode }) {
+export function Article({ path, title, lead, children }: { path: string; title: string; lead: string; children: ReactNode }) {
   const others = GUIDES.filter((g) => g.path !== path);
   return (
     <article className="frame terms guide">
@@ -21,7 +21,7 @@ function Article({ path, title, lead, children }: { path: string; title: string;
   );
 }
 
-const H = ({ id, children }: { id: string; children: ReactNode }) => <h2 id={id}>{children}</h2>;
+export const H = ({ id, children }: { id: string; children: ReactNode }) => <h2 id={id}>{children}</h2>;
 
 export function GuidesHome() {
   return (

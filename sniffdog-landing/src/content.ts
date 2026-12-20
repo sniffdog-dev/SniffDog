@@ -247,6 +247,21 @@ export const FEATURES: Feature[] = [
 
 export const GUIDES: Array<{ path: string; title: string; summary: string }> = [
   {
+    path: '/guides/oomkilled',
+    title: 'OOMKilled: raise the memory limit, or is it a leak?',
+    summary: 'How to tell a memory leak from a limit that is too low, and what to do about each.',
+  },
+  {
+    path: '/guides/crashloopbackoff',
+    title: 'CrashLoopBackOff: how to find the cause',
+    summary: 'The commands to run, what the exit code tells you, and the common causes.',
+  },
+  {
+    path: '/guides/kubernetes-rollback',
+    title: 'How to roll back a Kubernetes deployment',
+    summary: 'The rollback command, what it does not restore, and what to do when Argo CD reverts you.',
+  },
+  {
     path: '/guides/what-is-an-ai-sre-agent',
     title: 'What is an AI SRE agent?',
     summary: 'What AI SRE agents do, where they go wrong, and what to require before you let one near production.',

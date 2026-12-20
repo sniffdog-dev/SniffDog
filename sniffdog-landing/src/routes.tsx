@@ -4,6 +4,7 @@ import { ClaudeCodeK8s, GuidesHome, VerifyFix, WhatIsAiSre } from './pages/Guide
 import { Home } from './pages/Home';
 import { ClaudeCodeDoc, CliDoc, DocsHome, InstallDoc, McpDoc, MemoryDoc, VerificationDoc } from './pages/Docs';
 import { NotFound } from './pages/NotFound';
+import { CrashLoopBackOff, KubernetesRollback, OomKilled } from './pages/Troubleshooting';
 import { OutageLog } from './pages/OutageLog';
 import { Outages } from './pages/Outages';
 import { Pricing } from './pages/Pricing';
@@ -24,10 +25,10 @@ export type Route = {
 
 export const ROUTES: Route[] = [
   {
-    updated: '2026-12-18',
+    updated: '2026-12-20',
     path: '/', kind: 'home',
-    title: 'Sniffdog: know a Kubernetes fix worked before you ship it',
-    description: 'Sniffdog finds the cause of a Kubernetes incident, then tests the fix on a copy of your workload next to an unchanged copy. Free and open source, with a Team plan.',
+    title: 'Sniffdog: AI SRE agent for Kubernetes that tests its fixes',
+    description: 'Free, open-source AI SRE agent for Kubernetes. Finds the likely cause of an incident, then tests the fix on a copy of your workload before you ship it.',
     render: () => <Home />,
   },
   {
@@ -108,10 +109,10 @@ export const ROUTES: Route[] = [
     render: () => <OutageLog />,
   },
   {
-    updated: '2026-12-18',
+    updated: '2026-12-20',
     path: '/guides', kind: 'guide', crumb: 'Guides',
-    title: 'Guides: AI SRE agents, verifying fixes and Kubernetes safety',
-    description: 'Practical guides on AI SRE agents, verifying that a Kubernetes fix worked, and using Claude Code with Kubernetes safely.',
+    title: 'Kubernetes guides: OOMKilled, rollbacks, AI SRE agents',
+    description: 'Fix OOMKilled and CrashLoopBackOff, roll back a deployment, verify that a fix worked, and run AI agents on Kubernetes safely.',
     render: () => <GuidesHome />,
   },
   {
@@ -131,9 +132,30 @@ export const ROUTES: Route[] = [
   {
     updated: '2026-12-05',
     path: '/guides/claude-code-kubernetes', kind: 'guide', crumb: 'Claude Code and Kubernetes',
-    title: 'Using Claude Code with Kubernetes safely',
+    title: 'Claude Code and Kubernetes: safe kubectl, plugin and MCP use',
     description: 'Give Claude Code read-only cluster access, guard kubectl and Helm changes with a hook, dry-run every change and test fixes on a copy.',
     render: (p) => <ClaudeCodeK8s path={p} />,
+  },
+  {
+    updated: '2026-12-20',
+    path: '/guides/oomkilled', kind: 'guide', crumb: 'OOMKilled',
+    title: 'OOMKilled in Kubernetes: raise the limit or fix a leak?',
+    description: 'What OOMKilled (exit code 137) means, how to tell a memory leak from a limit that is too low with kubectl and Prometheus, and how to fix each.',
+    render: (p) => <OomKilled path={p} />,
+  },
+  {
+    updated: '2026-12-20',
+    path: '/guides/kubernetes-rollback', kind: 'guide', crumb: 'Roll back a deployment',
+    title: 'How to roll back a Kubernetes deployment with kubectl',
+    description: 'Roll a Deployment back with kubectl rollout undo, see what a rollback does not restore, and stop Argo CD from reverting your change.',
+    render: (p) => <KubernetesRollback path={p} />,
+  },
+  {
+    updated: '2026-12-20',
+    path: '/guides/crashloopbackoff', kind: 'guide', crumb: 'CrashLoopBackOff',
+    title: 'CrashLoopBackOff in Kubernetes: how to find the cause',
+    description: 'CrashLoopBackOff means a container keeps exiting. Find the cause with previous logs, exit codes and events, and fix the common ones.',
+    render: (p) => <CrashLoopBackOff path={p} />,
   },
   {
     updated: '2026-12-18',
