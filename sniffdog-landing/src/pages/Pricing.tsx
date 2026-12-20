@@ -21,6 +21,8 @@ const TEAM = [
   'See every request your machine sends; staff can read your records only with your admin’s approval, and every read is logged',
   'Incident rooms, hand-offs and questions between people and AI agents',
   'Team guard policy and shared fix history for your agents',
+  'Temporary changes with a reason and an end time, with Argo CD self-heal paused until they are undone',
+  'A card for each service: what is changed for now and what was already ruled out, for your people and AI agents',
   'Agent scorecard across the team; agent keys free',
   'Email support at hello@sniffdog.dev',
 ];
