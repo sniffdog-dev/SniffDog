@@ -4,9 +4,14 @@ import { test } from 'node:test';
 import { checkoutOptions } from '../src/checkout.ts';
 
 test('a trial link with a founding code keeps both the team and the code', () => {
-  const o = checkoutOptions('?team=t_abcdefgh23&code=FOUNDING', 'pri_month');
-  assert.deepEqual(o, { items: [{ priceId: 'pri_month', quantity: 1 }], customData: { team_id: 't_abcdefgh23' },
+  const team = `t_abcdefgh23.${'a'.repeat(32)}`; // the signed form, as a trial's link carries it
+  const o = checkoutOptions(`?team=${team}&code=FOUNDING`, 'pri_month');
+  assert.deepEqual(o, { items: [{ priceId: 'pri_month', quantity: 1 }], customData: { team_id: team },
     discountCode: 'FOUNDING' });
+});
+
+test('a bare team id does not name a team', () => {
+  assert.equal(checkoutOptions('?team=t_abcdefgh23', 'p').customData, undefined);
 });
 
 test('a plain visit opens a plain checkout', () => {
