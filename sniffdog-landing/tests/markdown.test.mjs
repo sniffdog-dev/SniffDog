@@ -11,6 +11,9 @@ test('headings, links, code and lists', () => {
   assert.equal(md('<h2><a href="#x">Set up</a></h2><p>Run <code>a &lt;b&gt;</code>, then <a href="/docs">read</a>.</p><ol><li>One</li><li>Two</li></ol>'),
     '## Set up\n\nRun `a <b>`, then [read](https://sniffdog.dev/docs).\n\n1. One\n2. Two');
 });
+test('a link that is relative to its page gets the whole address', () => {
+  assert.equal(markdown('<main><p><a href="?code=X#team">Use it</a></p></main>', { site: 'https://sniffdog.dev', path: '/pricing' }).trim(), '[Use it](https://sniffdog.dev/pricing?code=X#team)');
+});
 test('code keeps its lines, and buttons are left out', () => {
   assert.equal(md('<figure><figcaption>Terminal<button>Copy</button></figcaption><pre><code>a\n  b</code></pre></figure>'), 'Terminal\n\n```\na\n  b\n```');
 });
@@ -38,6 +41,7 @@ test('every page has Markdown that says what the page says', { skip: !pages.leng
 test('llms.txt is short, lists every page, and every link in it exists', { skip: !pages.length }, () => {
   const index = readFileSync('dist/llms.txt', 'utf8');
   assert.ok(index.length < 50_000);
+  assert.doesNotMatch(readFileSync('dist/llms-full.txt', 'utf8'), /\]\((?!https?:|mailto:|#)[^)\s]+\)/, 'a link without its whole address');
   const links = [...index.matchAll(/https:\/\/sniffdog\.dev(\/[\w./-]+\.(?:md|txt))/g)].map((m) => m[1]);
   for (const l of links) assert.ok(existsSync(`dist${l}`), l);
   for (const p of pages) assert.ok(links.includes(p === '/' ? '/index.md' : `${p}.md`), p);

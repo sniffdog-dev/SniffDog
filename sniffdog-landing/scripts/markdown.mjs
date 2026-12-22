@@ -30,8 +30,8 @@ const find = (n, test) => typeof n === 'string' ? null : test(n) ? n : n.kids.re
 const text = (n) => typeof n === 'string' ? n : n.tag === 'br' ? '\n' : n.kids.map(text).join('');
 const squeeze = (s) => s.replace(/[ \t\n]+/g, ' ');
 
-export function markdown(html, { site }) {
-  const link = (href) => href.startsWith('/') ? site + href : href;
+export function markdown(html, { site, path = '/' }) {
+  const link = (href) => href.startsWith('#') ? href : new URL(href, site + path).href;
   const hidden = (n) => SKIP.has(n.tag) || (n.attrs['aria-hidden'] === 'true' && n.tag !== 'pre') || 'data-human' in n.attrs
     || (n.tag === 'nav' && !/\bnext\b/.test(n.attrs.class ?? '')); // the way around the site, not the page; "next" lists pages worth reading
 

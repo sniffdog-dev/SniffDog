@@ -10,7 +10,7 @@ export const markdownPath = (path) => path === '/' ? '/index.md' : `${path}.md`;
 
 export function writeForAgents(routes, { site, version }) {
   const pages = routes.map((r) => {
-    const body = markdown(readFileSync(resolve(r.path === '/' ? 'dist/index.html' : `dist${r.path}/index.html`), 'utf8'), { site });
+    const body = markdown(readFileSync(resolve(r.path === '/' ? 'dist/index.html' : `dist${r.path}/index.html`), 'utf8'), { site, path: r.path });
     const url = site + (r.path === '/' ? '/' : r.path);
     const text = `> ${r.description}\n>\n> Page: ${url} (updated ${r.updated}). All pages: ${site}/llms.txt\n\n${body}`;
     put(`dist${markdownPath(r.path)}`, text);
