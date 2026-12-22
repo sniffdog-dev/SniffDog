@@ -1,10 +1,12 @@
+import { About } from './pages/About';
 import type { ReactElement } from 'react';
+import { Bloodhound } from './pages/Bloodhound';
 import { Features } from './pages/Features';
 import { ClaudeCodeK8s, GuidesHome, VerifyFix, WhatIsAiSre } from './pages/Guides';
 import { Home } from './pages/Home';
-import { ClaudeCodeDoc, CliDoc, DocsHome, InstallDoc, McpDoc, MemoryDoc, VerificationDoc } from './pages/Docs';
+import { AgentsDoc, ClaudeCodeDoc, CliDoc, DocsHome, InstallDoc, McpDoc, MemoryDoc, VerificationDoc } from './pages/Docs';
 import { NotFound } from './pages/NotFound';
-import { CrashLoopBackOff, KubernetesRollback, OomKilled } from './pages/Troubleshooting';
+import { CrashLoopBackOff, ImagePullBackOff, KubernetesRollback, OomKilled, PodPending, ReadinessProbe } from './pages/Troubleshooting';
 import { OutageLog } from './pages/OutageLog';
 import { Outages } from './pages/Outages';
 import { Pricing } from './pages/Pricing';
@@ -19,6 +21,8 @@ export type Route = {
   description: string; // the meta description: the snippet under it
   kind: 'home' | 'doc' | 'guide' | 'page' | 'error';
   crumb?: string;
+  image?: string; // what a shared link shows, when it is not the site's own picture
+  imageAlt?: string; // that picture in words
   updated: string; // when this page's content last changed (YYYY-MM-DD): sitemap lastmod and dateModified
   render: (path: string) => ReactElement;
 };
@@ -32,7 +36,7 @@ export const ROUTES: Route[] = [
     render: () => <Home />,
   },
   {
-    updated: '2026-12-18',
+    updated: '2026-12-22',
     path: '/docs', kind: 'doc', crumb: 'Docs',
     title: 'Sniffdog docs: install, integrations and CLI reference',
     description: 'Get started with Sniffdog: install it, connect Claude Code, Cursor and other AI agents, and see how it tests a Kubernetes fix before you ship it.',
@@ -53,11 +57,18 @@ export const ROUTES: Route[] = [
     render: (p) => <ClaudeCodeDoc path={p} />,
   },
   {
-    updated: '2026-12-05',
+    updated: '2026-12-22',
     path: '/docs/mcp', kind: 'doc', crumb: 'Cursor, VS Code, Codex and more',
     title: 'Kubernetes MCP server for Cursor, VS Code, Codex, Gemini CLI and more',
-    description: 'Add Sniffdog as an MCP server in Cursor, VS Code, Windsurf, OpenAI Codex, Gemini CLI, Cline or Zed. Your agent submits Kubernetes fixes and you read the verdicts.',
+    description: 'Add Sniffdog as an MCP server in Cursor, VS Code, Windsurf, OpenAI Codex, Gemini CLI, Cline or Zed. Your agent finds the cause, submits a fix for testing and reads the verdict.',
     render: (p) => <McpDoc path={p} />,
+  },
+  {
+    updated: '2026-12-22',
+    path: '/docs/agents', kind: 'doc', crumb: 'For AI agents',
+    title: 'Sniffdog for AI agents: find and test Kubernetes fixes',
+    description: 'How an AI agent uses Sniffdog: which tool to call first, how to submit a Kubernetes fix, what each verdict means, and what only a person may do.',
+    render: (p) => <AgentsDoc path={p} />,
   },
   {
     updated: '2026-12-18',
@@ -88,6 +99,21 @@ export const ROUTES: Route[] = [
     render: () => <Features />,
   },
   {
+    updated: '2026-12-22',
+    path: '/about', kind: 'page', image: '/og-about.jpg',
+    imageAlt: 'A lit window in an apartment building at night, with someone working at a laptop inside.',
+    title: 'About Sniffdog',
+    description: 'Sniffdog is built by a small team working on one problem: making production fixes something you can test before you trust them.',
+    render: () => <About />,
+  },
+  {
+    updated: '2026-12-22',
+    path: '/bloodhound', kind: 'page', image: '/og-bloodhound.png',
+    title: 'bloodhound, a model for Kubernetes operations | Sniffdog',
+    description: 'bloodhound is Sniffdog’s own model for Kubernetes operations, now in training. Read its model card: intended use, evaluation criteria, safeguards and limitations.',
+    render: () => <Bloodhound />,
+  },
+  {
     updated: '2026-12-18',
     path: '/vision', kind: 'page',
     title: 'Sniffdog vision and roadmap',
@@ -109,10 +135,10 @@ export const ROUTES: Route[] = [
     render: () => <OutageLog />,
   },
   {
-    updated: '2026-12-20',
+    updated: '2026-12-22',
     path: '/guides', kind: 'guide', crumb: 'Guides',
     title: 'Kubernetes guides: OOMKilled, rollbacks, AI SRE agents',
-    description: 'Fix OOMKilled and CrashLoopBackOff, roll back a deployment, verify that a fix worked, and run AI agents on Kubernetes safely.',
+    description: 'Fix OOMKilled, CrashLoopBackOff, ImagePullBackOff, Pending pods and failing readiness probes, roll back a deployment, and run AI agents on Kubernetes safely.',
     render: () => <GuidesHome />,
   },
   {
@@ -151,11 +177,32 @@ export const ROUTES: Route[] = [
     render: (p) => <KubernetesRollback path={p} />,
   },
   {
-    updated: '2026-12-20',
+    updated: '2026-12-22',
     path: '/guides/crashloopbackoff', kind: 'guide', crumb: 'CrashLoopBackOff',
     title: 'CrashLoopBackOff in Kubernetes: how to find the cause',
     description: 'CrashLoopBackOff means a container keeps exiting. Find the cause with previous logs, exit codes and events, and fix the common ones.',
     render: (p) => <CrashLoopBackOff path={p} />,
+  },
+  {
+    updated: '2026-12-22',
+    path: '/guides/imagepullbackoff', kind: 'guide', crumb: 'ImagePullBackOff',
+    title: 'ImagePullBackOff in Kubernetes: causes and fixes',
+    description: 'What ImagePullBackOff and ErrImagePull mean, how to read the pull error, and how to fix a wrong tag, a missing pull secret, a rate limit or a registry the node cannot reach.',
+    render: (p) => <ImagePullBackOff path={p} />,
+  },
+  {
+    updated: '2026-12-22',
+    path: '/guides/pod-pending', kind: 'guide', crumb: 'Pod stuck in Pending',
+    title: 'Kubernetes pod stuck in Pending: how to find out why',
+    description: 'Read the FailedScheduling message, see why a pod is Pending with “Insufficient cpu” on idle nodes, and fix taints, node selectors and unbound volumes.',
+    render: (p) => <PodPending path={p} />,
+  },
+  {
+    updated: '2026-12-22',
+    path: '/guides/readiness-probe-failed', kind: 'guide', crumb: 'Readiness probe failed',
+    title: 'Readiness probe failed: why a running pod gets no traffic',
+    description: 'What connection refused, 404, 503 and timeout mean in a failed readiness probe, how to test it yourself, and why the pod is running but not ready.',
+    render: (p) => <ReadinessProbe path={p} />,
   },
   {
     updated: '2026-12-18',

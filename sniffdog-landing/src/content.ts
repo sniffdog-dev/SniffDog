@@ -1,7 +1,7 @@
 /** Copy shared by the pages and the pre-render step (which turns the FAQ into structured data). */
 
 export const SITE = 'https://sniffdog.dev';
-export const VERSION = '0.2.4';
+export const VERSION = '0.4.0';
 export const PLUGIN_REPO = 'https://github.com/sniffdog-dev/sniffdog_plugin';
 export const SOURCE_REPO = 'https://github.com/sniffdog-dev/SniffDog';
 
@@ -255,6 +255,21 @@ export const GUIDES: Array<{ path: string; title: string; summary: string }> = [
     path: '/guides/crashloopbackoff',
     title: 'CrashLoopBackOff: how to find the cause',
     summary: 'The commands to run, what the exit code tells you, and the common causes.',
+  },
+  {
+    path: '/guides/imagepullbackoff',
+    title: 'ImagePullBackOff: why the image does not pull',
+    summary: 'What each pull error means, and how to fix a wrong tag, a missing secret or a registry out of reach.',
+  },
+  {
+    path: '/guides/pod-pending',
+    title: 'Pod stuck in Pending: how to find out why',
+    summary: 'How to read the scheduler’s message, and why a pod can wait while the nodes look idle.',
+  },
+  {
+    path: '/guides/readiness-probe-failed',
+    title: 'Readiness probe failed: why a running pod gets no traffic',
+    summary: 'What the probe’s message means, and how to test the health check yourself.',
   },
   {
     path: '/guides/kubernetes-rollback',

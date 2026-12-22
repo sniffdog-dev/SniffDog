@@ -11,7 +11,7 @@ export function render(path: string): string {
 
 /** Every page with what goes into its <head>. */
 export function routes() {
-  return ROUTES.map(({ path, title, description, kind, crumb, updated }) => ({ path, title, description, kind, crumb, updated }));
+  return ROUTES.map(({ path, title, description, kind, crumb, updated, image, imageAlt }) => ({ path, title, description, kind, crumb, updated, image, imageAlt }));
 }
 
 export function site() {

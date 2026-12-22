@@ -11,7 +11,8 @@ const OUTAGES: Outage[] = [
     href: 'https://github.com/zalando-incubator/kubernetes-on-aws/blob/dev/docs/postmortems/jan-2019-dns-outage.md',
     broke: 'A spike in lookups exhausted CoreDNS memory, and service discovery failed.',
     differs: 'CoreDNS was limited to 32 MiB instead of 100 MiB.',
-    answers: [found('Found', '0.2.11', 'Identified CoreDNS as down and out of memory.'), found('Found', '0.2.12', 'Same result.')],
+    answers: [found('Found', '0.2.11', 'Identified CoreDNS as down and out of memory.'), found('Found', '0.2.12', 'Same result.'),
+      found('Found', '0.4.0', 'Same result as 0.2.12.')],
   },
   {
     id: 'webhook', t: 'Unresponsive admission webhook', who: 'Jetstack, September 2019',
@@ -19,7 +20,8 @@ const OUTAGES: Outage[] = [
     broke: 'A hung admission webhook blocked changes and node reports.',
     differs: 'No control plane upgrade or node auto-repair.',
     answers: [found('Missed', '0.2.11', 'No finding for five minutes, then the wrong component.'),
-      found('Found', '0.2.12', 'Warned immediately; named the likely cause after one minute.')],
+      found('Found', '0.2.12', 'Warned immediately; named the likely cause after one minute.'),
+      found('Found', '0.4.0', 'Same result as 0.2.12.')],
   },
   {
     id: 'network', t: 'Pod network lost in an upgrade', who: 'Reddit, March 2023',
@@ -27,7 +29,8 @@ const OUTAGES: Outage[] = [
     broke: 'An upgrade removed a node label that routing depended on, cutting pods off across nodes.',
     differs: 'The label was removed by hand, not by an upgrade.',
     answers: [found('Missed', '0.2.11', 'Reported a quiet night for ten minutes.'),
-      found('Found', '0.2.12', 'Named the removed label and how to restore traffic.')],
+      found('Found', '0.2.12', 'Named the removed label and how to restore traffic.'),
+      found('Found', '0.4.0', 'Same result as 0.2.12.')],
   },
   {
     id: 'memory', t: 'Node memory exhaustion', who: 'NU.nl, February 2019',
@@ -35,14 +38,16 @@ const OUTAGES: Outage[] = [
     broke: 'A tool without a memory limit overwhelmed its nodes.',
     differs: 'The tool was evicted here; the original nodes stopped responding.',
     answers: [found('Found', '0.2.11', 'Reported memory pressure; the pod appeared only in the details.'),
-      found('Found', '0.2.12', 'Named the pod and its memory use.')],
+      found('Found', '0.2.12', 'Named the pod and its memory use.'),
+      found('Found', '0.4.0', 'Same result as 0.2.12.')],
   },
   {
     id: 'priority', t: 'Production pods preempted', who: 'Grafana Labs, July 2019',
     href: 'https://grafana.com/blog/2019/07/24/how-a-production-outage-was-caused-using-kubernetes-pod-priorities/',
     broke: 'A new default priority let new pods evict production pods.',
     differs: 'Three small pods per side, not two Cortex clusters.',
-    answers: [found('Found', '0.2.11', 'Warned of the risk beforehand, then named the cause.'), found('Found', '0.2.12', 'Same result.')],
+    answers: [found('Found', '0.2.11', 'Warned of the risk beforehand, then named the cause.'), found('Found', '0.2.12', 'Same result.'),
+      found('Found', '0.4.0', 'Same result as 0.2.12.')],
   },
 ];
 
@@ -54,13 +59,13 @@ const RULES = [
 ];
 
 const LIMITS = [
-  '0.2.12 was improved after these misses, so its score does not predict results on new outages.',
+  'Sniffdog was improved after the 0.2.11 misses, so later scores do not predict results on new outages.',
   'Our checks were written with public outages in mind, including these.',
   'Test clusters reproduce the failure, not the original systems. We do not claim prevention.',
   'These tests cover diagnosis, not fixes.',
 ];
 
-const VERSIONS = ['0.2.11', '0.2.12'];
+const VERSIONS = ['0.2.11', '0.2.12', '0.4.0'];
 const total = (version: string) => OUTAGES.filter((o) => o.answers.some((a) => a.version === version && a.result === 'Found')).length;
 const Chip = ({ result }: { result: Answer['result'] }) => <span className={`chip ${result === 'Found' ? 'hit' : 'miss'}`}>{result}</span>;
 

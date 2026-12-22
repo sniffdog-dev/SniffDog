@@ -3,6 +3,7 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { markdownPath, writeForAgents } from './agents.mjs';
 
 const { render, routes, site } = await import(pathToFileURL(resolve('dist-ssr/entry-server.js')).href);
 const { url: SITE, version, pluginRepo, sourceRepo, faq, pricingFaq } = site();
@@ -53,6 +54,10 @@ function structuredData(route) {
       mainEntity: pricingFaq.map((f) => ({ '@type': 'Question', name: f.q, acceptedAnswer: { '@type': 'Answer', text: f.a } })),
     })];
   }
+  if (['/outages', '/outages/log', '/bloodhound', '/vision'].includes(route.path)) {
+    return [ld({ '@type': 'WebPage', name: route.title, description: route.description, url, dateModified: route.updated, inLanguage: 'en',
+      isPartOf: { '@id': `${SITE}/#website` }, publisher: ORG_REF, about: { '@id': `${SITE}/#app` } })];
+  }
   if (route.kind !== 'doc' && route.kind !== 'guide') return [];
   const section = route.kind === 'guide' ? { name: 'Guides', item: `${SITE}/guides` } : { name: 'Docs', item: `${SITE}/docs` };
   const crumbs = [{ name: 'Home', item: `${SITE}/` }, section];
@@ -93,12 +98,15 @@ function page(route) {
     .replace(/(<meta name="twitter:title" content=")[^"]*"/, `$1${t}"`)
     .replace(/(<meta name="twitter:description" content=")[^"]*"/, `$1${d}"`)
     .replace(/(<meta property="og:type" content=")[^"]*"/, `$1${route.kind === 'doc' || route.kind === 'guide' ? 'article' : 'website'}"`);
+  if (route.image) html = html.replaceAll(`${SITE}/og.png`, `${SITE}${route.image}`);
+  if (route.imageAlt) html = html.replace(/(<meta (?:property="og|name="twitter):image:alt" content=")[^"]*"/g, `$1${attr(route.imageAlt)}"`);
   if (route.kind === 'error') {
     html = html.replace(/(<meta name="robots" content=")[^"]*"/, '$1noindex"').replace(/\s*<link rel="canonical"[^>]*>/, '');
   }
   if (!html.includes('<div id="root"></div>')) throw new Error('index.html has no empty #root to fill');
   html = html.replace('<div id="root"></div>',
     `<div id="root" data-path="${attr(route.path)}">${render(route.path)}</div>`);
+  if (route.kind !== 'error') html = html.replace('</head>', `    <link rel="alternate" type="text/markdown" href="${SITE}${markdownPath(route.path)}" />\n  </head>`);
   const data = structuredData(route);
   if (data.length) html = html.replace('</head>', `    ${data.join('\n    ')}\n  </head>`);
   return html;
@@ -124,5 +132,6 @@ ${indexed.map((r) => `  <url>
   </url>`).join('\n')}
 </urlset>
 `);
+writeForAgents(indexed, { site: SITE, version });
 rmSync(resolve('dist-ssr'), { recursive: true, force: true });
 console.log(`prerendered ${written.length} pages and sitemap.xml (${indexed.length} URLs)\n  ${written.join('\n  ')}`);

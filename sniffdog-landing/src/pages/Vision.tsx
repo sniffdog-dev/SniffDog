@@ -92,6 +92,7 @@ export function Vision() {
           bloodhound is our own model, built for operations work. It is in training now. When it is ready, we will
           share what it can do.
         </p>
+        <p className="after"><a className="link" href="/bloodhound">Read the model card</a></p>
       </section>
 
       <section className="frame block cta" aria-labelledby="vision-cta">

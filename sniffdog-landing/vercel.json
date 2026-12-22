@@ -33,15 +33,91 @@
           "value": "text/plain; charset=utf-8"
         }
       ]
+    },
+    {
+      "source": "/(.*)\\.md",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "text/markdown; charset=utf-8"
+        },
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex"
+        },
+        {
+          "key": "Access-Control-Allow-Origin",
+          "value": "*"
+        }
+      ]
+    },
+    {
+      "source": "/(llms|llms-full).txt",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "text/plain; charset=utf-8"
+        }
+      ]
+    },
+    {
+      "source": "/.well-known/agent-skills/index.json",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "application/json; charset=utf-8"
+        },
+        {
+          "key": "Access-Control-Allow-Origin",
+          "value": "*"
+        }
+      ]
+    },
+    {
+      "source": "/",
+      "headers": [
+        {
+          "key": "Link",
+          "value": "</llms.txt>; rel=\"describedby\"; type=\"text/plain\", </index.md>; rel=\"alternate\"; type=\"text/markdown\""
+        },
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
     }
   ],
   "redirects": [
-    {"source": "/security", "destination": "/features#security", "permanent": false},
-    {"source": "/docs/security", "destination": "/features#security", "permanent": false},
-    {"source": "/how-it-works", "destination": "/#how", "permanent": false},
-    {"source": "/docs/how-it-works", "destination": "/docs/verification", "permanent": false},
-    {"source": "/faq", "destination": "/features#faq", "permanent": false},
-    {"source": "/changelog", "destination": "https://github.com/sniffdog-dev/SniffDog/releases", "permanent": false},
+    {
+      "source": "/security",
+      "destination": "/features#security",
+      "permanent": false
+    },
+    {
+      "source": "/docs/security",
+      "destination": "/features#security",
+      "permanent": false
+    },
+    {
+      "source": "/how-it-works",
+      "destination": "/#how",
+      "permanent": false
+    },
+    {
+      "source": "/docs/how-it-works",
+      "destination": "/docs/verification",
+      "permanent": false
+    },
+    {
+      "source": "/faq",
+      "destination": "/features#faq",
+      "permanent": false
+    },
+    {
+      "source": "/changelog",
+      "destination": "https://github.com/sniffdog-dev/SniffDog/releases",
+      "permanent": false
+    },
     {
       "source": "/source",
       "destination": "https://github.com/sniffdog-dev/SniffDog",
@@ -68,6 +144,30 @@
       ],
       "destination": "https://sniffdog.dev/:path+",
       "permanent": true
+    },
+    {
+      "source": "/",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "(.*)text/markdown(.*)"
+        }
+      ],
+      "destination": "/index.md",
+      "permanent": false
+    },
+    {
+      "source": "/:page((?!assets/|demo/|\\.well-known/)[^.]+)",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "(.*)text/markdown(.*)"
+        }
+      ],
+      "destination": "/:page.md",
+      "permanent": false
     }
   ]
 }

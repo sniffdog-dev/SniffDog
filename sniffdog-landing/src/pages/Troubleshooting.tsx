@@ -178,13 +178,196 @@ kubectl get events -n shop --sort-by=.lastTimestamp`} />
         </ul>
         <p>
           A ConfigMap or Secret that does not exist usually shows as <code>CreateContainerConfigError</code> instead,
-          because the container never starts.
+          because the container never starts. A pod that never gets that far is a different problem: see{' '}
+          <a href="/guides/imagepullbackoff">ImagePullBackOff</a> and <a href="/guides/pod-pending">pods stuck in Pending</a>.
         </p>
       </section>
       <section>
         <H id="release">If it began with a deploy</H>
         <p>
           <a href="/guides/kubernetes-rollback">Roll back first</a>, then find the cause without the pressure.
+        </p>
+        {SNIFFDOG}
+      </section>
+    </Article>
+  );
+}
+
+export function ImagePullBackOff({ path }: { path: string }) {
+  return (
+    <Article path={path} title="ImagePullBackOff: why the image does not pull"
+      lead="ImagePullBackOff means Kubernetes could not download a container image and is waiting before it tries again. The reason is in the pod’s events, usually in one line.">
+      <section>
+        <H id="message">Read the message first</H>
+        <Code label="Terminal" code={`kubectl describe pod <pod> -n shop       # look for "Failed to pull image"
+kubectl get events -n shop --field-selector involvedObject.name=<pod>`} />
+        <p>
+          <code>ErrImagePull</code> and <code>ImagePullBackOff</code> are the same problem at two moments. The first is a
+          pull that just failed. The second is the wait before the next try, which grows to at most five minutes.
+        </p>
+      </section>
+      <section>
+        <H id="meanings">What the message means</H>
+        <ul>
+          <li><strong><code>manifest unknown</code> or <code>not found</code>:</strong> the registry has no such tag or repository. Look for a typo, or a build that never pushed its image.</li>
+          <li><strong><code>unauthorized</code>, <code>denied</code> or <code>no basic auth credentials</code>:</strong> the registry wants a login. Many registries also answer this way when the repository does not exist, so check the name too.</li>
+          <li><strong><code>toomanyrequests</code> or <code>429</code>:</strong> you reached the registry’s pull limit. Log in to it, or pull through a mirror.</li>
+          <li><strong><code>no match for platform in manifest</code>:</strong> the image was not built for the node’s processor, for example an Arm image on an x86 node.</li>
+          <li><strong><code>no such host</code>, <code>i/o timeout</code> or <code>x509</code>:</strong> the node cannot reach the registry, or does not trust its certificate. The image is fine. Look at DNS, the proxy, the firewall and the registry’s certificate.</li>
+          <li><strong>The status is <code>InvalidImageName</code>:</strong> the image reference itself is malformed.</li>
+        </ul>
+        <p>Check the exact reference that the Deployment uses, and whether it exists:</p>
+        <Code label="Terminal" code={String.raw`kubectl get deployment checkout -n shop -o jsonpath='{range .spec.template.spec.containers[*]}{.name}{"  "}{.image}{"\n"}{end}'
+docker manifest inspect <image>`} />
+      </section>
+      <section>
+        <H id="credentials">If it needs credentials</H>
+        <p>
+          The pull secret must be in the same namespace as the pod, and the pod or its service account must name it. A
+          secret in <code>default</code> does not help a pod in <code>shop</code>.
+        </p>
+        <Code label="Terminal" code={String.raw`kubectl get pod <pod> -n shop -o jsonpath='{.spec.imagePullSecrets}'
+kubectl create secret docker-registry regcred -n shop \
+  --docker-server=<registry> --docker-username=<user> --docker-password=<token>
+kubectl patch serviceaccount default -n shop -p '{"imagePullSecrets":[{"name":"regcred"}]}'`} />
+        <p>
+          Use a read-only token rather than your own password, because the command stays in your shell history. Only pods
+          created after the change use the secret. For the cloud’s own registry on EKS, GKE and AKS, the nodes usually log
+          in with a cloud identity instead: check its permission to read the registry.
+        </p>
+      </section>
+      <section>
+        <H id="some-nodes">If it fails on some nodes only</H>
+        <p>
+          A node that already has the image can start the pod without the registry, unless the pull policy is{' '}
+          <code>Always</code>. So a broken login or a deleted tag can stay hidden for weeks, until a pod lands on a new
+          node. Treat it as broken everywhere.
+        </p>
+      </section>
+      <section>
+        <H id="after">After the fix</H>
+        <p>
+          Kubernetes tries again on its own, but the wait can be several minutes. Deleting the stuck pod makes its
+          Deployment create a new one at once. If this began with a deploy, the pods of the previous version are usually
+          still serving, and <a href="/guides/kubernetes-rollback">a rollback</a> removes the stuck ones.
+        </p>
+        {SNIFFDOG}
+      </section>
+    </Article>
+  );
+}
+
+export function PodPending({ path }: { path: string }) {
+  return (
+    <Article path={path} title="Pod stuck in Pending: how to find out why"
+      lead="A pod stays Pending when Kubernetes has not found a node for it, or when the node is still preparing it. The scheduler writes down the reason for every node.">
+      <section>
+        <H id="message">Ask the scheduler</H>
+        <Code label="Terminal" code={`kubectl describe pod <pod> -n shop       # read the last FailedScheduling event
+kubectl get events -n shop --field-selector reason=FailedScheduling`} />
+        <p>The message counts the nodes by the reason each one was refused. A node short of both CPU and memory is counted twice.</p>
+        <Code label="Example" code={"0/5 nodes are available: 1 node(s) didn't match Pod's node affinity/selector,\n1 node(s) had untolerated taint(s), 3 Insufficient cpu."} />
+        <p>
+          You need one node that passes every check. Here three nodes would do if they had more CPU to give, so that is the
+          problem to solve.
+        </p>
+      </section>
+      <section>
+        <H id="meanings">What each reason means</H>
+        <ul>
+          <li><strong><code>Insufficient cpu</code> or <code>Insufficient memory</code>:</strong> what is left on the node is smaller than the pod’s request.</li>
+          <li><strong><code>untolerated taint</code>:</strong> the node is reserved, or has a problem such as disk pressure. Add a toleration only if the pod belongs there.</li>
+          <li><strong><code>{"didn't match Pod's node affinity/selector"}</code>:</strong> no node has the label that the pod asks for. Compare it with <code>kubectl get nodes --show-labels</code>.</li>
+          <li><strong><code>{"didn't match pod anti-affinity rules"}</code>:</strong> a rule keeps replicas apart, and there are more replicas than places to put them.</li>
+          <li><strong><code>unbound immediate PersistentVolumeClaims</code>:</strong> the pod waits for a volume. See below.</li>
+          <li><strong><code>were unschedulable</code>:</strong> the node is cordoned, often left over from maintenance. <code>kubectl uncordon</code> opens it again.</li>
+          <li><strong><code>Too many pods</code>:</strong> the node is at its pod limit, whatever its CPU and memory.</li>
+        </ul>
+      </section>
+      <section>
+        <H id="requests">Insufficient CPU while the nodes look idle</H>
+        <p>
+          The scheduler counts requests, not use. A node at 10% CPU is full once the requests on it add up to what it can
+          give out. Compare the two:
+        </p>
+        <Code label="Terminal" code={`kubectl describe node <node>       # "Allocated resources" is what is requested
+kubectl top node                   # what is really used (needs metrics-server)`} />
+        <p>
+          If the requests are far above real use, lower them where you have measured the peak. If they are right, add a
+          node. With a cluster autoscaler, look for a <code>NotTriggerScaleUp</code> event on the pod: it says why no node
+          was added.
+        </p>
+      </section>
+      <section>
+        <H id="volumes">Waiting for a volume</H>
+        <Code label="Terminal" code={`kubectl get pvc -n shop
+kubectl describe pvc <claim> -n shop`} />
+        <p>
+          Common causes are a storage class that does not exist, no default storage class, or a volume in a zone where the
+          pod may not run. A claim whose class uses <code>WaitForFirstConsumer</code> stays Pending until the pod has a node.
+          That is normal, so look for another reason first.
+        </p>
+      </section>
+      <section>
+        <H id="other">No scheduling event?</H>
+        <ul>
+          <li><strong>The pod already has a node:</strong> see <code>kubectl get pod -o wide</code>. It is past the scheduler, and waits for an image, a volume or a Secret. <a href="/guides/imagepullbackoff">ImagePullBackOff</a> is the usual one.</li>
+          <li><strong>There is no pod at all:</strong> look at the ReplicaSet with <code>kubectl describe rs</code>. A quota or an admission policy can refuse a pod before it exists.</li>
+          <li><strong>Nothing is written anywhere:</strong> check that the scheduler runs, and that <code>schedulerName</code> in the pod is right.</li>
+        </ul>
+        {SNIFFDOG}
+      </section>
+    </Article>
+  );
+}
+
+export function ReadinessProbe({ path }: { path: string }) {
+  return (
+    <Article path={path} title="Readiness probe failed: why a running pod gets no traffic"
+      lead="A pod can be Running and still show 0/1 ready. Its readiness probe fails, so Services stop sending it traffic. Kubernetes does not restart it for that.">
+      <section>
+        <H id="message">Read what the probe got</H>
+        <Code label="Terminal" code={String.raw`kubectl describe pod <pod> -n shop       # "Readiness probe failed: ..." under Events
+kubectl get pod <pod> -n shop -o jsonpath='{.spec.containers[*].readinessProbe}'`} />
+        <ul>
+          <li><strong><code>connection refused</code>:</strong> nothing listens on that port. The app is still starting, uses another port, or listens on <code>127.0.0.1</code> only.</li>
+          <li><strong><code>statuscode: 404</code>:</strong> the app answers, but not on that path.</li>
+          <li><strong><code>statuscode: 401</code> or <code>403</code>:</strong> the health path asks for a login.</li>
+          <li><strong><code>statuscode: 500</code> or <code>503</code>:</strong> the app says it is not ready. Its own logs say why, often a dependency that it cannot reach.</li>
+          <li><strong><code>context deadline exceeded</code> or <code>Client.Timeout</code>:</strong> the answer took longer than <code>timeoutSeconds</code>, which is 1 second unless you set it.</li>
+        </ul>
+        <p>
+          Any status from 200 to 399 counts as ready. Unless you change it, a pod is taken out of service after three failed
+          probes in a row, ten seconds apart.
+        </p>
+      </section>
+      <section>
+        <H id="try">Try it yourself</H>
+        <Code label="Terminal" code={`kubectl port-forward pod/<pod> 8080:8080 -n shop
+curl -i http://localhost:8080/ready`} />
+        <p>
+          If this works while the probe gets <code>connection refused</code>, the app probably listens on{' '}
+          <code>127.0.0.1</code> only. A port-forward reaches that address, but the probe calls the pod’s own IP. Make the
+          app listen on <code>0.0.0.0</code>.
+        </p>
+      </section>
+      <section>
+        <H id="now-and-then">If it fails now and then</H>
+        <ul>
+          <li><strong>The health check is slow under load.</strong> Look at CPU throttling and at the check’s own response time before you raise <code>timeoutSeconds</code>.</li>
+          <li><strong>The check calls a shared dependency.</strong> When the database is slow, every pod becomes unready at the same moment, and a slow service turns into an outage. Check only what this pod needs to answer a request.</li>
+          <li><strong>The app starts slowly.</strong> Use a <code>startupProbe</code>, so that the other probes wait until it is up.</li>
+        </ul>
+      </section>
+      <section>
+        <H id="traffic">See who gets traffic</H>
+        <Code label="Terminal" code={`kubectl get endpointslices -n shop -l kubernetes.io/service-name=checkout
+kubectl rollout status deployment/checkout -n shop`} />
+        <p>
+          A Service with no ready pod has nowhere to send its callers. With the default rollout strategy, a new version that
+          never becomes ready stops the rollout while most of the old pods keep serving, so <a href="/guides/kubernetes-rollback">roll back</a> if you need time.
+          If the pods restart as well, the liveness probe or the app itself is the cause: see{' '}
+          <a href="/guides/crashloopbackoff">CrashLoopBackOff</a>.
         </p>
         {SNIFFDOG}
       </section>

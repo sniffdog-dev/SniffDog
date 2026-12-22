@@ -73,7 +73,9 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
           </nav>
           <nav aria-label="Company" className="foot-col">
             <h2>Company</h2>
+            <a href="/about">About</a>
             <a href="/vision">Vision and roadmap</a>
+            <a href="/bloodhound">bloodhound</a>
             <a href="/terms">Terms</a>
             <a href="/privacy">Privacy</a>
             <a href="/refunds">Refunds</a>
@@ -92,7 +94,7 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
 /** A docs page: the section list beside the article, and where you are above it. */
 const DOCS_NAV: Array<{ group: string; pages: Array<[string, string]> }> = [
   { group: 'Get started', pages: [['/docs', 'Overview'], ['/docs/install', 'Install and first run']] },
-  { group: 'Integrations', pages: [['/docs/claude-code', 'Claude Code'], ['/docs/mcp', 'Cursor, VS Code, Codex and more']] },
+  { group: 'Integrations', pages: [['/docs/claude-code', 'Claude Code'], ['/docs/mcp', 'Cursor, VS Code, Codex and more'], ['/docs/agents', 'For AI agents']] },
   { group: 'Concepts', pages: [['/docs/verification', 'How verification works'], ['/docs/memory', 'Memory']] },
   { group: 'Reference', pages: [['/docs/cli', 'CLI reference']] },
 ];

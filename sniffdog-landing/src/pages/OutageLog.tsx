@@ -23,6 +23,8 @@ const ATTEMPTS: Attempt[] = [
       { version: '0.2.11', results: ['Found', 'Missed', 'Missed', 'Found', 'Found'] },
       { version: '0.2.12', results: ['Found', 'Found', 'Found', 'Found', 'Found'] },
     ] },
+  { t: 'Rerun on 0.4.0', note: '22 December 2026. Same tests and criteria.',
+    rows: [{ version: '0.4.0', results: ['Found', 'Found', 'Found', 'Found', 'Found'] }] },
 ];
 
 const tone = (r: Result) => (r === 'Found' ? 'hit' : r === 'Missed' || r === 'Warned only' ? 'miss' : 'other');
@@ -33,7 +35,7 @@ export function OutageLog() {
       <section className="frame hero compact">
         <h1>Test history</h1>
         <p className="lead">
-          All test runs on 19 December 2026, including misses.
+          All test runs, including misses. Runs 1 to 6 took place on 19 December 2026.
         </p>
       </section>
 

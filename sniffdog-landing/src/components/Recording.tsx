@@ -1,7 +1,8 @@
 /**
  * The hero: a recorded session of the released program on a test cluster (.github/workflows/first-run.yml, paths=show).
  * Nothing in it is drawn for the site. It plays by itself, without sound, unless the visitor prefers less motion; the
- * controls pause it either way. Phones don't show it: its text is too small to read there.
+ * controls pause it either way. On a phone its text is too small to read, so a few of its own lines are set as text
+ * instead, with a link to the video.
  */
 
 import { useEffect, useRef } from 'react';
@@ -16,6 +17,15 @@ const RECORDING = {
   caption: 'A real run on a test cluster, recorded by our CI: Sniffdog finds a service that keeps running out of memory, proposes a smaller cache, tests it on a copy next to an unchanged copy, and ships it after approval. Memory use fell 67.7% (95% interval 65.9% to 69.5%). A script presses the keys, and long waits are sped up.',
 };
 
+// word for word from the recording, for phones
+const LINES = {
+  found: '2 of 2 pods of Deployment shop/checkout run out of memory and restart since this version appeared 3 min ago',
+  before: 'CACHE_MB: 420',
+  after: 'CACHE_MB: 128',
+  proven: 'memory use fell 67.7% against an unchanged copy (95% interval 65.9% to 69.5%). Your deployment is not changed yet.',
+  shipped: 'applying it to the deployment now',
+};
+
 export function Recording() {
   const video = useRef<HTMLVideoElement>(null);
   useEffect(() => {
@@ -26,9 +36,19 @@ export function Recording() {
     <figure className="recording">
       <video ref={video} src={`/demo/sniffdog.mp4#t=${RECORDING.opensAt}`} poster="/demo/sniffdog.png" width={RECORDING.width} height={RECORDING.height}
         muted loop playsInline controls preload="metadata" aria-label={RECORDING.label} />
+      <div className="console recording-lines">
+        <div className="console-head"><span>From the recording</span></div>
+        <dl>
+          <dt>found</dt><dd className="warn">{LINES.found}</dd>
+          <dt>change</dt><dd><del>- {LINES.before}</del><ins>+ {LINES.after}</ins></dd>
+          <dt>tested</dt><dd><b>Proven:</b> {LINES.proven}</dd>
+          <dt>shipped</dt><dd><b>approved:</b> {LINES.shipped}</dd>
+        </dl>
+      </div>
       <figcaption>
         {RECORDING.caption}{' '}
         <a className="link" href={`${SOURCE_REPO}/blob/main/.github/workflows/first-run.yml`}>Rerun it yourself</a>
+        <a className="link recording-watch" href="/demo/sniffdog.mp4">Watch the video</a>
       </figcaption>
     </figure>
   );
