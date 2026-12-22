@@ -89,6 +89,11 @@
   ],
   "redirects": [
     {
+      "source": "/connect",
+      "destination": "/",
+      "permanent": true
+    },
+    {
       "source": "/security",
       "destination": "/features#security",
       "permanent": false
