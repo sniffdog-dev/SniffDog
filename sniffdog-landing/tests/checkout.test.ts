@@ -1,7 +1,7 @@
 // Run: node --experimental-strip-types --test tests/checkout.test.ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkoutOptions } from '../src/checkout.ts';
+import { checkoutOptions, hasTeam } from '../src/checkout.ts';
 
 test('a trial link with a founding code keeps both the team and the code', () => {
   const team = `t_abcdefgh23.${'a'.repeat(32)}`; // the signed form, as a trial's link carries it
@@ -34,4 +34,9 @@ test('a malformed team is ignored but the code still applies', () => {
 test('the founding code only rides along with the monthly plan it was made for', () => {
   assert.equal(checkoutOptions('?code=FOUNDING', 'pri_year', { monthly: false }).discountCode, undefined);
   assert.equal(checkoutOptions('?code=FOUNDING', 'pri_month', { monthly: true }).discountCode, 'FOUNDING');
+});
+
+test('only the signed link of a team counts as keeping that team', () => {
+  assert.equal(hasTeam(`?team=t_abcdefgh23.${'a'.repeat(32)}`), true);
+  for (const link of ['', '?team=t_abcdefgh23', '?team=<b>x</b>', '?code=FOUNDING']) assert.equal(hasTeam(link), false, link);
 });

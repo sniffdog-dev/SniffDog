@@ -6,6 +6,7 @@ export function NotFound() {
       <div className="actions">
         <a className="button" href="/">Go to the home page</a>
         <a className="link" href="/docs">Browse the docs</a>
+        <a className="link" href="/support">Get support</a>
       </div>
     </section>
   );

@@ -14,6 +14,8 @@ import { Vision } from './pages/Vision';
 import { Privacy } from './pages/Privacy';
 import { Terms } from './pages/Terms';
 import { Refunds } from './pages/Refunds';
+import { Status } from './pages/Status';
+import { Support } from './pages/Support';
 
 export type Route = {
   path: string;
@@ -231,6 +233,20 @@ export const ROUTES: Route[] = [
     title: 'Refund policy | Sniffdog',
     description: 'Team plan refunds: a free 14-day trial without a card, then a full refund within 14 days of your first payment, no questions.',
     render: () => <Refunds />,
+  },
+  {
+    updated: '2026-12-22',
+    path: '/support', kind: 'page',
+    title: 'Support | Sniffdog',
+    description: 'Get help with Sniffdog: something that does not work, your plan, card and invoices, cancelling, logins, your data, and reporting a security problem.',
+    render: () => <Support />,
+  },
+  {
+    updated: '2026-12-22',
+    path: '/status', kind: 'page',
+    title: 'Status | Sniffdog',
+    description: 'Whether the hosted Sniffdog Team service is working right now, checked every 5 minutes.',
+    render: () => <Status />,
   },
   {
     updated: '2026-11-26',

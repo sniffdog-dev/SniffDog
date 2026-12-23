@@ -10,6 +10,8 @@ export type CheckoutOptions = {
 };
 
 const TEAM = /^t_[a-z2-7]{10}\.[0-9a-f]{32}$/;
+/** Whether the person followed the link of a team they already have (its trial, or a plan that ended). */
+export const hasTeam = (search: string) => TEAM.test(new URLSearchParams(search).get('team') ?? '');
 const CODE = /^[A-Za-z0-9]{1,32}$/; // what Paddle accepts as a code
 
 // The discount codes we hand out are for the monthly plan (Paddle refuses them on another price).

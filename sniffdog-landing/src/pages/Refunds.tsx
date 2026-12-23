@@ -27,7 +27,8 @@ export function Refunds() {
         <section>
           <h2>After that</h2>
           <p>
-            You can cancel at any time. Your team keeps working until the end of the period you paid for, then becomes
+            You can cancel at any time: an admin runs <code>sniffdog team plan --open</code> and cancels on the billing page, or{' '}
+            <a href="/support#billing">writes to us</a>. Your team keeps working until the end of the period you paid for, then becomes
             read-only for 30 days so an admin can export everything, as the <a href="/terms#team-plan">terms</a>{' '}
             describe. Monthly payments after the first, and the rest of a yearly period after its first 14 days, are not
             refunded in part.

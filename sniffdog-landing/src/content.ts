@@ -93,6 +93,10 @@ export const PRICING_FAQ: Array<{ q: string; a: string }> = [
     a: 'No. Sniffdog never bills you automatically. Using a paid plan requires you to choose it.',
   },
   {
+    q: 'How do I cancel, change the card or get an invoice?',
+    a: 'An admin runs sniffdog team plan --open, which opens your billing page. After you cancel, the team keeps working until the end of the period you paid for.',
+  },
+  {
     q: 'What about the cost of the language model?',
     a: 'You use your own API key and pay your model provider directly. Sniffdog does not add a margin. Every answer shows its token usage and cost, and you can set a per-session budget with sniffdog setup --budget.',
   },

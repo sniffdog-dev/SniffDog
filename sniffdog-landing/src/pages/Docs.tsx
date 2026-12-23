@@ -587,8 +587,10 @@ export function CliDoc({ path }: Page) {
         <Table head={['Command', 'Description']} rows={[
           [<code>sniffdog</code>, 'Looks at your cluster, shows the most urgent problem, and takes your question. Reading needs no API key.'],
           [<code>sniffdog home</code>, 'The home screen: what died, changes on a timer, fixes, inbox, timeline and team.'],
+          [<code>sniffdog demo</code>, 'Shows a recorded incident: what broke, the fix, and what the test said. Needs no cluster and no model.'],
           [<code>sniffdog connect</code>, 'Finds the clusters, metrics and models this machine can reach, and connects the ones you choose.'],
           [<code>sniffdog brief [--since 7d]</code>, 'What died and why, changes on an undo timer, and what was changed. Read-only.'],
+          [<code>sniffdog bye [--until 07:30]</code>, 'Can I log off? Go, wait or not yet, with the reason and how far it could see. When you are back, sniffdog says whether it was right (needs Prometheus).'],
           [<code>sniffdog chat [--resume ID]</code>, 'The interactive agent. Investigation is read-only; changes require approval. Sessions can be resumed.'],
           [<code>sniffdog ask "QUESTION" [--json]</code>, 'Answers one question without a prompt. Any change is rejected and reported for later review.'],
           [<code>sniffdog setup</code>, 'Adds a model API key. Run it again to add a fallback. --check tests every key, --budget sets a session limit in USD.'],
@@ -651,14 +653,16 @@ export function CliDoc({ path }: Page) {
       </Section>
       <Section id="team" title="Teams">
         <p>
-          These commands work on the <a href="/pricing">Team plan</a>, with the Sniffdog Team add-on:{' '}
-          <code>sniffdog team install</code> downloads it from the same signed release as the CLI. Fixes still run on
+          These commands work on the <a href="/pricing">Team plan</a>. Your invite sets everything up: <code>sniffdog login</code>{' '}
+          installs the Sniffdog Team add-on first, from the same signed release as the CLI. Fixes still run on
           your machine, with your own cluster access; the team service stores and shares the records, with the environment
           values, commands and ConfigMap entries of a change encrypted by your team key.
         </p>
         <Table head={['Command', 'Description']} rows={[
-          [<code>sniffdog team install</code>, 'Installs the Sniffdog Team add-on (signed, matching your CLI version).'],
           [<code>sniffdog login sdi_...</code>, 'Joins your team with the invite you were sent. An invite from Sniffdog works once. logout returns to working alone.'],
+          [<code>sniffdog team open</code>, 'Opens your team in the browser: what needs someone, what was tested and what came of it. Read-only.'],
+          [<code>sniffdog team plan</code>, 'Your plan and the days left. --open goes to the page to subscribe, or to change the card, see invoices or cancel (admins).'],
+          [<code>sniffdog team install</code>, 'Installs the add-on again after an update of the CLI (signed, matching your version).'],
           [<code>sniffdog team add &lt;name&gt;</code>, 'Invites someone (admins). The invite carries the team key; send it privately.'],
           [<code>sniffdog team key</code>, 'Shows (--show) or sets (--set) the key your team’s change values are encrypted with.'],
           [<code>sniffdog review &lt;id&gt; --approve</code>, 'Approves and runs a fix a teammate proposed, with your own cluster access.'],

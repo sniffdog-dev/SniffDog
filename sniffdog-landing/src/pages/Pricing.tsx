@@ -1,5 +1,5 @@
 import { useState, useSyncExternalStore } from 'react';
-import { checkoutOptions, type CheckoutOptions } from '../checkout';
+import { checkoutOptions, hasTeam, type CheckoutOptions } from '../checkout';
 import { CHECKOUT_FROM, FOUNDING, PADDLE, PRICING_FAQ, TEAM_PRICE } from '../content';
 
 const INCLUDED = [
@@ -58,10 +58,17 @@ function useCheckoutOpen(): boolean {
   return useSyncExternalStore(noSubscription, () => paddleReady && Date.now() >= opensAt, () => false);
 }
 
-type PaddleJs = { Environment: { set(env: string): void }; Initialize(o: { token: string }): void;
+/** The same way: what the link says is only known in the browser, never in the prerendered page. */
+function useTeamLink(): boolean {
+  return useSyncExternalStore(noSubscription, () => hasTeam(window.location.search), () => false);
+}
+
+type PaddleJs = { Environment: { set(env: string): void };
+  Initialize(o: { token: string; eventCallback: (e: { name?: string }) => void }): void;
   Checkout: { open(o: CheckoutOptions): void } };
 
 let paddleLoading: Promise<PaddleJs> | null = null;
+let onPaid = () => {};
 function loadPaddle(): Promise<PaddleJs> {
   paddleLoading ??= new Promise((resolve, reject) => {
     const s = document.createElement('script');
@@ -70,7 +77,7 @@ function loadPaddle(): Promise<PaddleJs> {
     s.onload = () => {
       const p = (window as unknown as { Paddle: PaddleJs }).Paddle;
       if (PADDLE.environment === 'sandbox') p.Environment.set('sandbox');
-      p.Initialize({ token: PADDLE.clientToken });
+      p.Initialize({ token: PADDLE.clientToken, eventCallback: (e) => { if (e.name === 'checkout.completed') onPaid(); } });
       resolve(p);
     };
     s.onerror = () => { paddleLoading = null; reject(new Error('checkout could not load')); };
@@ -82,9 +89,12 @@ function loadPaddle(): Promise<PaddleJs> {
 function TeamCard() {
   const [yearly, setYearly] = useState(false);
   const [problem, setProblem] = useState('');
+  const [paid, setPaid] = useState(false);
   const checkoutReady = useCheckoutOpen();
+  const keeping = useTeamLink();
   const subscribe = () => {
     setProblem('');
+    onPaid = () => setPaid(true);
     loadPaddle()
       .then((p) => p.Checkout.open(checkoutOptions(window.location.search,
         yearly ? PADDLE.yearlyPriceId : PADDLE.monthlyPriceId, { monthly: !yearly })))
@@ -109,14 +119,30 @@ function TeamCard() {
         {TEAM_PRICE.people} people included, then ${TEAM_PRICE.extraPerson} a month per extra person. Put your whole team
         on one fix history.
       </p>
-      {checkoutReady && <button className="button" type="button" onClick={subscribe}>Subscribe</button>}
-      <TrialForm days={TEAM_PRICE.trialDays} />
+      {paid ? (
+        <p className="plan-note" role="status">
+          <strong>Thank you. Your payment went through.</strong>{' '}
+          {keeping ? 'Your team is on the Team plan within a minute, with everything it recorded.' : 'We are sending your team’s login to your email.'}{' '}
+          <a href="/support#billing">Card, invoices and cancelling</a>
+        </p>
+      ) : (
+        <>
+          {keeping && (
+            <p className="plan-note" role="status">
+              <strong>You are keeping your team.</strong> Everyone keeps their access, and everything your team recorded stays.
+              {!checkoutReady && ` Subscriptions open on ${opens}: this link works from then on.`}
+            </p>
+          )}
+          {checkoutReady && <button className="button" type="button" onClick={subscribe}>{keeping ? 'Subscribe with this team' : 'Subscribe'}</button>}
+          {!keeping && <TrialForm days={TEAM_PRICE.trialDays} />}
+        </>
+      )}
       {problem && <p className="plan-note" role="alert">{problem}</p>}
-      <p className="plan-note">
+      {!keeping && !paid && <p className="plan-note">
         {checkoutReady
           ? `Or start with a ${TEAM_PRICE.trialDays}-day free trial, no card required: we email you a link, and your team is ready when you open it.`
           : `${TEAM_PRICE.trialDays}-day free trial, no card required: we email you a link, and your team is ready when you open it. Subscriptions open on ${opens}.`}
-      </p>
+      </p>}
       <ul>
         {TEAM.map((i) => <li key={i}>{i}</li>)}
       </ul>

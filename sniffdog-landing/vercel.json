@@ -124,6 +124,26 @@
       "permanent": false
     },
     {
+      "source": "/contact",
+      "destination": "/support",
+      "permanent": false
+    },
+    {
+      "source": "/help",
+      "destination": "/support",
+      "permanent": false
+    },
+    {
+      "source": "/billing",
+      "destination": "/support#billing",
+      "permanent": false
+    },
+    {
+      "source": "/refund",
+      "destination": "/refunds",
+      "permanent": false
+    },
+    {
       "source": "/source",
       "destination": "https://github.com/sniffdog-dev/SniffDog",
       "permanent": false

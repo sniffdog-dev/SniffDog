@@ -74,6 +74,8 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
           <nav aria-label="Company" className="foot-col">
             <h2>Company</h2>
             <a href="/about">About</a>
+            <a href="/support">Support</a>
+            <a href="/status">Status</a>
             <a href="/vision">Vision and roadmap</a>
             <a href="/bloodhound">bloodhound</a>
             <a href="/terms">Terms</a>
