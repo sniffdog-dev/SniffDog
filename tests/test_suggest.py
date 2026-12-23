@@ -248,6 +248,7 @@ def kubectl(monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, stdout="deployment.apps/checkout\tshop\ndeployment.apps/cart\n:4\n", stderr="x")
 
     monkeypatch.setattr(suggest.subprocess, "run", run)
+    monkeypatch.setattr(suggest.shutil, "which", lambda name: f"/usr/bin/{name}")  # a machine may have none
     return ran
 
 
