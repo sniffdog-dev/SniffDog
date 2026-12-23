@@ -187,6 +187,36 @@ class _TeamGroup(TyperGroup):
             raise
 
 
+def _login(invite: str = typer.Argument("", help="the invite you were sent (sdi_...)")) -> None:
+    """Join a team: paste the invite you were sent. Sniffdog Team is installed first when it is not here yet."""
+    import importlib
+    import re
+
+    from . import addon_install
+    from .backends import CLIError
+
+    if invite and not re.fullmatch(r"sdi_[A-Za-z0-9_=-]{20,}", invite):  # nothing is downloaded for a line that was cut
+        click.echo("that is not a whole invite: copy the line again, from sniffdog login to its end", err=True)
+        raise typer.Exit(2)
+    if not invite:
+        click.echo("paste the invite you were sent: sniffdog login sdi_...  (no team yet? https://sniffdog.dev/pricing)", err=True)
+        raise typer.Exit(2)
+    click.echo("  installing Sniffdog Team (signed, from the same release as this Sniffdog)…")
+    try:
+        addon_install.install()
+        _loaded.clear()
+        importlib.invalidate_caches()
+        t = need()
+    except CLIError as e:
+        click.echo(f"error: {e}\nYour invite was not used: run the same line again once this is solved.", err=True)
+        raise typer.Exit(1) from None
+    try:
+        t.join(invite)
+    except ValueError as e:
+        click.echo(f"error: {e}", err=True)
+        raise typer.Exit(2) from None
+
+
 def register(app: typer.Typer) -> None:
     """Add the `team` group (with `install` always), and the add-on's commands or stand-ins that say how to get it."""
     from .addon_install import install_cmd
@@ -202,8 +232,8 @@ def register(app: typer.Typer) -> None:
             click.echo(NO_TEAM, err=True)
             raise typer.Exit(1)
 
-        for name, text in (("login", "Join a team (needs Sniffdog Team)."),
-                           ("logout", "Leave a team (needs Sniffdog Team)."),
+        app.command("login", rich_help_panel="Team")(_login)
+        for name, text in (("logout", "Leave a team (needs Sniffdog Team)."),
                            ("room", "Incident rooms for people and agents (needs Sniffdog Team).")):
             app.command(name, help=text, rich_help_panel="Team",
                         context_settings={"allow_extra_args": True, "ignore_unknown_options": True})(_stand_in)

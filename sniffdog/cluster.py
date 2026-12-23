@@ -65,6 +65,8 @@ def _explained(fn):
             if not lasting and getattr(exc, "status", None) is None:
                 raise  # not the cluster's doing: let the caller report it as it is
             problem, fix = kube.explain(exc, context=kube.current_context())
+            if getattr(exc, "status", None) == 404 and fn.__name__ == "describe":
+                problem, fix = self._elsewhere(*args, **kwargs) or (problem, fix)
             err = ToolProblem(problem, fix, lasting)
             if lasting:
                 self._down = (time.monotonic() + DOWN_SECONDS, err)
@@ -202,7 +204,46 @@ class ClusterReader:
                                                           for k, x in (v.get("hard") or {}).items()))
         else:
             return f"unsupported kind '{asked}': use {_LISTABLE}"
-        return _cap("\n".join(lines) or f"no {kind}s in {namespace}")
+        return _cap("\n".join(lines) or f"no {kind}s in {namespace}" + self._others(kind))
+
+    def _everywhere(self, kind: str, name: str = "") -> dict[str, list[str]]:
+        """Such objects by namespace, the cluster's own left out. Empty when that can't be read."""
+        try:
+            core, apps = self._clients()
+            read = {"deployment": getattr(apps, "list_deployment_for_all_namespaces", None),
+                    "pod": getattr(core, "list_pod_for_all_namespaces", None),
+                    "service": getattr(core, "list_service_for_all_namespaces", None)}.get(kind)
+            if read is None:
+                return {}
+            found = read(field_selector=f"metadata.name={name}") if name else read(limit=500)
+            out: dict[str, list[str]] = {}
+            for i in found.items:
+                if name in ("", i.metadata.name) and (name or not i.metadata.namespace.startswith("kube-")):
+                    out.setdefault(i.metadata.namespace, []).append(i.metadata.name)
+            return out
+        except Exception:  # noqa: BLE001 - only a hint: many accounts may read their own namespaces only
+            return {}
+
+    def _elsewhere(self, kind: str, name: str, namespace: str = "default") -> tuple[str, str] | None:
+        kind = _KINDS.get(kind.lower(), kind.lower())
+        where = sorted(ns for ns in self._everywhere(kind, name) if ns != namespace)
+        if not where and name != namespace and self._is_namespace(name):
+            return f"There is no {kind} {name} in {namespace}.", f"{name} is a namespace: list the {kind}s in it."
+        return (f"There is no {kind} {name} in {namespace}.",
+                f"It is in: {', '.join(where)}." if where else "Check the name and the namespace.")
+
+    def _is_namespace(self, name: str) -> bool:
+        try:
+            self._clients()[0].read_namespace(name)
+            return True
+        except Exception:  # noqa: BLE001 - only a hint
+            return False
+
+    def _others(self, kind: str) -> str:
+        """Where such objects are, with some of their names: a bare list of namespaces sends the reader to the wrong one."""
+        found = sorted(self._everywhere(kind).items(), key=lambda x: (-len(x[1]), x[0]))
+        said = [f"{ns} ({', '.join(sorted(names)[:6])}{', …' if len(names) > 6 else ''})" for ns, names in found[:10]]
+        return f"; there are some in: {', '.join(said)}" + (", …" if len(found) > 10 else "") if said else ""
 
     @_explained
     def describe(self, kind: str, name: str, namespace: str = "default") -> str:

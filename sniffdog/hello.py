@@ -93,7 +93,7 @@ def look(con) -> dict | None:
     """{"b", "context", "now"} of the current cluster, saying what is being read; None when there is none to read."""
     from backend.harness import kube
 
-    from . import brief_cli
+    from . import brief_cli, leaving
 
     now, context = time.time(), kube.current_context()
     where = f" [bold]{escape(context)}[/]" if context else " your cluster"
@@ -105,29 +105,34 @@ def look(con) -> dict | None:
                 status.update(f"{said}  [{GREEN}]{'━' * filled}[/][muted]{'━' * (BAR - filled)}[/]")
 
             clients = kit.kube(quiet=True)
-            b, _ = brief_cli.collect(clients, WINDOW, now=now, cluster=True, reading=reading)
+            window = leaving.look_back(clients.context or context, WINDOW, now)  # as far back as they were away
+            b, g = brief_cli.collect(clients, window, now=now, cluster=True, reading=reading)
     except Exception as exc:  # noqa: BLE001 - said in one sentence, with the way on
         problem, fix = kube.explain(exc, context=context)
         con.print(f"\n  [bad]✗[/] {escape(problem)} [muted]{escape(fix)}[/]")
         return None
-    return {"b": b, "context": clients.context or context, "now": now}
+    return {"b": b, "context": clients.context or context, "now": now, "window": window, "evidence": getattr(g, "evidence", None)}
 
 
 def tell(con, seen: dict) -> list[dict]:
     """What was looked at, what is different, and the first thing. Returns everything found."""
+    from backend.harness.checks.base import NO_METRICS, NOT_MEASURED
+
+    from . import leaving
+    from .checkup import without_metrics
+
     b, found = seen["b"], things(seen["b"])
     cluster = b.get("cluster") or {}
     ran = sum((cluster.get("checked") or {}).values())
-    skipped = [n for n in cluster.get("not_checked") or [] if n["why"] != "needs Prometheus"]
+    skipped = [n for n in cluster.get("not_checked") or [] if n["why"] not in (NO_METRICS, NOT_MEASURED)]
     unread, error = looks.unread(b), cluster.get("error")
     blind = bool(error or skipped or unread)
     unseen = json.dumps(sorted([*unread, *(f"{n['check']}: {n['why']}" for n in cluster.get("not_checked") or [])]))
     at, new, gone = (None, 0, 0) if error else since_last(seen["context"], found, seen["now"], unseen)
-    no_metrics = len(cluster.get("not_checked") or []) - len(skipped)
     head = Text.assemble(("  ◆ ", f"bold {GREEN}"), (seen["context"] or "your cluster", "bold"),
                          (f"   {b['totals']['workloads']} workloads · {ran} checks", "dim"),
                          (f" · {len(skipped)} could not be made" if skipped else "", AMBER),
-                         (f" · {no_metrics} more need Prometheus" if no_metrics else "", "dim"))
+                         (without_metrics(cluster.get("not_checked") or []), "dim"))
     con.print()
     con.print(head)
     if at:
@@ -137,6 +142,8 @@ def tell(con, seen: dict) -> list[dict]:
     con.print()
     strip(con, b)
     con.print()
+    leaving.tell_verdict(con, None if error else leaving.verdict(seen["context"], b, seen["now"]))
+    after_fixes(con, b.get("fixes") or [])
     if found:
         card(con, found[0])
         for t in found[1:1 + OTHERS]:
@@ -144,10 +151,27 @@ def tell(con, seen: dict) -> list[dict]:
         if len(found) > 1 + OTHERS:
             con.print(f"   [muted]  and {len(found) - 1 - OTHERS} more[/]")
     elif ran and not blind:
-        con.print(f"  [bold {GREEN}]✓ Nothing is wrong.[/]  [muted]Nothing died in the last 24 hours either.[/]")
+        con.print(f"  [bold {GREEN}]✓ Nothing is wrong.[/]  [muted]Nothing died in the last {_span(seen.get('window') or WINDOW)} either.[/]")
     else:
         con.print("  [bold]Nothing wrong was found in what could be read.[/]\n  [muted]sniffdog brief --all says what could not be.[/]")
     return found
+
+
+def _span(seconds: float) -> str:
+    return f"{seconds / 3600:.0f} hours" if seconds <= 48 * 3600 else f"{seconds / 86400:.0f} days"
+
+
+def after_fixes(con, rows: list[dict]) -> None:
+    """What became of the fixes that shipped, once each: a person who shipped one waits to hear exactly this."""
+    from . import held
+
+    new = [r for r in rows if r.get("new")]
+    for r in new:
+        mark = f"[bold {GREEN}]✓[/]" if r["state"] == "held" else "[bad]✗[/]"
+        con.print(f"  {mark} [bold]{escape(r['ref'])}[/]  your fix {escape(r['sentence'])}")
+    if new:
+        con.print()
+        held.told(new)
 
 
 # ── what next ────────────────────────────────────────────────────────────────
@@ -169,11 +193,13 @@ def question(t: dict) -> str:
 QUIET = "Nothing is broken in my cluster. Set up the practice incident so I can see you find, test and fix something."
 
 
-def choices(con, found: list[dict]) -> None:
+def choices(con, found: list[dict], leaving_soon: bool = False) -> None:
     rows = [("⏎", "explain it and plan a fix" if found else "practise: watch it fix something broken on purpose")]
     if len(found) > 1:
         rows.append(("2", "open the others"))
     con.print()
+    if leaving_soon:
+        rows.append(("b", "can I log off?"))
     for row in keys(con, *rows, ("h", "home"), ("q", "quit")):
         con.print(row)
     con.print()
@@ -183,17 +209,21 @@ def prompt(context: str) -> Callable[[str], str]:
     """The box to type in; a plain line where Windows reports the terminal as a pipe (Git Bash)."""
     if not sys.stdin.isatty():
         return lambda text: input(text)
-    from prompt_toolkit import PromptSession
     from prompt_toolkit.formatted_text import HTML
-    from prompt_toolkit.styles import Style
 
-    box = PromptSession(show_frame=True, style=Style.from_dict({"frame.border": "#475569", "placeholder": "#64748b"}),
-                        placeholder=HTML("<placeholder>Ask anything about your cluster, in your own words</placeholder>"))
+    from . import suggest
+
+    box = suggest.Box(context, commands=False).session(
+        show_frame=True, placeholder=HTML("<placeholder>Ask anything about your cluster, in your own words</placeholder>"
+                                          "<hint>   tab: suggestions</hint>"))
     return lambda text: box.prompt(text)
 
 
-def talk(con, found: list[dict], read: Callable[[str], str], chat: Callable[[str], None], home: Callable[[], None]) -> None:
-    choices(con, found)
+def talk(con, found: list[dict], read: Callable[[str], str], chat: Callable[[str], None], home: Callable[[], None],
+         bye: Callable[[], None] | None = None) -> None:
+    from . import leaving
+
+    choices(con, found, bye is not None and time.localtime().tm_hour >= leaving.EVENING)
     while True:
         try:
             said = read("› ").strip()
@@ -204,6 +234,8 @@ def talk(con, found: list[dict], read: Callable[[str], str], chat: Callable[[str
             return
         if said.lower() in ("h", "home"):
             return home()
+        if bye and said.lower().rstrip("?!.") in ("b", "bye", "can i log off", "can i go home", "can i leave"):
+            return bye()
         if said == "2" and len(found) > 1:
             for t in found[1:]:
                 card(con, t)
@@ -211,6 +243,16 @@ def talk(con, found: list[dict], read: Callable[[str], str], chat: Callable[[str
             choices(con, found)
             continue
         return chat(said or (question(found[0]) if found else QUIET))
+
+
+def goodbye(con, seen: dict) -> None:
+    """The answer to "can I log off?", from the look that is already on the screen."""
+    from . import leaving, telemetry
+
+    a = leaving.answer(seen["b"], seen.get("evidence"), seen["now"], leaving.back_at(seen["now"]))
+    leaving.show(con, a)
+    leaving.said(seen["context"], a, seen["now"])
+    telemetry.event("bye", answer=a["answer"])
 
 
 def notice(con) -> None:
@@ -225,6 +267,24 @@ def notice(con) -> None:
     telemetry._save({**telemetry.identity(), "notice_shown": True})
 
 
+def without_a_cluster(con, read: Callable[[str], str]) -> None:
+    """Nothing to look at on this machine: show how it goes on a recorded incident, if the person wants to see it."""
+    from . import cli, demo
+
+    con.print("\n  See how it goes on a recorded incident? It takes a minute and needs no cluster and no key.\n")
+    con.print(keys(con, ("⏎", "show me"), ("q", "not now"))[0])
+    try:
+        said = read("› ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        said = "q"
+    if said in ("q", "quit", "exit", "n", "no"):
+        con.print("  [muted]sniffdog connect finds clusters again · sniffdog demo shows the recording[/]\n")
+    elif cli._can_prompt():
+        demo.run()
+    else:
+        demo.play(con)
+
+
 def run(read: Callable[[str], str] | None = None) -> None:
     from . import cli, connect, connect_cli, telemetry, tui
 
@@ -234,12 +294,14 @@ def run(read: Callable[[str], str] | None = None) -> None:
     notice(con)  # shown once, whoever connected this machine
     seen = look(con)
     if seen is None and first:  # nothing to read with what kubectl uses: now a question is worth asking
-        connect_cli.run(first_run=True)
+        if connect_cli.run(first_run=True) is connect_cli.NOTHING:
+            return without_a_cluster(con, read or input)
         connect.apply_saved()
         kit.forget()
         seen = look(con)
     if seen is None:
-        con.print("  [muted]sniffdog connect chooses another cluster · sniffdog doctor checks every connection[/]\n")
+        con.print("  [muted]sniffdog connect chooses another cluster · sniffdog doctor checks every connection · "
+                  "sniffdog demo shows a recorded incident[/]\n")
         return
     connect.save(ran_at=time.time())
     connect.stay_on_this_cluster(seen["context"])  # what is asked next is about this cluster
@@ -247,6 +309,7 @@ def run(read: Callable[[str], str] | None = None) -> None:
     cli.warm_up()  # the next thing is likely a question: be ready before it is typed
     telemetry.event("hello", first=first)
     typing_ahead.forget()  # an Enter pressed while it was looking is not an answer
-    talk(con, found, read or prompt(seen["context"]), lambda text: cli.chat(model=None, resume=None, first=text), tui.run)
+    talk(con, found, read or prompt(seen["context"]), lambda text: cli.chat(model=None, resume=None, first=text), tui.run,
+         lambda: goodbye(con, seen))
     if first:
         cli._register_first_run()  # offered once, after there was something to judge it by

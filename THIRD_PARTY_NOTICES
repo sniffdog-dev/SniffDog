@@ -40,5 +40,11 @@ license.
    OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
    WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-5. Python and JavaScript dependencies are installed from their own packages and keep their own
+5. all-MiniLM-L6-v2 (finds notes by meaning, shipped as sniffdog_models/minilm-l6.onnx) - sentence-transformers -
+   Apache License 2.0
+   Model: https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2, ONNX export (8-bit) from
+   https://huggingface.co/Xenova/all-MiniLM-L6-v2  License: https://www.apache.org/licenses/LICENSE-2.0
+   Modified by Sniffdog: the model's word list is stored inside the ONNX file.
+
+6. Python and JavaScript dependencies are installed from their own packages and keep their own
    licenses (see each package's metadata, e.g. `pip show <package>`).

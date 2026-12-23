@@ -18,6 +18,7 @@ AREAS = {"control_plane": "Control plane", "nodes": "Nodes", "dns": "Cluster DNS
          "scheduling": "Scheduling", "storage": "Storage", "access": "Certificates and access", "rollouts": "Rollouts",
          "jobs": "Jobs and autoscaling"}
 NO_METRICS = "needs Prometheus"
+NOT_MEASURED = "your Prometheus has no data for it"
 SEVERITIES = ("broken", "at_risk", "notice")  # failing now; will fail, or fails under load; worth knowing
 
 # What a snapshot can hold: key -> (API path, group is optional: absent on many clusters)
@@ -245,7 +246,7 @@ def run(snap: Snapshot, only: Iterable[str] | None = None) -> Report:
                             "why": "; ".join(f"{n}: {snap.missing.get(n, 'not read')}" for n in unread)})
             continue
         if c.metrics and not any(m in snap.metrics for m in c.metrics):
-            skipped.append({"check": c.name, "area": c.area, "why": NO_METRICS})
+            skipped.append({"check": c.name, "area": c.area, "why": NOT_MEASURED if snap.metrics else NO_METRICS})
             continue
         try:
             found += list(c.fn(snap))

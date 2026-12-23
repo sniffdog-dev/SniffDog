@@ -43,7 +43,7 @@ import os
 import re
 from dataclasses import asdict, dataclass
 
-from .contract import AUTOMATABLE_KINDS, ActionKind, Comparator, FixContract, holds
+from .contract import AUTOMATABLE_KINDS, AbortCondition, ActionKind, Comparator, FixContract, holds
 
 TWO_ARM = "two_arm"
 FRESH_VS_AGED = "fresh_vs_aged"
@@ -364,6 +364,9 @@ def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig,
     if n < 2:
         return Judgement(CONTINUE, n, treatment_level=t_level, control_level=c_level,
                          reason="collecting batches")
+    if comparator is Comparator.DROP_PCT and series["c_sum"] == 0 and series["t_sum"] == 0:
+        # neither copy showed any of it: nothing could fall, so there is nothing to confirm or to refute
+        return Judgement(CONTINUE, n, treatment_level=0.0, control_level=0.0, reason="the unchanged copy showed none")
     capable = "cov_t" in series
     a_mean = cfg.alpha * (1 - cfg.trend_share) if capable else cfg.alpha
     a_line = cfg.alpha * cfg.trend_share
@@ -433,31 +436,76 @@ def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig,
     return j
 
 
-def treatment_aborts(contract: FixContract, treatment: dict, control: dict) -> str | None:
-    """An abort_if condition evaluated on the treatment arm, relative to control at the same moment."""
+# Error rate and latency are read over a two-minute window, and move by themselves: one slow request can lift the p99 for
+# as long as it stays in the window. A rise counts from this size on (percentage points; milliseconds, or several times
+# slower), and once it has outlasted the window. A clear jump in errors needs no such patience.
+WOBBLE = {"error_rate": 1.0, "p99_latency": 50.0}
+TIMES_SLOWER, SLOWER_BY = 3.0, 10.0
+CLEAR_ERRORS = 5.0
+CLEAR_SECONDS, WINDOW_SECONDS = 10.0, 130.0
+
+
+def tripped(ab: AbortCondition, value: float | None, baseline: float | None) -> bool:
+    """Whether this one reading breaks the condition, and by more than the metric moves on its own."""
+    if value is None or not holds(ab.comparator, ab.value, value, baseline):
+        return False
+    if ab.comparator is not Comparator.RISE_PCT or ab.metric not in WOBBLE:
+        return True
+    rise = value - (baseline or 0.0)
+    return rise >= WOBBLE[ab.metric] or (
+        ab.metric == "p99_latency" and rise >= SLOWER_BY and value >= TIMES_SLOWER * (baseline or 0.0))
+
+
+def nothing_to_improve(e, j: Judgement) -> str | None:
+    """Why a test that ended without a verdict could not have had one: the unchanged copy never had the trouble."""
+    if j.reason != "the unchanged copy showed none":
+        return None
+    what = {"restart_count": "did not restart", "error_rate": "had no errors"}.get(
+        e.metric, f"showed no {e.metric.replace('_', ' ')}")
+    instead = (" Judge a memory fix on memory_usage, which moves without a crash" if e.metric == "restart_count" else
+               " Judge it on a measure that is not 0 now, or test again while the trouble is there")
+    return (f"the unchanged copy {what} during the test either, so it cannot show whether the change helps."
+            + instead)
+
+
+def broken_since(ab: AbortCondition, since: dict, value: float | None, baseline: float | None,
+                 now: float) -> tuple[dict, bool]:
+    """Since when the condition has been broken without a break ({} when it is not), and whether that is harm by now.
+    While it is broken nothing is decided: the next readings say whether it is harm."""
+    if not tripped(ab, value, baseline):
+        return {}, False
+    key = f"{ab.entity_id or ''}|{ab.metric}|{ab.comparator.value}|{ab.value:g}"
+    kept = {key: since.get(key, now)}
+    # a clear jump has its own clock: a small rise before it says nothing about how long the jump has lasted
+    clear = ab.metric == "error_rate" and (value or 0.0) - (baseline or 0.0) >= CLEAR_ERRORS
+    if clear:
+        kept[key + "|clear"] = since.get(key + "|clear", now)
+    if ab.comparator is not Comparator.RISE_PCT or ab.metric not in WOBBLE:
+        return kept, True
+    return kept, (now - kept[key] >= WINDOW_SECONDS or clear and now - kept[key + "|clear"] >= CLEAR_SECONDS)
+
+
+def lasting_harm(contract: FixContract, since: dict, treatment: dict, control: dict,
+                 now: float) -> tuple[dict, str | None]:
+    """The conditions the treatment arm breaks and since when, and the one it has broken for long enough to be harm."""
+    broken, harm = {}, None
     for ab in contract.abort_if:
         t, c = treatment.get(ab.metric), control.get(ab.metric)
-        if t is not None and holds(ab.comparator, ab.value, t, c):
-            return f"{ab.metric}={t:g} on the treatment arm ({ab.comparator.value} {ab.value:g} vs control {c})"
-    return None
+        kept, harmful = broken_since(ab, since, t, c, now)
+        broken.update(kept)
+        if harmful and harm is None:
+            harm = f"{ab.metric}={t:g} on the treatment arm ({ab.comparator.value} {ab.value:g} vs control {c})"
+    return broken, harm
 
 
 # Metrics an action moves by construction: raising a memory limit lowers "memory % of limit" whether or
 # not the incident is fixed. A benefit on these is reported with a caveat, never as clean proof.
-MECHANICAL: dict[ActionKind, frozenset[str]] = {
-    ActionKind.PATCH_MEMORY_LIMIT: frozenset({"memory_usage"}),
-}
 
 
 def mechanical_metrics(contract: FixContract) -> list[str]:
-    moved = set().union(*(MECHANICAL.get(a.kind, frozenset()) for a in contract.actions))
-    for a in contract.actions:  # another agent's change that sets a memory limit moves the same metric
-        patch = getattr(a, "container_patch", None)
-        if patch is not None and (patch.resources.get("limits") or {}).get("memory"):
-            moved.add("memory_usage")
-        if patch is not None and patch.probes:  # a changed or removed probe changes what counts as failing
-            moved |= {"restart_count", "readiness_failures"}
-    return [e.metric for e in contract.expectations if e.metric in moved]
+    from .wording import moved_by_itself
+
+    return moved_by_itself(contract.model_dump(mode="json"))
 
 
 def describe(metric: str, j: Judgement, cfg: CausalConfig) -> str:

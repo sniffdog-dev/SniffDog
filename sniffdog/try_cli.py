@@ -29,7 +29,7 @@ from rich.text import Text
 
 from backend.harness import undo as U
 
-from . import kit
+from . import kit, suggest
 
 NOW: Callable[[], float] = time.time
 SLEEP: Callable[[float], None] = time.sleep
@@ -97,7 +97,9 @@ _ENDED = {U.KEPT: "kept", U.UNDONE: "undone", U.AUTO_UNDONE: "undone automatical
 def _finish(record: dict, status: str, reason: str = "", now: float | None = None) -> dict:
     """Close a change, and say so in the journal."""
     out = U.finish(record, status, reason, now)
-    words = _ENDED.get(status, status) + (f": {reason}" if reason and status != U.KEPT else "")
+    words = _ENDED.get(status, status)
+    if reason and status != U.KEPT:
+        words = reason if reason.startswith(f"{words} ") else f"{words}: {reason}"
     if status == U.EXPIRED and record.get("reverted") is False:
         words = "time ran out and nothing undid it: " + reason
     _journal(record, f"try.{status}", words)
@@ -339,11 +341,12 @@ def _telemetry(outcome: str, cluster_timer: bool, detached: bool) -> None:
 
 
 def try_cmd(
-    command: Optional[list[str]] = typer.Argument(None, metavar="[-- COMMAND... | keep [ID] | undo [ID]]",
+    command: Optional[list[str]] = typer.Argument(None, metavar="[-- COMMAND... | keep [ID] | undo [ID]]", autocompletion=suggest.shell_try,
                                                  help="the command that makes the change; or keep/undo a change; "
                                                       "nothing lists recent changes"),
     for_: str = typer.Option("10m", "--for", help="how long until it reverts unless kept: 90s, 10m, 2h (1m to 24h)"),
     namespace: Optional[str] = typer.Option(None, "--namespace", "-n",
+                                            autocompletion=suggest.shell_namespaces,
                                             help="where to look for changes (default: the command's -n, else the "
                                                  "context's namespace)"),
     detach: bool = typer.Option(False, "--detach", help="arm the undo and return at once (for scripts and agents)"),
@@ -812,7 +815,9 @@ def _outcome_words(rec: dict) -> str:
     st = rec.get("status")
     if st == U.ARMED:
         left = rec["deadline"] - NOW()
-        return f"armed, {U.clock_left(left)} left" if left > 0 else "armed, past its deadline"
+        if left > 0:
+            return f"armed, {U.clock_left(left)} left"
+        return "time is up, being undone" if rec.get("cluster_timer", {}).get("armed") else "armed, past its deadline"
     if st == U.EXPIRED:
         return "reverted at the deadline" if rec.get("reverted", True) else "not undone (nothing was watching)"
     return {U.KEPT: "kept", U.UNDONE: "undone", U.AUTO_UNDONE: "undone automatically", U.FAILED: "failed",
@@ -821,11 +826,14 @@ def _outcome_words(rec: dict) -> str:
 
 def reconcile(rec: dict, clients_for: Callable[[dict], U.Clients | None]) -> dict:
     """An armed change past its deadline: learn from the cluster whether the timer reverted it, and tidy up."""
-    if rec.get("status") != U.ARMED or NOW() < rec["deadline"] + 90:
+    if rec.get("status") != U.ARMED or NOW() < rec["deadline"]:
         return rec
     clients = clients_for(rec)
     if clients is None:
         return rec
+    timer = rec.get("cluster_timer", {}).get("armed")
+    if NOW() < rec["deadline"] + 90 and not (timer and U.timer_fired(clients, rec["namespace"], rec["id"]) == "done"):
+        return rec  # just due: whoever undoes it may still be at work
     changes = [U.Change.from_dict(c) for c in rec.get("changes") or []]
     try:
         now = [(c, U.read_deployment(clients, rec["namespace"], c.name) if c.resource == "deployment"

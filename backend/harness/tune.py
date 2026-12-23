@@ -280,6 +280,7 @@ class Plan:
     current_note: str
     replicas: int
     arms: list[Arm] = field(default_factory=list)
+    floor_mi: float | None = None  # memory: sudden kills in the last days ask for at least this much (sniffdog/backtest.py)
     current_request: str | None = None  # memory/cpu: what is reserved now (the saving is counted against it)
 
     def alpha(self) -> float:
@@ -595,6 +596,12 @@ def decide(plan: Plan, cfg: Config, tuner: Tuner) -> Result:
 def _decide_smallest(plan: Plan, cfg: Config, arms: list[Arm], noise: str) -> Result:
     details = [f"{a.setting.label}: {a.state}" + (f" ({a.reason})" if a.reason else "") for a in arms]
     safe = [a for a in arms if a.state == SAFE]
+    if plan.floor_mi and safe:
+        safe = [a for a in safe if quantity("memory", a.setting.value) / 1024 ** 2 >= plan.floor_mi]
+        if not safe:
+            return Result("none", sentence=f"No size tried leaves enough room: memory was killed suddenly in the last days, and a "
+                                           f"quiet test does not show that spike. Try {plan.floor_mi:g}Mi or more.",
+                          details=details, noise_warning=noise)
     if not safe:
         if any(a.state == CANT_TELL for a in arms):
             return Result("cant_tell", sentence="Couldn't tell which size is safe: there was not enough data to rule "

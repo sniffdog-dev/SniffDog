@@ -7,6 +7,7 @@ import concurrent.futures
 
 import json
 import os
+import sys
 import subprocess
 import shutil
 import time
@@ -193,7 +194,7 @@ def choose_model(con, f: C.Found, ask: bool) -> str:
         tag = "  (Sniffdog's own model)" if "bloodhound" in m.lower() else ""
         verb = "add" if f.chain else "use"
         options.append((("local", lm, m), f"{verb} {short_model(m)} on {lm.server}{tag}"
-                        + ("  as a fallback when the API is down" if f.chain else "  (nothing leaves this machine)")))
+                        + ("  as a fallback when the API is down" if f.chain else "  (your questions stay on this machine)")))
     if not f.chain:
         options.append((("key", None, None), "paste an API key (Anthropic, OpenAI, Groq, Google, OpenRouter)"))
     options.append((("skip", None, None), "not now"))
@@ -206,8 +207,12 @@ def choose_model(con, f: C.Found, ask: bool) -> str:
     if not choice or choice[0] == "skip":
         return ""
     if choice[0] == "key":
-        from . import setup_cli
+        from . import cli, setup_cli
 
+        if not cli._can_prompt() and not cli._msys_terminal(sys.stdin):  # it would wait for a key nobody can type
+            con.print("  No model yet. Run [accent]sniffdog setup[/] in a terminal, or pass the key to "
+                      "[accent]sniffdog setup --key-stdin[/].")
+            return ""
         return "model connected" if setup_cli.guided(llm.KeyStore(), llm.LLMConfig.load()) else ""
     _, lm, model = choice
     cfg = llm.LLMConfig.load()
@@ -271,7 +276,10 @@ def choose_team(con, f: C.Found, ask: bool) -> str:
     except ValueError as e:
         con.print(f"  [bad]✗[/] {escape(str(e))}")
         return ""
-    return f"you are [bold]@{escape(me['handle'])}[/] on {escape(me.get('server', ''))}"
+    return f"you are [bold]@{escape(me['handle'])}[/] on {escape(me.get('team') or me.get('server', ''))}"
+
+
+NOTHING = ["no cluster"]  # what a first run answers when there is none to connect
 
 
 def run(*, ask: bool = True, cloud: bool = True, first_run: bool = False) -> list[str]:
@@ -281,6 +289,11 @@ def run(*, ask: bool = True, cloud: bool = True, first_run: bool = False) -> lis
         con.print("  [muted]First, a look at what this machine can reach (a few seconds).[/]")
     with con.status("[muted]looking for clusters, metrics, models and your team…[/]", spinner="dots"):
         f = C.discover(cloud=cloud)
+    if first_run and not f.clusters and not f.cloud:  # nothing to look at yet: a key would be asked for nothing
+        con.print("\n  [bold]No Kubernetes cluster found on this machine.[/]")
+        for n in f.cloud_notes:
+            con.print(f"    [muted]· {escape(n)}[/]")
+        return NOTHING
     render(con, f)
     done = []
     for step in (choose_cluster, choose_model, choose_metrics, choose_team):

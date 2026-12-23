@@ -164,7 +164,7 @@ def test_an_empty_tracker_says_how_fixes_get_there(tmp_path, monkeypatch):
 
 
 def test_help_is_grouped_and_starts_with_what_a_new_user_needs():
-    out = cli("--help").output
+    out = cli("help").output
     assert out.index("Start here") < out.index("Fixes") < out.index("Team")
     start = out[out.index("Start here"):out.index("Fixes")]
     assert all(name in start for name in ("chat", "setup", "doctor"))

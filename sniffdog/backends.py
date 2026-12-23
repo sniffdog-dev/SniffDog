@@ -141,6 +141,8 @@ def _report_verdict(result, via: str) -> None:
         said = _VERDICT.get(outcome, outcome)
         if said == "proven" and (result.get("tested_on_copy") is False or result.get("evidence") == "canary"):
             said = "improved"  # checked before and after only: never a proof
+        if said == "proven" and ((result.get("verdict") or {}).get("words") or result.get("words")) == "weak proof":
+            said = "improved"
         telemetry.event("verdict", outcome=said, via=via,
                         evidence=str(result.get("evidence") or ""))
 
@@ -270,6 +272,50 @@ class LocalBackend:
         if short and self.ws.user(f"agent:{short}") is None:
             self._wrap(self.ws.create_agent, short, None)
 
+    @staticmethod
+    def _record_change(referee, sid: str, result: dict) -> None:
+        """A change that reached the workload itself goes into the history: what it was, and whether it stayed."""
+        from backend.harness import journal
+        from backend.harness.wording import history_line
+
+        try:
+            if not result.get("production_touched"):
+                return
+            row = referee._row(sid)
+            contract = referee.harness.memory.get_attempt(row["contract_id"]).contract.model_dump(mode="json")
+            view = result.get("verdict") or {}
+            if view.get("words") == "not undone" or result.get("promotion") == "failed":
+                kind, fate = "referee.failed", "shipped, and could not be undone: check it by hand"
+            elif view.get("put_back") or result.get("promotion") == "rolled_back":
+                kind, fate = "referee.undone", "shipped, then put back"
+            else:
+                kind, fate = "referee.shipped", "shipped"
+            claimed = (contract.get("expectations") or [{}])[0].get("metric") or ""
+            journal.write(kind, f"{fate}: {history_line(contract)}", ref=sid, namespace=row["namespace"],
+                          workload=row["deployment"], detail={"metric": claimed})
+        except Exception:  # noqa: BLE001 - the record of a change never hides how it went
+            return
+
+    @staticmethod
+    def _record_merge(h, contract_id: str) -> None:
+        """A fix that shipped through its pull request goes into the history like one that shipped directly."""
+        from backend.harness import journal
+        from backend.harness.wording import history_line
+
+        from . import guard_context as G
+
+        try:
+            sub = G._rows(G._memory_path(), "SELECT id, namespace, deployment FROM referee_submissions WHERE contract_id = ?",
+                          (contract_id,))
+            if not sub:
+                return
+            contract = h.memory.get_attempt(contract_id).contract.model_dump(mode="json")
+            journal.write("referee.shipped", f"shipped by pull request: {history_line(contract)}", ref=sub[0]["id"],
+                          namespace=sub[0]["namespace"], workload=sub[0]["deployment"],
+                          detail={"metric": (contract.get("expectations") or [{}])[0].get("metric") or ""})
+        except Exception:  # noqa: BLE001 - the record of a change never hides how it went
+            return
+
     def _referee(self, op):
         from backend.harness.referee import Locked, NotPromotable, Referee, Refused
 
@@ -326,12 +372,20 @@ class LocalBackend:
         from . import race
 
         with race.following(self, sid):  # for whoever is watching: the verdict never reads it
-            result = self._referee(lambda r: r.approve(sid, self.me.handle, changes_production=changes_production))
+            async def go(r):
+                done = await r.approve(sid, self.me.handle, changes_production=changes_production)
+                self._record_change(r, sid, done)
+                return done
+            result = self._referee(go)
         _report_verdict(result, via="referee")
         return result
 
     def referee_promote(self, sid: str) -> dict:
-        return self._referee(lambda r: r.promote(sid, self.me.handle))
+        async def go(r):
+            done = await r.promote(sid, self.me.handle)
+            self._record_change(r, sid, done)
+            return done
+        return self._referee(go)
 
     def referee_reject(self, sid: str, reason: str) -> dict:
         return self._referee(lambda r: r.reject(sid, reason, self.me.handle))
@@ -350,6 +404,9 @@ class LocalBackend:
             out = []
             for hook in hooks:
                 out += await hook.sync()
+            for done in out:
+                if done["state"] == "merged":
+                    self._record_merge(h, done["contract_id"])
             return out
 
         return self._run(go)

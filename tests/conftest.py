@@ -3,7 +3,13 @@
 import sys
 from pathlib import Path
 
+import os
+import tempfile
+
 import pytest
+
+# before anything of Sniffdog is imported: a module that reads its folder while loading must not find the real one
+os.environ["SNIFFDOG_HOME"] = tempfile.mkdtemp(prefix="sniffdog-tests-")
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -51,10 +57,11 @@ def _private_records(monkeypatch, tmp_path):
 @pytest.fixture(autouse=True)
 def _private_home(monkeypatch, tmp_path):
     """Nothing a test does reaches this machine's own ~/.sniffdog: its journal, races, calls and notes."""
-    from sniffdog import agent, backends
+    from sniffdog import agent, backends, llm
 
     (tmp_path / "sniffdog-home").mkdir(exist_ok=True)
     monkeypatch.setattr(agent, "HOME", tmp_path / "sniffdog-home")
+    monkeypatch.setattr(llm, "HOME", tmp_path / "sniffdog-home")
     monkeypatch.setenv("SNIFFDOG_HOME", str(tmp_path / "sniffdog-home"))
     monkeypatch.setattr(backends, "HOME", tmp_path / "sniffdog-home")
     monkeypatch.setattr(backends, "CREDENTIALS", tmp_path / "sniffdog-home" / "credentials.json")

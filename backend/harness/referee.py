@@ -25,10 +25,12 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
+from . import kube
 from .container_patch import PatchError, apply_container_patch
 from .gitops import unwritable
 from .health import copy_cannot_show
 from .masking import error_words
+from .wording import moved_by_itself
 from .contract import (
     HEALTH,
     AbortCondition,
@@ -266,7 +268,7 @@ def verdict_view(row: dict, attempt, promoted=None) -> dict:
     versus = "before and after the change" if direct else "against an unchanged copy"
     unchanged = ("The change was applied to the deployment for the test and rolled back." if direct
                  else "Your deployment was not changed.")
-    causal = ((attempt.detail or {}).get("causal") or {}) if attempt else {}
+    weak = bool(contract and proves and status == "confirmed" and metric in moved_by_itself(contract.model_dump(mode="json")))
     if status == "failed_to_apply" and "nothing was written" in detail:  # refused before it reached the cluster
         unchanged, touched = "Nothing was changed.", False
     if status == "confirmed" and metric == HEALTH and (direct or not testable):
@@ -289,14 +291,14 @@ def verdict_view(row: dict, attempt, promoted=None) -> dict:
     elif status == "confirmed":
         size = f" {abs(effect):g}%" if effect is not None else ""
         band = f" (95% interval {ci[0]:g}% to {ci[1]:g}%)" if ci else ""
-        # e.g. memory as a share of its limit falls whenever the limit is raised, whether or not anything is fixed
-        caveat = (f" Note: this change moves {what} by itself, so this alone is weak proof; watch restarts or "
-                  "errors too." if metric in (causal.get("_mechanical") or []) else "")
         tail = {"applied": "Promoted to production.", "rolled_back": "Promoted, then rolled back in production.",
                 "pr_opened": "Pull request opened; production changes when it is merged.",
                 "rejected": "Promotion declined; your deployment was not changed."}.get(
                     promotion, "Your deployment is not changed yet.")
-        sentence = f"Proven: {what}{(' ' + moved) if size else ' improved'}{size} {versus}{band}.{caveat} {tail}"
+        result = f"{what}{(' ' + moved) if size else ' improved'}{size} {versus}{band}"
+        # e.g. memory as a share of its limit falls whenever the limit is raised, whether or not anything is fixed
+        sentence = (f"Weak proof: {result}, but this change moves that number by itself, so watch whether the trouble "
+                    f"returns. {tail}" if weak else f"Proven: {result}. {tail}")
     elif status == "refuted":
         sentence = f"Not proven: {what} did not move enough {versus}. {unchanged}"
     elif status == "aborted":
@@ -319,7 +321,7 @@ def verdict_view(row: dict, attempt, promoted=None) -> dict:
                     f"deployment, because {why}; it is undone if it does not help.")
     else:
         sentence = "Waiting for a person to approve the test. Nothing has been changed."
-    words = WORDS.get(status, status)
+    words = "weak proof" if weak else WORDS.get(status, status)
     if not proves:
         words = {"confirmed": "improved", "refuted": "not improved", "running": "applying"}.get(status, words)
     # "resolved" speaks of production only: the attempt that changed it, never a test on copies
@@ -338,6 +340,8 @@ def verdict_view(row: dict, attempt, promoted=None) -> dict:
         sentence = (f"{WORDS.get(status, status).capitalize()}, and the change could not be undone: {_short(failed)}. "
                     "Check the cluster by hand.")
         touched = True
+    put_back = bool(promotion == "applied_as_test" and touched and not failed and status != "confirmed"
+                    and not (attempt and (attempt.detail or {}).get("kept")))
     return {"submission_id": row["id"], "agent": row["agent"], "sentence": sentence, "outcome": status,
             "words": words, "tested_on_copy": proves, "resolved": resolved.get("resolved"),
             **({"copy_evidence": failed} if (failed := (attempt.detail or {}).get("copy_evidence")
@@ -349,7 +353,17 @@ def verdict_view(row: dict, attempt, promoted=None) -> dict:
             "guardrails": {"unchecked": json.loads(row.get("guardrails_unchecked") or "[]"),
                            "checked": [a.metric for a in contract.abort_if] if contract else []},
             "production_touched": touched, "promotion": promotion, "contract_id": row["contract_id"],
+            **({"since_shipped": since} if (since := _since_shipped(attempt)) else {}),
+            "put_back": put_back,  # the test changed the deployment itself, and it is again as it was
             "on_copy": not direct}  # False: the test changes the deployment itself (before/after), rolled back on failure
+
+
+def _since_shipped(attempt) -> str:
+    """What became of a shipped fix in production, once that is known (sniffdog/held.py writes it down)."""
+    detail = (attempt.detail or {}) if attempt else {}
+    if attempt and attempt.recurred_count:
+        return "did not hold: the trouble came back"
+    return str((detail.get("held") or {}).get("sentence") or "")
 
 
 def _short(text: str | None, limit: int = 400) -> str:
@@ -421,25 +435,12 @@ class Referee:
         incident, failure = self._incident(sub, agent, ns, dep, entity)
         claim, defaults = self._claim(sub, observable, incident, health)
         checked = [m for m in GUARDRAILS if observable is None or m in observable]
-        fields = dict(
-            incident_id=incident["id"], entity_id=entity, failure_type=failure,
-            hypothesis=(sub.incident.summary if sub.incident and sub.incident.summary
-                        else f"{agent.handle}'s change to {ns}/{dep} moves {claim.metric} {claim.direction}"),
-            rationale=f"submitted by {agent.handle} for verification",
-            source="agent", source_ref=agent.handle,
-            actions=actions,
-            expectations=[Expectation(
-                metric=claim.metric,
-                comparator=Comparator.DROP_PCT if claim.direction == "down" else Comparator.RISE_PCT,
-                value=claim.min_effect_pct, within_seconds=claim.within_seconds)],  # health: always "healthy"
-            abort_if=[AbortCondition(metric=m, comparator=Comparator.RISE_PCT, value=GUARDRAILS[m], grace_seconds=60)
-                      for m in checked],
-            risk="medium", confidence=0.5,
-        )
-        try:
-            contract = FixContract(**fields)
-        except ValidationError as e:
-            raise Refused("; ".join(str(err["msg"]).removeprefix("Value error, ") for err in e.errors())) from None
+        contract = self._contract(sub, agent, incident, entity, failure, actions, claim, checked)
+        if (claim.metric == HEALTH and not sub.claim and any(
+                observable is None or m in observable for m in DEFAULT_CLAIM_METRICS)
+                and await self._health_cannot_tell(contract, health)):
+            claim, defaults = self._claim(sub, observable, incident)  # a metric can, so it is judged on that
+            contract = self._contract(sub, agent, incident, entity, failure, actions, claim, checked)
         problems = h.policy.violations(contract, allowed_targets={dep})
         if problems:
             raise Refused("; ".join(problems))
@@ -477,6 +478,7 @@ class Referee:
         h.memory.add_proposed(contract)
         sid = "sub_" + uuid.uuid4().hex[:12]
         h.memory.annotate(contract.id, "referee", {"submission_id": sid, "agent": agent.handle})
+        h.memory.annotate(contract.id, "cluster", kube.current_context())  # staging's lesson is not production's
         unchecked = [m for m in GUARDRAILS if m not in checked]
         self.store.insert({
             "id": sid, "agent": agent.handle, "contract_id": contract.id, "namespace": ns, "deployment": dep,
@@ -500,6 +502,37 @@ class Referee:
                 if git is not None:
                     result["git"] = git
         return result
+
+    @staticmethod
+    def _contract(sub: Submission, agent, incident: dict, entity: str, failure: str, actions: list[Action],
+                  claim: Claim, checked: list[str]) -> FixContract:
+        where = f"{sub.workload.namespace}/{sub.workload.deployment}"
+        try:
+            return FixContract(
+                incident_id=incident["id"], entity_id=entity, failure_type=failure,
+                hypothesis=(sub.incident.summary if sub.incident and sub.incident.summary
+                            else f"{agent.handle}'s change to {where} moves {claim.metric} {claim.direction}"),
+                rationale=f"submitted by {agent.handle} for verification",
+                source="agent", source_ref=agent.handle,
+                actions=actions,
+                expectations=[Expectation(
+                    metric=claim.metric,
+                    comparator=Comparator.DROP_PCT if claim.direction == "down" else Comparator.RISE_PCT,
+                    value=claim.min_effect_pct, within_seconds=claim.within_seconds)],  # health: always "healthy"
+                abort_if=[AbortCondition(metric=m, comparator=Comparator.RISE_PCT, value=GUARDRAILS[m],
+                                         grace_seconds=60) for m in checked],
+                risk="medium", confidence=0.5,
+            )
+        except ValidationError as e:
+            raise Refused("; ".join(str(err["msg"]).removeprefix("Value error, ") for err in e.errors())) from None
+
+    async def _health_cannot_tell(self, contract: FixContract, health) -> bool:
+        """Whether Kubernetes health says nothing about this change: it switches a check off, or a copy shows no trouble."""
+        ex = self.harness.executor
+        for a in contract.actions:
+            if ex.switches_off(a, await ex.snapshot(a)):
+                return True
+        return bool(self._copy_shows_nothing(contract, health))
 
     async def _pinned(self, sub: Submission, agent) -> list[Action]:
         """The submitted actions as they would run: what only the cluster knows (which revision, what it changes) is
@@ -581,9 +614,9 @@ class Referee:
         if sub.claim:
             return sub.claim, {}
         measured = observable is None or any(m != HEALTH for m in observable)
-        if health is not None and health.problems and (not measured or not any(
-                m in observable for m in DEFAULT_CLAIM_METRICS)):
-            # what is broken shows in Kubernetes itself: judge the fix on the workload becoming healthy
+        if health is not None and health.problems:
+            # What is broken shows in Kubernetes itself: judge the fix on the workload becoming healthy. A Service that
+            # reaches no pod has no traffic, and an error rate of 0 that no repair can lower.
             claim = Claim(metric=HEALTH, direction="up")
             return claim, {"claim": claim.model_dump()}
         rca = (incident.get("root_cause_attribution") or [{}])[0]
@@ -728,6 +761,8 @@ class Referee:
             view = self.view(row["id"])
             if not view["tested_on_copy"] and key in ("proven", "not_proven"):
                 key = None  # nothing was proven either way: a before/after look is not a trial on a copy
+            if view["words"] == "weak proof":
+                key = "couldnt_tell"  # it may help, but the number it was judged on moves with any such change
             if key:
                 c[key] += 1
             if key in ("proven", "not_proven", "made_worse"):

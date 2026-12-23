@@ -78,7 +78,7 @@ def snap(*, node_list=(), pods=(), events=(), leases=None, metrics=None, version
 
 def findings(s, which=None):
     out = []
-    for c in base._CHECKS.values():
+    for c in list(base._CHECKS.values()):  # a check may load another one while it runs
         if c.fn.__module__ == nodes.__name__ and (which is None or c.name == which):
             out += list(c.fn(s))
     return out

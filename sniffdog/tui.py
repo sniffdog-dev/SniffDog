@@ -32,17 +32,21 @@ from typing import Any, Callable
 from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
-from textual import on, work
+from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.command import DiscoveryHit, Hit, Hits, Provider
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
+from textual.suggester import Suggester
 from textual.theme import Theme
 from textual.widgets import Button, DataTable, Footer, Input, Label, Static, TabbedContent, TabPane
 
 from rich.theme import Theme as RichTheme
 
+from textual_autocomplete import AutoComplete, DropdownItem
+
+from .settings_page import Settings
 from .ui import ACCENT, THEME
 
 VIVID = RichTheme({**THEME.styles, "muted": "#8b9bb4", "read": "#22d3ee", "change": "bold #fbbf24",
@@ -50,7 +54,7 @@ VIVID = RichTheme({**THEME.styles, "muted": "#8b9bb4", "read": "#22d3ee", "chang
 GREEN, CYAN, AMBER, RED, VIOLET, GREY = "#34d399", "#22d3ee", "#fbbf24", "#f87171", "#a78bfa", "#8b9bb4"
 
 BRIEF_WINDOW = 24 * 3600
-TABS = ("now", "changes", "fixes", "inbox", "timeline", "team")
+TABS = ("now", "changes", "fixes", "inbox", "timeline", "team", "settings")
 
 
 # ── small helpers ────────────────────────────────────────────────────────────
@@ -133,12 +137,78 @@ class Confirm(ModalScreen[bool]):
         self.dismiss(False)
 
 
+def _box():
+    """What finishes a line about the cluster this screen shows."""
+    from . import suggest
+
+    return suggest.Box(suggest._context(), commands=False)
+
+
+class Service(DropdownItem):
+    """A name in the list, with what it is after it."""
+
+    def __init__(self, name: str, what: str) -> None:
+        super().__init__(f"{name}   {what}")
+        self.name = name
+
+    @property
+    def value(self) -> str:
+        return self.name
+
+
+class Services(AutoComplete):
+    """The names that fit the word being typed. Enter sends the line as it was typed, unless a person went into the list."""
+
+    def __init__(self, target: Input, box) -> None:
+        super().__init__(target, candidates=self._fitting)
+        self._box, self._inside = box, False
+
+    def _fitting(self, state) -> list[DropdownItem]:
+        from . import settings
+
+        if not settings.on("list"):
+            return []
+        return [Service(name, what) for name, what, _ in self._box.words(state.text[:state.cursor_position])]
+
+    def get_matches(self, target_state, candidates, search_string):
+        return candidates  # already the ones that fit
+
+    def apply_completion(self, value: str, state) -> None:
+        before, after = state.text[:state.cursor_position], state.text[state.cursor_position:]
+        at = next((n for name, _, n in self._box.words(before) if name == value), 0)
+        self.target.value = before[:at or None] + value + after
+        self.target.cursor_position = len(self.target.value) - len(after)
+
+    def _listen_to_messages(self, event) -> None:
+        if isinstance(event, events.Key):
+            if event.key in ("down", "up"):
+                self._inside = True
+            elif event.key == "enter" and not self._inside:
+                return self.action_hide()
+        elif isinstance(event, Input.Changed):
+            self._inside = False
+        super()._listen_to_messages(event)
+
+
+class Grey(Suggester):
+    """The rest of the line, in grey."""
+
+    def __init__(self, finish) -> None:
+        super().__init__(use_cache=False, case_sensitive=True)
+        self._finish = finish
+
+    async def get_suggestion(self, value: str) -> str | None:
+        rest = self._finish(value)
+        return value + rest if rest else None
+
+
 class Ask(ModalScreen[dict | None]):
     """One or more text fields; dismisses with their values, or None when cancelled."""
     BINDINGS = [Binding("escape", "cancel", "cancel")]
 
-    def __init__(self, title: str, fields: list[tuple[str, str, str]], note: str = "", ok: str = "OK") -> None:
+    def __init__(self, title: str, fields: list[tuple[str, str, str]], note: str = "", ok: str = "OK", box=None) -> None:
         super().__init__()
+        self._box = box  # suggest.Box: names in a list, and the rest of the line in grey (the right arrow takes it)
         self._title, self._fields, self._note, self._ok = title, fields, note, ok  # (key, label, placeholder)
 
     def compose(self) -> ComposeResult:
@@ -148,13 +218,16 @@ class Ask(ModalScreen[dict | None]):
                 yield Static(self._note, classes="dialog-body muted")
             for key, label, placeholder in self._fields:
                 yield Label(label, classes="field-label")
-                yield Input(placeholder=placeholder, id=f"f-{key}")
+                yield Input(placeholder=placeholder, id=f"f-{key}", suggester=Grey(self._box.finish) if self._box else None)
             with Horizontal(classes="dialog-buttons"):
                 yield Button(self._ok, variant="primary", id="ok")
                 yield Button("Cancel", id="cancel")
 
     def on_mount(self) -> None:
-        self.query(Input).first().focus()
+        first = self.query(Input).first()
+        if self._box is not None:
+            self.mount(Services(first, self._box))
+        first.focus()
 
     def _values(self) -> dict:
         return {key: self.query_one(f"#f-{key}", Input).value.strip() for key, _, _ in self._fields}
@@ -273,6 +346,8 @@ class Home(App[None]):
     .field-label { color: #7dd3fc; padding-top: 1; }
     Input { background: #0a0e14; border: tall #26384f; }
     Input:focus { border: tall #10b981; }
+    Services { background: #0f172a; border: round #26384f; }
+    Services AutoCompleteList > .option-list--option-highlighted { background: #10b981; color: #03130c; }
     .dialog-buttons { height: auto; align-horizontal: right; padding-top: 1; }
     .dialog-buttons Button { margin-left: 1; border: none; height: 3; background: #1c2a3a; color: #dbe7f5;
                              text-style: bold; }
@@ -350,6 +425,8 @@ class Home(App[None]):
             with TabPane("6 Team", id="team"):
                 yield Static("", id="team-body")
                 yield self._table("team-table", "who", "name", "sees", "role", "access")
+            with TabPane("7 Settings", id="settings"):
+                yield Settings()
         yield Footer()
 
     @staticmethod
@@ -454,9 +531,11 @@ class Home(App[None]):
     def _tick_bar(self) -> None:
         from . import addons
 
+        if not self.is_running:
+            return  # one last tick while the screen is closing
         bar = self.query_one("#bar", Static)
         me = self.me or {}
-        ctx = (self.brief or {}).get("context") or (self.brief or {}).get("current") or "no cluster"
+        ctx = (self.brief or {}).get("context") or (self.brief or {}).get("current") or ""
         if me.get("mode") == "team":
             who = f"@{me.get('handle', '?')} on the team" + (" (admin)" if me.get("admin") else "")
             sync = addons.sync()
@@ -475,9 +554,8 @@ class Home(App[None]):
         def chip(text: str, colour: str) -> Text:
             return Text.assemble((f" {text} ", f"bold #03130c on {colour}"))
 
-        line = Text()  # assembled from styled pieces: `a + b` would give the whole line a's style
-        line += Text.assemble((" ◆ sniffdog ", "bold #03130c on #10b981"), "  ")
-        line += Text.assemble(("⎈ ", CYAN), (ctx, f"bold {CYAN}"), "   ")
+        # assembled from styled pieces: `a + b` would give the whole line a's style
+        start, line = Text.assemble((" ◆ sniffdog ", "bold #03130c on #10b981"), "  "), Text()
         line += Text.assemble((who, f"bold {VIOLET}" if me.get("mode") == "team" else "#c9d6e8"), "   ")
         if dying:
             line += chip(f"{dying} still dying", RED) + " "
@@ -490,13 +568,20 @@ class Home(App[None]):
         if unread:
             line += chip(f"✉ {unread} unread", CYAN) + " "
         if self.brief is not None and not self.brief.get("ok"):
-            line += chip("no cluster: press o", "#fb923c") + " "
+            line += chip("not connected: press o" if ctx else "no cluster: press o", "#fb923c") + " "
         if not self.has_model:
             line += chip("no model: press o", "#fb923c") + " "
         if self.problem:
             line += Text.assemble((" ⚠ " + self.problem[:60], f"bold {RED}"))
-        line += Text.assemble((f"   ↻ {ago(self.loaded_at)}" if self.loaded_at else "   loading…", GREY))
-        bar.update(line)
+        fresh = f"   ↻ {ago(self.loaded_at)}" if self.loaded_at and self.brief is not None else "   loading…"
+        room = max(40, self.size.width - 4) - start.cell_len - line.cell_len
+        if ctx:  # a long name keeps its end, the part that tells two clusters apart
+            left = max(12, room - 5 - len(fresh))
+            start += Text.assemble(("⎈ ", CYAN), (ctx if len(ctx) <= left else "…" + ctx[1 - left:], f"bold {CYAN}"), "   ")
+            room -= min(len(ctx), left) + 5
+        if len(fresh) <= room:  # whole or not at all
+            line += Text(fresh, style=GREY)
+        bar.update(start + line)
 
     def _show_brief(self, r: dict) -> None:
         from . import brief_cli
@@ -509,9 +594,12 @@ class Home(App[None]):
         head = self.query_one("#now-head", Static)
         if not r["ok"]:
             head.set_class(True, "dying")
-            head.update(Text.assemble(("✗ " + r["problem"], f"bold {RED}"), ("  " + r["fix"], GREY),
-                                      ("\nShowing what was recorded · ", GREY), ("r", f"bold {GREEN}"),
-                                      (" tries again", GREY)))
+            said = Text.assemble(("✗ " + r["problem"], f"bold {RED}"))
+            if not r.get("current") and "sniffdog connect" in r["fix"]:  # one key here does what that command does
+                said += Text.assemble(("\no", f"bold {GREEN}"), (" connects a cluster · ", GREY))
+            else:
+                said += Text.assemble(("  " + r["fix"], GREY), ("\nShowing what was recorded · ", GREY))
+            head.update(said + Text.assemble(("r", f"bold {GREEN}"), (" tries again", GREY)))
         else:
             b = r["b"]
             broken = brief_cli.broken_in_cluster(b)
@@ -584,7 +672,9 @@ class Home(App[None]):
         return rows
 
     def _fill_now(self) -> None:
-        self._fill("now-table", self._now_rows(), empty=("", "nothing died, nothing on a timer", "", ""))
+        said = ("reading the cluster…" if self.brief is None else "nothing died, nothing on a timer"
+                if self.brief.get("ok") else "not connected, so nothing was checked")
+        self._fill("now-table", self._now_rows(), empty=("", said, "", ""))
         self._detail_now()
 
     def _fill(self, tid: str, rows: list[tuple[str, tuple, Any]], empty: tuple | None = None) -> None:
@@ -692,6 +782,7 @@ class Home(App[None]):
                          e))
         self._fill("timeline-table", rows, empty=("", "", "", "nothing recorded in the last 3 days"))
         self._show_team()
+        self._detail_now()
         self._detail_fixes()
         self._detail_inbox()
         self._show_needs()
@@ -718,7 +809,7 @@ class Home(App[None]):
             body.update(Text.from_markup("\n".join(lines)))
         else:
             body.update(Text.from_markup(
-                f"[bold]@{escape(me.get('handle', '?'))}[/] [dim]solo: nothing leaves this machine[/]\n\n"
+                f"[bold]@{escape(me.get('handle', '?'))}[/] [dim]solo: your fixes and their history are kept on this machine[/]\n\n"
                 "[bold]j[/] join a team with the invite an admin sent you (sdi_...)\n"
                 "[dim]teams need Sniffdog Team: https://sniffdog.dev/pricing (sniffdog team install)[/]"))
         now = time.time()
@@ -737,13 +828,31 @@ class Home(App[None]):
 
     # ── detail panes ─────────────────────────────────────────────────────
 
+    def _empty_hint(self, tab: str) -> Text:
+        """What an empty tab offers instead of a blank pane."""
+        def keys(*pairs: tuple[str, str]) -> Text:
+            return Text("\n").join(Text.assemble((k, f"bold {GREEN}"), (f" {what}", GREY)) for k, what in pairs)
+
+        ask = (("a", "asks what is wrong"), ("c", "starts a conversation")) if self.has_model else (
+            ("o", "connects a model, to ask what is wrong"),)
+        if tab == "changes":
+            return keys(("t", "tries a change: it undoes itself unless you keep it"))
+        if tab == "fixes":
+            return Text("Fixes that Sniffdog plans or tests show here.\n\n", style=GREY) + keys(*ask)
+        if tab == "inbox":
+            return Text.assemble(("Fixes shared with you, mentions, and verdicts on services you watch land here.\n\n", GREY),
+                                 ("sniffdog watch shop/checkout", GREEN), (" follows a service", GREY))
+        if self.brief is None:
+            return Text("")
+        return keys(*ask) if self.brief.get("ok") else keys(("o", "connects a cluster"))
+
     def _detail_now(self) -> None:
         from . import brief_cli
 
         key, item = self._current(self.query_one("#now-table", DataTable))
         pane = self.query_one("#now-detail", Static)
         if item is None:
-            pane.update("")
+            pane.update(self._empty_hint("now"))
             return
         now = (self.brief or {}).get("now") or time.time()
         width = max(24, (pane.parent.size.width if pane.parent else 0) - 6) if pane.parent and pane.parent.size.width             else 60  # the brief's own words, wrapped to this pane
@@ -799,7 +908,7 @@ class Home(App[None]):
         _, r = self._current(self.query_one("#changes-table", DataTable))
         pane = self.query_one("#changes-detail", Static)
         if r is None:
-            pane.update("")
+            pane.update(self._empty_hint("changes"))
             return
         if "lesson" in r:
             pane.update(self._lesson_text(r["lesson"]))
@@ -835,7 +944,7 @@ class Home(App[None]):
         _, f = self._current(self.query_one("#fixes-table", DataTable))
         pane = self.query_one("#fixes-detail", Static)
         if f is None:
-            pane.update("")
+            pane.update(self._empty_hint("fixes"))
             return
         lines = [f"[bold]{escape(f['id'])}[/]  {escape(f['status'])}",
                  f"[dim]fix[/]       {escape(f.get('fix_class') or '')} on {escape(f.get('workload') or '-')}",
@@ -857,7 +966,7 @@ class Home(App[None]):
         _, i = self._current(self.query_one("#inbox-table", DataTable))
         pane = self.query_one("#inbox-detail", Static)
         if i is None:
-            pane.update("")
+            pane.update(self._empty_hint("inbox"))
             return
         fx = i.get("fix") or {}
         lines = [f"[bold]{escape(i['contract_id'])}[/]  {escape(fx.get('status') or '')}",
@@ -868,6 +977,8 @@ class Home(App[None]):
 
     @on(DataTable.RowHighlighted)
     def highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if not self.query(f"#{event.data_table.id}"):
+            return  # the screen is closing: this arrived after its tables were gone
         {"now-table": self._detail_now, "changes-table": self._detail_changes, "fixes-table": self._detail_fixes,
          "inbox-table": self._detail_inbox}.get(event.data_table.id or "", lambda: None)()
         self.refresh_bindings()
@@ -1007,7 +1118,7 @@ class Home(App[None]):
         self.push_screen(Ask("Try a change under an undo timer", [
             ("cmd", "the command that changes something", "kubectl -n shop set env deploy/checkout POOL_SIZE=40")],
             note="It runs now and reverts by itself unless you keep it. The cluster holds the timer too, so it "
-                 "fires even if this terminal closes.", ok="Try it"), go)
+                 "fires even if this terminal closes.", ok="Try it", box=_box()), go)
 
     def action_approve(self) -> None:
         if self._tab() == "fixes":
@@ -1037,7 +1148,7 @@ class Home(App[None]):
                 self.run_cli("ask", v["q"])
         self.push_screen(Ask("Ask the agent", [("q", "your question", about or "why is shop/checkout slow?")],
                              note="It investigates read-only and answers here. For a conversation, press c.",
-                             ok="Ask"), ask)
+                             ok="Ask", box=_box()), ask)
         if about:
             self.call_after_refresh(lambda: self._prefill(about))
 
@@ -1175,7 +1286,7 @@ class Home(App[None]):
 
         try:
             me = addons.need().join(invite, welcome=False)
-            server = me.get("server", "")
+            server = me.get("team") or me.get("server", "")
             self.call_from_thread(self.notify, f"you are @{me['handle']} on {server}")
         except CLIError as e:
             self.call_from_thread(self.notify, str(e), severity="error", timeout=8)
@@ -1259,7 +1370,9 @@ class Home(App[None]):
 
 def wanted() -> bool:
     """Open the home screen for a bare `sniffdog`? Only for a person at a real terminal."""
-    if os.getenv("SNIFFDOG_HOME_SCREEN", "on").strip().lower() in ("off", "0", "false", "no"):
+    from . import settings
+
+    if not settings.on("home"):
         return False
     if sys.stdin.isatty() and sys.stdout.isatty():
         return True

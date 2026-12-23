@@ -30,6 +30,11 @@ MARKS = {
     "try.auto_undone": ("↺", "bad", "undone automatically"),
     "try.expired": ("↺", "change", "time ran out"),
     "try.failed": ("✗", "bad", "undo failed"),
+    "referee.shipped": ("▲", "change", "shipped"),
+    "referee.held": ("✓", "ok", "held"),
+    "referee.back": ("✗", "bad", "did not hold"),
+    "referee.undone": ("↺", "change", "put back"),
+    "referee.failed": ("✗", "bad", "undo failed"),
     "tune.started": ("≈", "read", "tuning"),
     "tune.result": ("≈", "accent", "tuned"),
     "sandbox.up": ("◇", "read", "sandbox"),
@@ -64,6 +69,21 @@ def events(since: float, namespaces: list[str] | None = None) -> list[dict]:
     return sorted(out, key=lambda e: e["at"] or 0)
 
 
+def found(since: float, namespaces: list[str] | None = None) -> tuple[list[dict], str]:
+    """``events``, and a word when the name given is not a namespace: a service's name finds that service, and a namespace with
+    nothing in it says where something was recorded. "Nothing changed" must not come from a name in the wrong place."""
+    rows = events(since, namespaces)
+    if rows or not namespaces:
+        return rows, ""
+    rows, names = events(since), {n.lower() for n in namespaces}
+    theirs = [r for r in rows if "/" in r["workload"] and r["workload"].split("/", 1)[1].lower() in names]
+    if theirs:
+        where = ", ".join(sorted({r["workload"] for r in theirs}))
+        return theirs, f"no namespace called {', '.join(namespaces)} has anything recorded; these are for {where}"
+    others = sorted({r["workload"].split("/", 1)[0] for r in rows if r["workload"]})
+    return [], f"nothing recorded in {', '.join(namespaces)}; something was recorded in: {', '.join(others[:8])}" if others else ""
+
+
 def timeline(since: str = typer.Option("12h", "--since", help="how far back: 90m, 12h, 3d (up to 14d)"),
              namespace: Optional[list[str]] = typer.Option(None, "--namespace", "-n", help="only these namespaces"),
              as_json: bool = typer.Option(False, "--json")):
@@ -71,7 +91,7 @@ def timeline(since: str = typer.Option("12h", "--since", help="how far back: 90m
     con = kit.console()
     window = kit.duration(since, 60, 14 * 86400)
     now = time.time()
-    rows = events(now - window, namespace or None)
+    rows, note = found(now - window, namespace or None)
     from backend.harness import journal
 
     from .addons import me
@@ -84,7 +104,11 @@ def timeline(since: str = typer.Option("12h", "--since", help="how far back: 90m
     if not rows:
         con.print(f"Nothing recorded in the last {escape(since)}. Deaths are recorded while "
                   "[accent]sniffdog brief --live[/] runs; changes, tunes and sandboxes as you use them.")
+        if note:
+            con.print(f"[muted]{escape(note[0].upper() + note[1:])}.[/]")
         return
+    if note:
+        con.print(f"\n  [muted]{escape(note[0].upper() + note[1:])}.[/]")
     from .brief_cli import window_words
 
     con.print(f"\n  [bold]{escape(window_words(window))}[/]  [muted]{len(rows)} events[/]\n")

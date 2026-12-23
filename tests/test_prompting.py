@@ -102,3 +102,13 @@ def test_unknown_models_get_the_core_instructions_only(backend):  # noqa: F811
     agent = build_agent(Policy(decide=_seen(seen)), Session(backend=backend, cluster=fake_cluster()), InMemorySaver())
     asyncio.run(turn(agent, "t1", "hi", approve=None, on_message=lambda m: None))
     assert "# Working style" not in seen[0] and "Triage playbook" not in seen[0]
+
+def test_the_playbook_asks_for_the_same_answer_as_the_main_prompt():
+    """A small model was told two answer shapes at once: the finding first, and a "Root cause: / Evidence:" form."""
+    from sniffdog.agent import ANSWER_PROMPT
+    from sniffdog.playbook import PLAYBOOK
+
+    assert "The first line is the finding" in ANSWER_PROMPT and "as a question" in ANSWER_PROMPT
+    shape = PLAYBOOK[PLAYBOOK.index("Answer in this shape"):]
+    assert shape.splitlines()[1].startswith("<the finding") and shape.strip().splitlines()[-1].endswith("as a question>")
+    assert not any(label in PLAYBOOK for label in ("Root cause:", "Evidence:", "Uncertain:"))

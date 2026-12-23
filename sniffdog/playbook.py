@@ -1,7 +1,8 @@
 """The triage playbook: a short checklist added to the agent's instructions for small local models.
 
 A 4B model knows Kubernetes but wanders: it reads everything, repeats calls and answers at length. The playbook
-maps each symptom to the one check that confirms it, says when to stop reading, and fixes the shape of the answer.
+maps each symptom to the one check that confirms it, says when to stop reading, and shows the answer shape of the
+main prompt as a pattern to fill in.
 It is appended to the system prompt the model was trained with, never a replacement for it.
 
     SNIFFDOG_PLAYBOOK=auto   (default) on for local models (local:..., or an id containing "bloodhound")
@@ -37,11 +38,11 @@ contract. For a fix the plan can't express (config, image, limit, probe, rollbac
 test_change. Never invent
 kubectl commands.
 
-Answer in this shape, under 150 words:
-Root cause: <one sentence that names the cause>
-Evidence: <the exact log line, event or value>
-Fix: <the planned fix, or what you recommend>
-Uncertain: <what you did not confirm>
+Answer in this shape, under 100 words:
+<the finding, in one sentence that names the cause>
+- <the exact log line, event or value that shows it>
+- still unclear: <what you did not confirm> (only when something is)
+<the one next step you offer, as a question>
 """
 
 

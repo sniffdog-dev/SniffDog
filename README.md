@@ -14,6 +14,7 @@ curl -fsSL https://sniffdog.dev/install.sh | sh   # macOS, Linux
 irm https://sniffdog.dev/install.ps1 | iex       # Windows (PowerShell)
 
 sniffdog                                         # looks at your cluster and says what matters most
+sniffdog demo                                    # a recorded incident; needs no cluster and no model
 sniffdog doctor                                  # checks the model, the cluster, your permissions and the metrics
 ```
 
@@ -129,14 +130,19 @@ chat.
 | `4` | Inbox | shares, mentions, assignments and verdicts |
 | `5` | Timeline | what happened, in order, and who did it |
 | `6` | Team | who is on the team: `i` invite, `x` remove, `j` join with an invite |
+| `7` | Settings | features to switch on and off: suggestions, memory, thinking, usage counts. `enter` switches one. The same page opens with `/settings` in the chat or `sniffdog settings` |
 
 Anywhere: `c` chat, `t` try a change, `a` ask one question, `r` refresh, `ctrl+p` every action, `q` quit.
 `sniffdog connect` (also on a first run without a cluster, and `o` on the home screen) finds the clusters, Prometheus, models, Alertmanager
 and team this machine can reach and connects them (`--yes` takes the suggested answers, `--json` only reports). A variable
-you set yourself (`SNIFFDOG_KUBE_CONTEXT`, `KUBECONFIG`, `SNIFFDOG_PROMETHEUS_URL`) always wins. Tab completion:
-`sniffdog --install-completion`.
+you set yourself (`SNIFFDOG_KUBE_CONTEXT`, `KUBECONFIG`, `SNIFFDOG_PROMETHEUS_URL`) always wins. `sniffdog --install-completion`
+turns on Tab in your shell: commands, fix ids, namespaces and services, and after `sniffdog try --` whatever kubectl completes.
 
 ### Chat and ask
+
+While you type, the chat lists services, fixes, notes and `/` commands that fit, typos included, and shows the likely rest of
+the line in grey. `Tab` or `→` takes it; on an empty line it offers the next step. An approval is never suggested or completed:
+there, only what you type counts.
 
 ```bash
 sniffdog chat [--resume ID] [--model provider:model]   # the on-call agent; sessions are saved
@@ -180,6 +186,11 @@ than they use, priced per month (set `SNIFFDOG_PRICE_VCPU_HOUR` and `SNIFFDOG_PR
 with the `tune` command that tests a smaller size. Options: `--since 24h`, `-n NAMESPACE`, `--json`, `--html FILE`,
 `--slack app|URL` (`--slack-logs` to include log lines), `--schedule 08:30` (prints the cron or Task Scheduler line),
 `--handover` and `--postmortem ns/workload` (Markdown, `--out FILE`).
+
+**`bye`** answers one question at the end of the day: can I log off? It says go, wait or not yet, with what will not hold
+until you are back (`--until 07:30`, `14h` or `3d`; the next working morning if you don't say), what changed too recently to
+trust, and what will happen while you are away. It is a forecast, and it says how far it could see. When you are back,
+`sniffdog` tells you whether it was right, and keeps count; that part needs Prometheus.
 
 It also checks the cluster itself, read-only and without a model: DNS, nodes, scheduling, networking, the control plane,
 storage, certificates and access, rollouts, jobs and autoscaling. Each finding has its likely cause and one next step, and
@@ -243,7 +254,7 @@ sniffdog watch shop/checkout-api           # or shop/* or checkout-api
 A receipt has the story (incident, hypothesis, change, approver), the proof (the measured effect with its confidence
 bounds, a timeline chart, caveats), the outcome and how this kind of fix has done before. Secrets are redacted, and
 editing a receipt is detectable by `sniffdog verify`. Set `SNIFFDOG_RECEIPT_KEY` to also sign receipts. Short forms:
-`approve|reject <id>`, `keep|undo [id]`, `timeline`, `handover`, `postmortem <ns/workload>`, `invite <handle>`,
+`approve|reject <id>`, `keep|undo [id]`, `timeline`, `handover`, `bye`, `postmortem <ns/workload>`, `invite <handle>`,
 `join sdi_...`.
 
 ### Proactive investigation
@@ -297,6 +308,7 @@ and scripts submit fixes with `sniffdog referee submit fix.json --agent <name>`.
 | Tool | What it does |
 |---|---|
 | `what_died`, `what_changed`, `check_workload` | what broke, what was done before it, and one workload's settings, metrics and past fixes, with whether a fix can be tested |
+| `can_i_leave` | whether you can log off: what will not wait until you are back, and what happens while you are away |
 | `was_it_me`, `backtest`, `sleep_thieves` | whether a rollout caused the trouble; the last days replayed against another memory limit; which problems ruin the most nights |
 | `listen`, `replay`, `dead_pod`, `fire_drill`, `practice` | production as sound, an outage as a recording, a crash told from the records, drills on your own outages |
 | `submit_fix`, `history` | propose a fix with a prediction; what was tried before |
@@ -322,8 +334,8 @@ Team work (a shared fix record, teammates' approvals, shared history) is the pai
 aren't in this repository; the CLI works solo without them.
 
 ```bash
-sniffdog team install                    # Sniffdog Team, signed, from the same release as the CLI
-sniffdog login sdi_...                   # the invite you were sent
+sniffdog login sdi_...                   # the invite you were sent; it installs the add-on, signed, from the same release
+sniffdog team plan                       # the plan, the days left, and where to subscribe, change the card or cancel
 sniffdog team add priya -n shop          # prints the line priya pastes: sniffdog login sdi_...
 sniffdog team list                       # who is on the team and what they see
 sniffdog team remove priya               # her access stops at once

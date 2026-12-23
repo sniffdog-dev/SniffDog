@@ -138,8 +138,9 @@ def postmortem(ref: str, b: dict, story: list[dict], context: str, now: float) -
 
             L.append(f"- **Last words:** `{telling_line(words)}`")
         if cas.get("recurrence"):
-            L.append(f"- **Before:** this happened {cas['recurrence']}.")
-        cause = {"OOMKilled": "running out of memory", "Crash": "the process crashing", "ImagePull": "an image that "
+            L.append(f"- **Before:** {cas['recurrence']}.")
+        cause = {"OOMKilled": "running out of memory", "Crash": "the process crashing",
+                 "Interrupted": "its node stopping or restarting", "ImagePull": "an image that "
                  "cannot be pulled", "ConfigError": "missing configuration", "Evicted": "node pressure (evictions)",
                  "Unschedulable": "no room to schedule", "RolloutStuck": "a rollout that cannot finish"}.get(
             cas.get("cause", ""), "this")

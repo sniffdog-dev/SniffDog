@@ -25,7 +25,7 @@ from rich.text import Text
 
 
 
-from . import kit
+from . import kit, suggest
 from .later import Later
 
 T = Later("backend.harness.tune")
@@ -164,6 +164,16 @@ def _reader(clients: kit.Kube):
     m = kit.metrics(clients)
     return m, (m.label if m else "")
 
+def _room_needed(namespace: str, deployment: str, container: str, settings: list) -> float | None:
+    """The smallest limit the last days leave room for, when sudden memory kills are among them."""
+    from . import backtest
+
+    try:
+        return backtest.memory_limit(namespace, deployment, settings[0].value, container, days=3).get("enough_mi")
+    except Exception:  # noqa: BLE001 - no history: the test itself is all there is
+        return None
+
+
 def _telemetry(arms: int, goal: str, outcome: str) -> None:
     from . import telemetry
 
@@ -202,7 +212,7 @@ def cleanup(namespace: Optional[str]) -> None:
 # ── the command ──────────────────────────────────────────────────────────────
 
 def tune(
-    target: str = typer.Argument(..., metavar="NAMESPACE/DEPLOYMENT", help="the workload, e.g. shop/checkout; or "
+    target: str = typer.Argument(..., metavar="NAMESPACE/DEPLOYMENT", autocompletion=suggest.shell_workloads, help="the workload, e.g. shop/checkout; or "
                                                                           "`cleanup [namespace]`"),
     extra: Optional[str] = typer.Argument(None, hidden=True),
     env: Optional[str] = typer.Option(None, "--env", help="NAME=a,b,c: values of one environment variable"),
@@ -216,7 +226,8 @@ def tune(
     margin: float = typer.Option(5.0, "--margin", help="percent a guard may move before it counts as worse"),
     min_effect: float = typer.Option(2.0, "--min-effect", help="smallest improvement worth calling better, percent"),
     container: Optional[str] = typer.Option(None, "--container", "-c", help="which container (when there are several)"),
-    namespace: Optional[str] = typer.Option(None, "--namespace", "-n", help="namespace, if not given as ns/name"),
+    namespace: Optional[str] = typer.Option(None, "--namespace", "-n", help="namespace, if not given as ns/name",
+                                            autocompletion=suggest.shell_namespaces),
     yes: bool = typer.Option(False, "--yes", "-y", help="do not ask to confirm the plan (a person is still needed)"),
     as_json: bool = typer.Option(False, "--json", help="print the result as JSON at the end"),
 ):
@@ -271,6 +282,11 @@ def tune(
     if goal_metric == "smallest" and not plan.guards:
         _fail("--goal smallest needs at least one guard with data (error_rate or p99_latency); none has data for "
               "this workload, so no size could ever be called safe.")
+    if goal_metric == "smallest" and settings[0].dimension == "memory":
+        plan.floor_mi = _room_needed(ns, name, plan.container, settings)
+        if plan.floor_mi:
+            console.print(f"  [muted]It was killed for memory suddenly in the last days: nothing under {plan.floor_mi:g}Mi will be "
+                          "called safe.[/]")
     cfg = T.Config(seconds=seconds, margin=margin / 100, min_effect=min_effect / 100)
     tuner = T.Tuner(plan, clients.apps, clients.core, read, cfg, clock=CLOCK, sleep=SLEEP)
     rejected = tuner.dry_run(dep)

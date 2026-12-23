@@ -55,11 +55,15 @@ from .causal import (
     judge,
     mechanical_metrics,
     new_series,
-    treatment_aborts,
+    WINDOW_SECONDS,
+    broken_since,
+    lasting_harm,
+    nothing_to_improve,
 )
 from .contract import (
     AUTOMATABLE_KINDS,
     HEALTH,
+    Action,
     ActionKind,
     Evidence,
     FixContract,
@@ -227,6 +231,8 @@ class _FixState(TypedDict, total=False):
     series: dict  # expectation index -> causal.new_series() accumulator
     causal: dict  # metric -> latest causal.Judgement as a dict
     canary_verdict: str | None
+    harm_since: dict  # abort condition -> since when the changed copy has broken it without a break
+    live_harm_since: dict  # the same on the workload itself
     causal_detail: str
     causal_confirmed: bool
     arms_deleted: bool
@@ -930,9 +936,9 @@ class FixHarness:
         if changed is not None and changed.problems:
             return {"canary_verdict": REFUTED,
                     "detail": f"the copy with the change did not stay healthy: {changed.words()}"}
-        tripped = await self._arms_harmed(contract, arms, now - ready_at)
-        if tripped:
-            return {"canary_verdict": HARM, "detail": f"abort condition tripped: {tripped}"}
+        broken, harm = await self._arms_harmed(contract, arms, now - ready_at, s.get("harm_since") or {})
+        if harm:
+            return {"canary_verdict": HARM, "detail": f"abort condition tripped: {harm}"}
         before = s.get("health_before") or {}
         control = arms["control"]
         unchanged = await read(ns, control["name"], with_services=False,
@@ -949,8 +955,8 @@ class FixHarness:
         if soak is None:
             return {"canary_verdict": "inconclusive",
                     "detail": "the containers restart too rarely to watch, so this test cannot show anything"}
-        if now - ready_at < max(cfg.health_soak_seconds, soak):
-            return {"control_seen": seen}
+        if broken or now - ready_at < max(cfg.health_soak_seconds, soak):
+            return {"control_seen": seen, "harm_since": broken}
         if changed is None or unchanged is None:
             return {"canary_verdict": "inconclusive", "detail": "a copy's health could not be read"}
         if judged_by_deaths(before):
@@ -969,15 +975,17 @@ class FixHarness:
             f"copy test on Kubernetes health: the copy with the change stayed healthy for {now - ready_at:.0f}s; "
             f"the unchanged copy did not ({unchanged.words()})")}
 
-    async def _arms_harmed(self, contract: FixContract, arms: dict, serving: float) -> str | None:
+    async def _arms_harmed(self, contract: FixContract, arms: dict, serving: float,
+                           since: dict) -> tuple[dict, str | None]:
         """The do-no-harm metrics, where they exist: is the changed copy clearly worse than the unchanged one?"""
         live = [ab for ab in contract.abort_if if serving >= ab.grace_seconds]
         if not live:
-            return None
+            return {}, None
         metrics = list(dict.fromkeys(ab.metric for ab in live))
         changed = {m: await self.metrics.read(arms["treatment"]["entity"], m) for m in metrics}
         unchanged = {m: await self.metrics.read(arms["control"]["entity"], m) for m in metrics}
-        return treatment_aborts(contract.model_copy(update={"abort_if": live}), changed, unchanged)
+        return lasting_harm(contract.model_copy(update={"abort_if": live}), since, changed, unchanged,
+                            self._clock())
 
     async def _f_canary_start(self, s: _FixState) -> dict:
         contract = FixContract.model_validate(s["contract"])
@@ -1031,9 +1039,10 @@ class FixHarness:
                 if len(s.get("timeline", [])) < _MAX_TIMELINE else [])
 
         live = [ab for ab in contract.abort_if if sampling >= ab.grace_seconds]
-        tripped = treatment_aborts(contract.model_copy(update={"abort_if": live}), t_vals, c_vals)
-        if tripped:
-            return {"timeline": tick, "canary_verdict": HARM, "detail": f"abort condition tripped: {tripped}"}
+        broken, harm = lasting_harm(contract.model_copy(update={"abort_if": live}), s.get("harm_since") or {},
+                                    t_vals, c_vals, now)
+        if harm:
+            return {"timeline": tick, "canary_verdict": HARM, "detail": f"abort condition tripped: {harm}"}
 
         series = {k: dict(v) for k, v in s["series"].items()}
         batch = cfg.batch_size(self.poll_interval)
@@ -1043,7 +1052,7 @@ class FixHarness:
             if t is not None and c is not None:
                 add_pair(series[str(i)], t, c, batch)
             judgements[e.metric] = judge(series[str(i)], e.comparator, e.value, cfg)
-        update: dict = {"series": series, "timeline": tick,
+        update: dict = {"series": series, "timeline": tick, "harm_since": broken,
                         "causal": {m: j.to_dict() for m, j in judgements.items()}}
         summary = "; ".join(describe(m, j, cfg) for m, j in judgements.items())
         decisions = [j.decision for j in judgements.values()]
@@ -1051,6 +1060,8 @@ class FixHarness:
         deadline = max(e.within_seconds + e.sustain_seconds for e in contract.expectations)
         if HARM in decisions:
             update.update(canary_verdict=HARM, detail=f"treatment is worse than control: {summary}")
+        elif broken:
+            pass  # it may be doing harm: the next readings say so, and until then nothing is proven
         elif all(d == CONFIRMED for d in decisions) and sampling >= sustain:
             update.update(canary_verdict=CONFIRMED, detail=f"causally confirmed: {summary}")
         elif REFUTED in decisions:
@@ -1061,8 +1072,9 @@ class FixHarness:
             update.update(canary_verdict=REFUTED, detail=f"not proven by the {deadline}s deadline: {summary}")
         elif sampling >= deadline:
             no_data = all(series[str(i)]["n_obs"] == 0 for i in range(len(contract.expectations)))
+            quiet = next(filter(None, (nothing_to_improve(e, judgements[e.metric]) for e in contract.expectations)), None)
             update.update(canary_verdict="inconclusive", detail=(
-                "no paired telemetry from the arms by the deadline" if no_data
+                "no paired telemetry from the arms by the deadline" if no_data else quiet if quiet
                 else f"not decisive by the {deadline}s deadline: {summary}"))
         return update
 
@@ -1178,6 +1190,7 @@ class FixHarness:
             "tries_before": tries_before,
             "t0": self._clock(),
             "exp": [{"since": None, "done": False, "last": None} for _ in contract.expectations],
+            "live_harm_since": {},
             "events": events,
         }
 
@@ -1243,12 +1256,16 @@ class FixHarness:
                 return {"exp": states, "timeline": tick(), "outcome": Outcome.ABORTED.value,
                         "detail": f"it got worse {elapsed:.0f}s after the change: {what}"}
 
+        broken: dict[str, float] = {}
         for ab in contract.abort_if:
             if elapsed < ab.grace_seconds:
                 continue
             v = await self.metrics.read(ent(ab.entity_id), ab.metric)
             values[ab.metric] = v
-            if v is not None and holds(ab.comparator, ab.value, v, baselines.get(f"{ent(ab.entity_id)}|{ab.metric}")):
+            kept, harmful = broken_since(ab, s.get("live_harm_since") or {}, v,
+                                         baselines.get(f"{ent(ab.entity_id)}|{ab.metric}"), now)
+            broken.update(kept)
+            if harmful:
                 return {"exp": states, "timeline": tick(), "outcome": Outcome.ABORTED.value,
                         "detail": f"abort condition tripped at {elapsed:.0f}s: {ab.metric}={v:g} "
                                   f"({ab.comparator.value} {ab.value:g})"}
@@ -1270,7 +1287,9 @@ class FixHarness:
             else:
                 st["since"] = None
 
-        update: dict = {"exp": states, "timeline": tick()}
+        update: dict = {"exp": states, "timeline": tick(), "live_harm_since": broken}
+        if broken:  # it may be doing harm: the next readings say so, and until then nothing is confirmed
+            return update
         if all(st["done"] for st in states):
             judged_on_health = any(e.metric == HEALTH for e in exps)
             if (judged_on_health and before and before.get("restart_only") and health is not None
@@ -1433,6 +1452,7 @@ class FixHarness:
         if self.causal is not None:  # the canary phase polls too: readiness, warm-up, then its own deadline
             longest += longest + self.causal.ready_timeout_seconds + self.causal.warmup_seconds
         longest += RESOLVE_TIMEOUT + 2 * MAX_WATCH  # the longer watch for restarts, before and after confirming
+        longest += 2 * WINDOW_SECONDS  # a possible harm at the deadline is watched until it is one or is not
         ticks = int(longest / max(self.poll_interval, 0.001)) + 3
         return 2 * ticks + 60  # LangGraph's default of 25 steps would kill a long observation
 

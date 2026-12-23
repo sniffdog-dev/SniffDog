@@ -35,6 +35,7 @@ from rich.table import Table
 
 from backend.harness.wording import change_lines
 
+from . import suggest
 from .backends import CLIError, get_backend
 from .cost import BudgetExceeded
 from .llm import make_meter
@@ -53,8 +54,32 @@ class _Commands(TyperGroup):
         "approve": ["review", "--approve"], "reject": ["review", "--reject"],
         "keep": ["try", "keep"], "undo": ["try", "undo"],
         "timeline": ["brief", "--timeline"], "handover": ["brief", "--handover"], "postmortem": ["brief", "--postmortem"],
+        "bye": ["brief", "--bye"],
         "invite": ["team", "add"], "join": ["login"],
     }
+    # words people bring from other tools, and what does that here (suggested, never run for them)
+    MEANT = {
+        "status": ["brief", "home"], "events": ["brief"], "history": ["timeline"], "check": ["doctor", "brief"],
+        "health": ["doctor", "brief"], "scan": ["brief"], "diagnose": ["ask", "chat"], "analyze": ["ask", "chat"],
+        "explain": ["ask"], "why": ["ask"], "run": ["chat", "try"], "start": ["chat", "connect"], "init": ["connect", "setup"],
+        "install": ["connect", "setup"], "leave": ["bye"], "logoff": ["bye"], "goodbye": ["bye"], "config": ["settings", "connect"],
+        "configure": ["settings", "connect"], "preferences": ["settings"], "options": ["settings"],
+        "context": ["connect"], "model": ["setup"], "key": ["setup"], "auth": ["setup", "login"], "rollback": ["undo"],
+        "revert": ["undo"], "apply": ["try"], "test": ["try", "tune"], "ui": ["home"], "dashboard": ["home"], "tui": ["home"],
+    }
+    FIRST = ("connect", "chat", "ask", "brief", "try", "doctor")  # what --help shows; `sniffdog help` shows every one
+    _only_first = False
+
+    def list_commands(self, ctx):
+        names = super().list_commands(ctx)
+        return [n for n in self.FIRST if n in names] if self._only_first else names
+
+    def format_help(self, ctx, formatter):
+        self._only_first = not ctx.meta.get("sniffdog.every_command")
+        try:
+            super().format_help(ctx, formatter)
+        finally:
+            self._only_first = False
 
     def resolve_command(self, ctx, args):
         if args and args[0] in self.ALIASES and args[0] not in self.commands:
@@ -68,9 +93,9 @@ class _Commands(TyperGroup):
 
             name = args[0] if args else ""
             names = [n for n, c in self.commands.items() if not getattr(c, "hidden", False)] + list(self.ALIASES)
-            close = difflib.get_close_matches(name, names, n=2, cutoff=0.75)
+            close = self.MEANT.get(name.lower()) or difflib.get_close_matches(name, names, n=2, cutoff=0.75)
             if not close:
-                raise
+                raise type(error)(f"No such command '{name}'. `sniffdog help` lists them all.", ctx) from None
             raise type(error)(f"No such command '{name}'. Did you mean "
                               + " or ".join(f"'{c}'" for c in close) + "?", ctx) from None
 
@@ -78,7 +103,8 @@ class _Commands(TyperGroup):
 app = typer.Typer(cls=_Commands, rich_markup_mode="rich",
                   help="Sniffdog: know whether a fix worked.\n\nRun [bold]sniffdog[/] with no command: it looks at "
                        "your cluster and shows what matters most. [bold]sniffdog connect[/] chooses another cluster, "
-                       "model or metrics; [bold]sniffdog doctor[/] checks everything in depth.")
+                       "model or metrics; [bold]sniffdog doctor[/] checks everything in depth. "
+                       "[bold]sniffdog help[/] lists every command.")
 console = make_console()
 
 
@@ -110,7 +136,7 @@ def _default(ctx: typer.Context,
 
 
 # commands that must start instantly or own stdout (the MCP server speaks JSON on it)
-_NO_RECOVERY = {"mcp", "legacy", "setup", "register", "unregister", "login", "logout", "connect"}
+_NO_RECOVERY = {"mcp", "help", "settings", "legacy", "setup", "register", "unregister", "login", "logout", "connect", "demo"}
 
 
 def _team_note(backend) -> None:
@@ -300,6 +326,8 @@ def _show_notes(notes, scope: str | None) -> None:
 
     items = notes.list(scope)
     if not items:
+        if _show_lessons():
+            return
         console.print("Nothing remembered yet.")
         console.print("[muted]Tell the agent something lasting about your systems, or add it yourself: "
                       "[/]sniffdog memory add \"checkout is owned by the payments team\"")
@@ -312,6 +340,24 @@ def _show_notes(notes, scope: str | None) -> None:
         where = n["scope"] or "everywhere"
         t.add_row(n["id"], escape(n["text"]), f"{escape(where)} · {age(n['created_at'])}")
     console.print(t)
+    console.print()
+    _show_lessons()
+
+
+def _show_lessons(limit: int = 8) -> bool:
+    """What earlier fixes taught, newest first: the same lines a model is given when it looks at the workload."""
+    from . import guard_context, lessons
+
+    found = guard_context.known(lessons.everything)
+    if not found:
+        return False
+    console.print("[bold]Learned from tests[/]")
+    marks = {"proven": "[ok]✓[/]", "weak proof": "[change]~[/]", "improved": "[change]~[/]"}
+    for it in found[:limit]:
+        console.print(f"  {marks.get(it.result, '[bad]✗[/]')} {escape(it.text)} [muted]· {lessons.when(it)}[/]")
+    if len(found) > limit:
+        console.print(f"  [muted]{len(found) - limit} more[/]")
+    return True
 
 
 _ONE_OFF = ("This is a one-off `sniffdog ask` run: the person cannot reply. Never end with a question or an offer. End "
@@ -350,6 +396,22 @@ def _thinking_command(arg: str) -> str | None:
     return "rebuild"
 
 
+def _settings_command(arg: str) -> str | None:
+    """/settings opens the page; /settings grey off changes one. "rebuild" when the model has to be built again."""
+    from . import settings
+
+    key, _, to = arg.strip().partition(" ")
+    if not key:
+        return "settings"
+    try:
+        now = settings.put(key, to) if to.strip() else settings.value(key)
+    except ValueError as exc:
+        console.print(f"[dim]{escape(str(exc))}[/]")
+        return None
+    console.print(f"{escape(settings.find(key).name)}: [bold]{now}[/]")
+    return "rebuild" if to.strip() and key in ("thinking", "effort") else None
+
+
 def _slash(ui, cmd: str, arg: str, notes=None, scope: str = "") -> str | None:
     """In-chat commands; returns "exit" to leave the chat."""
     if cmd in ("/exit", "/quit"):
@@ -369,8 +431,12 @@ def _slash(ui, cmd: str, arg: str, notes=None, scope: str = "") -> str | None:
         return None
     if cmd == "/thinking":
         return _thinking_command(arg)
+    if cmd == "/settings":
+        return _settings_command(arg)
     if cmd == "/help":
         ui.help()
+    elif cmd == "/more":
+        ui.more()
     elif cmd == "/clear":
         console.clear()
     elif cmd == "/doctor":
@@ -394,8 +460,88 @@ def _slash(ui, cmd: str, arg: str, notes=None, scope: str = "") -> str | None:
     elif cmd in ("/fix", "/verdict"):
         console.print(f"[dim]usage: {escape(cmd)} <id>[/]")
     else:
-        console.print(f"[dim]unknown command {escape(cmd)}; /help lists them[/]")
+        from .ui import SLASH_COMMANDS
+
+        close = suggest.meant(cmd, SLASH_COMMANDS)
+        console.print(f"[dim]unknown command {escape(cmd)}; {f'did you mean {close}? ' if close else ''}/help lists them[/]")
     return None
+
+
+async def typed_answer(text: str) -> str:
+    """The answer to an approval: a plain line. Nothing is suggested, finished or remembered here, so that only what a person
+    typed can approve a change."""
+    from prompt_toolkit import PromptSession
+
+    return await PromptSession().prompt_async(text)
+
+
+async def _settings_page(interactive: bool) -> str | None:
+    """The Settings page over the chat. "rebuild" when thinking or effort changed there."""
+    from . import settings
+
+    if not interactive:
+        _print_settings()
+        return None
+    from .settings_page import SettingsApp
+
+    before = [settings.value(k) for k in ("thinking", "effort")]
+    await SettingsApp().run_async()
+    return "rebuild" if before != [settings.value(k) for k in ("thinking", "effort")] else None
+
+
+def _print_settings() -> None:
+    from . import settings
+
+    t = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2))
+    group = ""
+    for s in settings.ALL:
+        if s.group != group:
+            group = s.group
+            t.add_row(f"[bold]{escape(group)}[/]", "", "")
+        now, held = settings.value(s.key), settings.locked(s.key)
+        t.add_row(f"  {s.key}", f"[ok]{now}[/]" if now == "on" else f"[muted]{now}[/]" if now == "off" else now,
+                  escape(s.name) + (f" [muted](decided by {held})[/]" if held else ""))
+    console.print(t)
+    console.print(f"[muted]Change one: sniffdog settings {settings.ALL[1].key} off. {settings.NOT_HERE}[/]")
+
+
+@app.command("settings", rich_help_panel="Start here")
+def settings_(key: Optional[str] = typer.Argument(None, help="Which one, such as grey.", autocompletion=suggest.shell_settings),
+              to: Optional[str] = typer.Argument(None, help="on, off, or one of its choices.", autocompletion=suggest.shell_settings),
+              as_json: bool = typer.Option(False, "--json", help="print every setting as JSON")):
+    """Switch features on and off: suggestions, memory, thinking, usage counts. Without arguments: the page."""
+    from . import settings
+
+    if as_json:
+        typer.echo(json.dumps({s.key: settings.value(s.key) for s in settings.ALL}, indent=1))
+    elif key is None and sys.stdin.isatty() and sys.stdout.isatty():
+        from .settings_page import SettingsApp
+
+        SettingsApp().run()
+    elif key is None:
+        _print_settings()
+    else:
+        try:
+            now = settings.put(key, to) if to else settings.value(key)
+        except ValueError as exc:
+            console.print(f"[red]error:[/] {escape(str(exc))}")
+            raise typer.Exit(2) from None
+        console.print(f"{escape(settings.find(key).name)}: [bold]{now}[/]")
+
+
+def _read_names() -> None:
+    """The services of this cluster, for the menu in the chat, when the last look was a while ago."""
+    from . import kit
+
+    try:
+        clients = kit.kube(quiet=True)
+        if time.time() - (suggest.names(clients.context)["at"] or 0) < 600:
+            return
+        found = clients.apps.list_deployment_for_all_namespaces(limit=suggest.KEEP_WORKLOADS).items
+        suggest.keep_names(clients.context, [(d.metadata.namespace, d.metadata.name) for d in found],
+                           suggest.names(clients.context)["broken"], whole=True)
+    except Exception:  # noqa: BLE001 - no cluster or no right to list: the names seen earlier are offered
+        return
 
 
 async def _unless_stopped(work) -> bool:
@@ -522,7 +668,7 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
 
     from . import doctor, llm, telemetry
     from .backends import HOME
-    from .ui import ACCENT, SLASH_COMMANDS, ChatUI
+    from .ui import ACCENT, ChatUI
 
     def configured() -> list[str]:
         return [model] if model else llm.effective_chain(os.environ, llm.LLMConfig.load())
@@ -576,17 +722,15 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
             console.print(f"  [muted]skipping {escape(spec)} - run `sniffdog setup` to add its key[/]")
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
         if interactive:
-            from prompt_toolkit import PromptSession
-            from prompt_toolkit.completion import WordCompleter
             from prompt_toolkit.formatted_text import HTML
             from prompt_toolkit.history import FileHistory
 
             HOME.mkdir(parents=True, exist_ok=True)
-            prompt = PromptSession(
+            ui.box = suggest.Box(ui.cluster_name() if ui.cluster_name() != "no cluster" else "")
+            prompt = ui.box.session(
                 history=FileHistory(str(HOME / "chat-history")),
-                completer=WordCompleter(list(SLASH_COMMANDS), sentence=True),
-                bottom_toolbar=lambda: HTML(f"<b>{html.escape(ui.toolbar())}</b>"),  # a context name may hold & or <
-                complete_while_typing=False)
+                bottom_toolbar=lambda: HTML(f"<b>{html.escape(ui.toolbar())}</b>"))  # a context name may hold & or <
+            _in_background(_read_names)
 
         async def read(text: str) -> str:
             if interactive:
@@ -599,9 +743,7 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
             return line.rstrip(chr(10))
 
         async def ask(text: str) -> str:
-            if interactive:
-                return await PromptSession().prompt_async(text)
-            return await read(text)
+            return await typed_answer(text) if interactive else await read(text)
 
         async def approve(req: dict) -> dict:
             from .agent import values_now
@@ -662,6 +804,8 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
                     continue
                 if not text:
                     continue
+                if ui.box is not None:
+                    ui.box.asked(text)
                 if text.startswith("/"):
                     cmd, _, arg = text.partition(" ")
                     try:
@@ -671,12 +815,15 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
                     if handled == "exit":
                         console.print(f"[dim]bye. resume with: sniffdog chat --resume {thread}[/]")
                         return
+                    if handled == "settings":
+                        handled = await _settings_page(interactive)
                     if handled == "rebuild":  # thinking changed: the next message builds the models again,
                         engine.clear()  # same conversation (the saved session is kept)
                         loading = _in_background(load)
                         console.print("[muted]applies from your next message[/]")
                     continue
                 ui.turn_started()
+                ui.asked = text
 
                 async def answer(text=text):
                     agent, turn = await ready()
@@ -817,6 +964,8 @@ def _since(text: str | None) -> float | None:
 
 def _complete_fix(incomplete: str) -> list[tuple[str, str]]:
     """Tab completion: fix ids, with what each one is."""
+    if here := suggest.shell_fixes(incomplete):  # this machine's own records: no need to ask a server
+        return here
     try:
         items = get_backend().fixes(limit=60)
     except Exception:  # noqa: BLE001 - completion must never print an error
@@ -920,7 +1069,7 @@ def unregister(yes: bool = typer.Option(False, "--yes", "-y", help="do not ask f
 def whoami():
     """Who you are to Sniffdog, where your workspace lives, and whether the team has everything you did."""
     me = _run(lambda: get_backend().whoami())
-    where = me.get("server") or me.get("memory")
+    where = me.get("team") or me.get("server") or me.get("memory")
     console.print(f"[bold]@{me['handle']}[/] ({'team' if me['mode'] == 'team' else 'solo'}) · {escape(str(where))}"
                   + (" [muted](admin)[/]" if me.get("admin") and me["mode"] == "team" else ""))
     if me.get("namespaces") is not None:
@@ -932,7 +1081,7 @@ def whoami():
 
         addons.need().whoami_lines(me, console)
     else:
-        console.print("[muted]solo: nothing leaves this machine. Teams: Sniffdog Team (https://sniffdog.dev/pricing)[/]")
+        console.print("[muted]solo: your fixes and their history are kept on this machine. Teams: Sniffdog Team (https://sniffdog.dev/pricing)[/]")
 
 
 @app.command(rich_help_panel="Fixes")
@@ -1096,14 +1245,14 @@ def inbox(show_all: bool = typer.Option(False, "--all", help="include items alre
 
 
 @app.command(rich_help_panel="Team")
-def comment(contract_id: str, body: str):
+def comment(contract_id: str = typer.Argument(..., autocompletion=_complete_fix), body: str = typer.Argument(...)):
     """Comment on a fix; @mentions land in that person's inbox."""
     _run(lambda: get_backend().comment(contract_id, body))
     console.print("commented")
 
 
 @app.command(rich_help_panel="Team")
-def assign(contract_id: str, handle: str):
+def assign(contract_id: str = typer.Argument(..., autocompletion=_complete_fix), handle: str = typer.Argument(...)):
     """Make someone an owner of a fix."""
     _run(lambda: get_backend().assign(contract_id, handle))
     console.print(f"assigned {contract_id} to @{handle.lstrip('@')}")
@@ -1175,7 +1324,7 @@ def gitops_sync():
 
 
 @app.command(rich_help_panel="Team")
-def watch(service: str, stop: bool = typer.Option(False, "--stop", help="stop watching")):
+def watch(service: str = typer.Argument(..., autocompletion=suggest.shell_workloads), stop: bool = typer.Option(False, "--stop", help="stop watching")):
     """Hear about approvals needed and verdicts on a service (deployment, ns/deployment or ns/*)."""
     now = _run(lambda: get_backend().watch(service, on=not stop))
     console.print("watching: " + (", ".join(now) or "nothing"))
@@ -1257,7 +1406,7 @@ def memory_add(note: str, everywhere: bool = typer.Option(False, "--everywhere",
 
 
 @memory_app.command("forget")
-def memory_forget(note_id: str):
+def memory_forget(note_id: str = typer.Argument(..., autocompletion=suggest.shell_notes)):
     """Drop a note by its id (shown by `sniffdog memory`)."""
     from .memory import Notes
 
@@ -1287,6 +1436,14 @@ from .sandbox_cli import register as _register_sandbox  # noqa: E402
 from .connect_cli import connect_cmd  # noqa: E402
 
 app.command("connect", rich_help_panel="Start here")(connect_cmd)
+
+
+@app.command("demo", rich_help_panel="Start here")
+def demo_cmd():
+    """A recorded incident: what broke, the fix, and what the test said. Needs no cluster and no model."""
+    from . import demo
+
+    demo.run()
 
 from .addons import register as _register_team  # noqa: E402
 
@@ -1318,6 +1475,22 @@ def _help_key(c):
 
 
 app.registered_commands.sort(key=_help_key)
+
+
+@app.command("help", rich_help_panel="Start here")
+def help_(ctx: typer.Context, command: Optional[list[str]] = typer.Argument(
+        None, help="One command to read about.", autocompletion=suggest.shell_commands)):
+    """Every command, or the details of one: sniffdog help try."""
+    at, words = ctx.parent, list(command or [])
+    at.meta["sniffdog.every_command"] = True
+    while words and hasattr(at.command, "resolve_command"):
+        name, found, words = at.command.resolve_command(at, words)
+        at = type(ctx)(found, info_name=name, parent=at)
+    text = at.get_help()  # printed as it is drawn, or returned when there is no colour support
+    if text:
+        typer.echo(text)
+    if not command:
+        console.print("[muted]Tab completes commands, fix ids and services in your shell: sniffdog --install-completion[/]")
 
 
 def main() -> None:

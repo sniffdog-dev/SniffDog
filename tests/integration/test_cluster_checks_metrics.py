@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from backend.harness.checks.base import METRICS, NO_METRICS
+from backend.harness.checks.base import METRICS, NOT_MEASURED
 from sniffdog import checkup, kit
 
 pytestmark = pytest.mark.skipif(not os.getenv("SNIFFDOG_TEST_CHECK_METRICS"), reason="needs a full kube-prometheus-stack")
@@ -51,4 +51,4 @@ def test_every_query_is_valid_answered_and_quiet_on_a_healthy_cluster():
     if max([float(r["value"][1]) for r in ask(queries["etcd_fsync_p99"])["data"]["result"]], default=0.0) >= 0.08:
         true_here.add("etcd_slow_disk")  # reported from 0.1 s; a reading taken a moment later may be a little lower
     assert [f for f in report["findings"] if f["severity"] != "notice" and f["check"] not in true_here] == []
-    assert {n["check"] for n in report["not_checked"] if n["why"] != NO_METRICS} == set()
+    assert {n["check"] for n in report["not_checked"] if n["why"] != NOT_MEASURED} == set()

@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import re
 
+from .masking import mask_args, mask_text
+
 
 # control characters, terminal escapes and the invisible marks that reorder or hide text
 _HIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
@@ -20,6 +22,34 @@ def change_lines(contract: dict) -> list[str]:
         out.append(first)
         out += [f"      | {more}" for more in rest]
     return out
+
+
+def moved_by_itself(contract: dict) -> list[str]:
+    """The claimed metrics this change moves whether or not it helps: memory as a share of a limit it sets, and what
+    counts as failing once it changes the check. A verdict on one of them is weak proof."""
+    moved: set[str] = set()
+    for a in contract.get("actions") or []:
+        patch = a.get("container_patch") or {}
+        if a.get("kind") == "patch_memory_limit" or ((patch.get("resources") or {}).get("limits") or {}).get("memory"):
+            moved.add("memory_usage")
+        if patch.get("probes"):
+            moved |= {"restart_count", "readiness_failures"}
+    return [e["metric"] for e in contract.get("expectations") or [] if e.get("metric") in moved]
+
+
+def history_line(contract: dict) -> str:
+    """A shipped change in one line for the history: values of env vars never, and nothing that looks like a secret."""
+    actions = []
+    for a in contract.get("actions") or []:
+        patch = a.get("container_patch")
+        if patch:
+            program = (patch.get("command") or [""])[0]
+            a = {**a, "container_patch": {
+                **patch, "env": {k: v if v is None else "…" for k, v in (patch.get("env") or {}).items()},
+                **{part: mask_args(patch[part], program) for part in ("command", "args") if patch.get(part)}}}
+        actions.append(a)
+    lines = [line.strip() for line in change_lines({"actions": actions})]
+    return mask_text("; ".join(line for line in lines if line))
 
 
 def _lines(contract: dict) -> list[str]:

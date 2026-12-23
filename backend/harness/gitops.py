@@ -42,6 +42,7 @@ from typing import Any, Callable
 import httpx
 
 from .contract import ActionKind, Evidence, FixContract, Outcome
+from .wording import moved_by_itself
 
 logger = logging.getLogger(__name__)
 
@@ -587,7 +588,8 @@ class GitOpsHook:
     def _verdict_trailers(self, contract: FixContract, evidence: Evidence) -> dict[str, str]:
         receipt = self.receipt_fn(contract.id) if self.receipt_fn else None
         # checked before and after on the workload itself is an improvement, never a proof
-        trailers = {"Sniffdog-Verdict": "improved" if evidence is Evidence.CANARY else "proven"}
+        weak = moved_by_itself(contract.model_dump(mode="json"))
+        trailers = {"Sniffdog-Verdict": "improved" if evidence is Evidence.CANARY else "weak proof" if weak else "proven"}
         if receipt:
             trailers["Sniffdog-Receipt"] = str((receipt.get("integrity") or {}).get("chain_sha256", ""))
         return trailers

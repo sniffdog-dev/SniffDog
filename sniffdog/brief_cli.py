@@ -26,7 +26,7 @@ from backend.harness import casualties as C
 
 from . import blackbox as B
 
-from . import kit
+from . import held, kit, suggest
 from .connect import in_your_shell
 
 NOW: Callable[[], float] = time.time
@@ -155,26 +155,88 @@ def _lv(v: str) -> str:
     return v.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _memory_kills(prom, key: tuple, since: float, now: float) -> tuple[int, str]:
+    """(how many of a container's restarts were OOM kills, "OOMKilled" when the last one was)."""
+    sel = 'namespace="{}",pod="{}",container="{}"'.format(*map(_lv, key))
+    step = max(15.0, (now - since) / 240)
+    counts = _prom_range(prom, f"max(kube_pod_container_status_restarts_total{{{sel}}})", since, now, step)
+    memory = _prom_range(prom, f'max(kube_pod_container_status_last_terminated_reason{{{sel},reason="OOMKilled"}})',
+                         since, now, step)
+    kills, before, last = 0, None, ""
+    for i, n in enumerate(counts):
+        if n is None:
+            continue
+        if n > (before if before is not None else n):
+            by_memory = i < len(memory) and bool(memory[i])
+            kills += int(n - before) if by_memory else 0
+            last = "OOMKilled" if by_memory else ""
+        before = n
+    return kills, last
+
+
+def _when_the_gone_died(prom, ev: C.Evidence, since: float, now: float) -> dict[tuple, list[float]]:
+    """When containers of pods that no longer exist first and last died. The API knows this of living pods only, and without
+    it nobody can say whether a change came before a death or after it."""
+    here = {((p.get("metadata") or {}).get("namespace"), (p.get("metadata") or {}).get("name")) for p in ev.pods}
+    gone = sorted((k for k in ev.prom_restarts if k[:2] not in here), key=lambda k: -ev.prom_restarts[k])[:50]
+    if not gone:
+        return {}
+    step, out = max(30, round((now - since) / 2000)), {}
+    names = "|".join(sorted({_lv(k[1]) for k in gone}))
+
+    def counts(which: str) -> dict[tuple, list[float | None]]:
+        """The lowest or highest count within each step: a pod may live and die between two of them."""
+        rows = prom.range_all(f"{which} by (namespace, pod, container) ({which}_over_time("
+                              f'kube_pod_container_status_restarts_total{{pod=~"{names}"}}[{step}s]))', since, now, step)
+        return {(m.get("namespace", ""), m.get("pod", ""), m.get("container", "")): vals for m, vals in rows}
+
+    low, high = counts("min"), counts("max")
+    for key, tops in high.items():
+        died, before = [], None
+        for i, (bottom, top) in enumerate(zip(low.get(key) or [], tops)):
+            if bottom is None or top is None:
+                continue
+            if top > (bottom if before is None else before):
+                died.append(since + (i - 1) * step)  # within the step that ends here
+            before = top
+        if died:
+            out[key] = [died[0], died[-1]]
+    return out
+
+
 def _prom_evidence(prom, ev: C.Evidence, since: float, now: float) -> None:
     window = f"{max(60, int(now - since))}s"
     for r in _prom_query(prom, f"sum by (namespace, pod, container) "
                                f"(increase(kube_pod_container_status_restarts_total[{window}])) > 0.5", now):
         m = r.get("metric") or {}
         ev.prom_restarts[(m.get("namespace", ""), m.get("pod", ""), m.get("container", ""))] = float(r["value"][1])
-    for r in _prom_query(prom, "max by (namespace, pod, container, reason) "
-                               "(kube_pod_container_status_last_terminated_reason) > 0", now):
+    reasons: dict[tuple, set] = {}  # over the whole window: a pod that is gone has no reason now
+    for r in _prom_query(prom, "max by (namespace, pod, container, reason) (max_over_time("
+                               f"kube_pod_container_status_last_terminated_reason[{window}])) > 0", now):
         m = r.get("metric") or {}
-        ev.prom_reasons[(m.get("namespace", ""), m.get("pod", ""), m.get("container", ""))] = m.get("reason", "")
+        key = (m.get("namespace", ""), m.get("pod", ""), m.get("container", ""))
+        reasons.setdefault(key, set()).add(m.get("reason", ""))
+    looked = 0
+    for key, seen in reasons.items():
+        ev.prom_reasons[key] = next(iter(seen))
+        if len(seen) > 1 and key in ev.prom_restarts and looked < 20:
+            looked += 1
+            ev.prom_memory[key], last = _memory_kills(prom, key, since, now) if "OOMKilled" in seen else (0, "")
+            ev.prom_reasons[key] = last or next(x for x in sorted(seen) if x != "OOMKilled")
     for r in _prom_query(prom, "sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total[7d])) > 0.5",
                          now):
         m = r.get("metric") or {}
         key = (m.get("namespace", ""), C.workload_of_pod_name(m.get("pod", "")))
         ev.week_restarts[key] = ev.week_restarts.get(key, 0) + float(r["value"][1])
+    ev.prom_times = _when_the_gone_died(prom, ev, since, now)
 
 
 def _by(us: dict) -> str:
     """' by @priya' when a teammate made the change; nothing when it was you."""
     return f" by @{us['by']}" if us.get("by") else ""
+
+
+SAME_MOMENT = 10  # seconds this computer's clock and the cluster's may differ
 
 
 def sniffdog_change(c: C.Casualty, window: float = 6 * 3600) -> dict:
@@ -187,10 +249,15 @@ def sniffdog_change(c: C.Casualty, window: float = 6 * 3600) -> dict:
     j = journal.last_change_before(c.namespace, c.workload, first, window)
     if not j:
         return {}
+    words = (j["detail"] or {}).get("words") or [j["words"]]
+    rollout = c.change or {}
+    if (rollout.get("minutes_before") is not None and not rollout.get("nothing")
+            and first - rollout["minutes_before"] * 60 > j["at"] + SAME_MOMENT
+            and not set(words) & set(rollout.get("words") or [])):
+        return {}  # somebody rolled out something else after it: that came closer to the death
     later = [e for e in journal.read(j["at"], namespace=c.namespace, workload=c.workload) if e["ref"] == j["ref"]]
     fate = later[-1]["kind"].split(".", 1)[-1] if later and later[-1]["kind"] != j["kind"] else ""
     tool = j["kind"].split(".", 1)[0]
-    words = (j["detail"] or {}).get("words") or [j["words"]]
     from .addons import me
 
     by = j.get("by") or ""
@@ -199,12 +266,55 @@ def sniffdog_change(c: C.Casualty, window: float = 6 * 3600) -> dict:
             "words": words, "fate": {"armed": "", "auto_undone": "undone automatically"}.get(fate, fate.replace("_", " "))}
 
 
+FIX_WATCH = 14 * 86400  # how long a shipped fix is held to what it was for
+OLD_PODS = 120  # seconds after shipping in which a pod of the old version may still die
+FOR_CAUSE = {"OOMKilled": ("memory_usage", "restart_count", "health"), "Crash": ("restart_count", "health")}
+
+
+def after_the_fix(c: C.Casualty) -> None:
+    """Say so when the trouble a shipped fix was for is back."""
+    from backend.harness import journal
+
+    if not c.last or c.cause not in FOR_CAUSE:
+        return
+    rows = journal.read(c.last - FIX_WATCH, c.last - OLD_PODS, namespace=c.namespace, workload=c.workload,
+                        kinds=("referee.shipped",))
+    fix = next((r for r in reversed(rows) if (r.get("detail") or {}).get("metric") in FOR_CAUSE[c.cause]), None)
+    if fix:
+        hours = (c.last - fix["at"]) / 3600
+        gap = f"{hours * 60:.0f} min" if hours < 1 else f"{hours:.1f} h" if hours < 48 else f"{hours / 24:.0f} days"
+        c.recurrence = f"back {gap} after fix {fix['ref']} shipped: it did not hold"
+        _keep_the_lesson(fix["ref"], fix["at"], c.last)
+
+
+def _keep_the_lesson(sid: str, shipped: float, at: float) -> None:
+    """The fix memory learns that the fix did not hold, so that it is not proposed again as one that worked."""
+    from . import guard_context as G
+
+    path = G._memory_path()
+    rows = G._rows(path, "SELECT s.contract_id AS id, a.recurred_count AS back FROM referee_submissions s JOIN attempts a "
+                         "ON a.id = s.contract_id WHERE s.id = ?", (sid,))
+    if not rows or rows[0]["back"]:
+        return
+    try:
+        from backend.harness.memory import FixMemory
+
+        memory = FixMemory(path)
+        try:
+            memory.came_back(rows[0]["id"], at, shipped)
+        finally:
+            memory.close()
+    except Exception:  # noqa: BLE001 - the brief says it either way
+        return
+
+
 def enrich(c: C.Casualty, g: Gathered, clients: kit.Kube, prom) -> None:
     """Add what changed, how it looked, and its last words to one casualty (best effort; nothing here fails it)."""
     c.change = C.change_before(c, g.evidence.replicasets)
     by_us = sniffdog_change(c)
     if by_us:
         c.change = {**c.change, "sniffdog": by_us}
+    after_the_fix(c)
     if prom is not None and c.pods and c.last:
         pod = c.pods[-1]
         sel = f'namespace="{_lv(c.namespace)}",pod="{_lv(pod)}"' + (
@@ -392,6 +502,17 @@ def render_needs(console, timers: list[dict] | None) -> None:
                       f"[muted]{escape(n.action)}[/]")
 
 
+def render_fixes(console, rows: list[dict]) -> None:
+    """The fixes that shipped lately, and whether they have been through the traffic they were made for."""
+    if not rows:
+        return
+    marks = {"held": "[ok]✓[/]", "back": "[bad]✗[/]"}
+    console.print("\n  [muted]fixes that shipped[/]")
+    for r in rows:
+        console.print(f"    {marks.get(r['state'], '[change]◷[/]')} [bold]{escape(r['ref'])}[/]  {escape(r['sentence'])}")
+    held.told([r for r in rows if r.get("new")])
+
+
 def learned_since(since: float) -> list[dict]:
     """Lessons Sniffdog adopted on its own since then (evolve/learn.py), newest first, undone ones left out."""
     try:
@@ -444,6 +565,7 @@ def render(console, b: dict, context: str, now: float, *, timers: list[dict] | N
         console.print("  [muted]also noticed[/]")
         for line in b["also_noticed"]:
             console.print(f"    [muted]·[/] {escape(line)}")
+    render_fixes(console, b.get("fixes") or [])
     render_savings(console, b.get("savings"))
     render_learned(console, learned_since(now - b["window"]["seconds"]))
     render_story(console, story or [], limit=None if full_story else 8, window=b["window"]["seconds"])
@@ -870,13 +992,25 @@ def collect(clients: kit.Kube, window: float, namespace: list[str] | None = None
     for c in casualties:
         enrich(c, g, clients, prom)
         c.next_step, c.next_note = C.next_step(c, metrics=bool(g.prometheus))  # what changed may sharpen it
+    _keep_names(clients.context, g, casualties, whole=not namespace)
     b = make_brief(g, casualties, minor, since=start, now=now, window=window)
     b["context"] = clients.context
     b["heading"] = forecast(prom, names, g.evidence, now) if prom is not None else []
+    b["fixes"] = held.check(prom, now, clients.context or "")
     b["savings"] = savings(prom, names, g.evidence, now) if prom is not None else {"items": [], "total": 0, "count": 0}
     if prom is None:
         b["notes"] = list(b.get("notes") or []) + ["no metrics history (no Prometheus), so nothing could be forecast"]
     return b, g
+
+def _keep_names(context: str, g: "Gathered", casualties: list, whole: bool) -> None:
+    """The services this look saw, so that they can be offered while someone types."""
+    from . import suggest
+
+    seen = [((d.get("metadata") or {}).get("namespace") or "", (d.get("metadata") or {}).get("name") or "")
+            for d in g.evidence.deployments]
+    if seen:
+        suggest.keep_names(context, seen, [c.ref for c in casualties if c.still_dying], whole)
+
 
 def on_timer(now: float) -> list[dict]:
     """Changes made with `sniffdog try` that are still on their undo timer (on a team, everyone's)."""
@@ -1001,9 +1135,33 @@ def render_story(console, rows: list[dict], *, limit: int | None = 8, window: fl
     console.print(Padding(t, (0, 0, 0, 4)))
 
 
+def _bye(console, now: float, until: str, namespace, all_namespaces: bool, system: bool, as_json: bool) -> None:
+    """Can I log off? (sniffdog/leaving.py)"""
+    from contextlib import nullcontext
+
+    from . import leaving, telemetry
+
+    try:
+        back = leaving.back_at(now, until)
+    except ValueError as e:
+        kit.say_error(escape(str(e)), 2)
+    clients = CLIENTS()
+    with nullcontext() if as_json else console.status("[muted]looking at what could need you before you are back…[/]", spinner="dots"):
+        b, g = kit.guarded(lambda: collect(clients, 86400.0, namespace, all_namespaces, system, now, cluster=True), clients.context)
+        a = leaving.answer(b, g.evidence, now, back)
+    if as_json:
+        typer.echo(json.dumps(a, indent=2, default=str))
+        return
+    leaving.show(console, a)
+    if not namespace:  # one namespace is not the whole evening: only a full look is held against what happened
+        leaving.said(clients.context, a, now)
+    telemetry.event("bye", answer=a["answer"])
+
+
 def brief(
     since: str = typer.Option("24h", "--since", help="how far back: 90m, 24h, 7d"),
-    namespace: Optional[list[str]] = typer.Option(None, "--namespace", "-n", help="only these namespaces (repeatable)"),
+    namespace: Optional[list[str]] = typer.Option(None, "--namespace", "-n", help="only these namespaces (repeatable)",
+                                                  autocompletion=suggest.shell_namespaces),
     all_namespaces: bool = typer.Option(False, "--all-namespaces", "-A", help="every namespace, system ones included"),
     system: bool = typer.Option(False, "--system", help="include kube-system and other system namespaces"),
     everything: bool = typer.Option(False, "--all", help="everything the cluster checks found, with the evidence"),
@@ -1013,6 +1171,10 @@ def brief(
                                                     "and events are kept for the next brief)"),
     as_json: bool = typer.Option(False, "--json", help="the brief as JSON"),
     html_file: Optional[Path] = typer.Option(None, "--html", help="also write the brief to one self-contained HTML file"),
+    bye: bool = typer.Option(False, "--bye", help="can I log off? One answer: what will not wait until you are back, and "
+                                                  "what happens while you are away"),
+    until: str = typer.Option("", "--until", help="with --bye: when you are back (07:30, 14h, 3d); the next working "
+                                                  "morning at 09:00 if you don't say"),
     slack: Optional[str] = typer.Option(None, "--slack", help="post it to Slack: 'app' (buttons; sniffdog setup --slack), an "
                                                               "incoming-webhook URL, or 'env' (SNIFFDOG_SLACK_WEBHOOK)"),
     slack_logs: bool = typer.Option(False, "--slack-logs", help="include last log lines in the Slack post"),
@@ -1029,7 +1191,7 @@ def brief(
     """What happened, and why: what died, what is on an undo timer, and what was changed. Read-only.
 
     Works with no model and no Prometheus. --live keeps it open and records each death as it happens."""
-    from .timeline_cli import events
+    from .timeline_cli import found
 
     console = _console()
     window = parse_since(since)
@@ -1049,8 +1211,12 @@ def brief(
                           "job instead (it is a secret).[/]")
         return
     now = NOW()
+    if bye:
+        return _bye(console, now, until, namespace, all_namespaces, system, as_json)
     timers = on_timer(now)
-    story = events(now - window, namespace or None)
+    story, note = found(now - window, namespace or None)
+    if note and not as_json:
+        console.print(f"  [muted]{escape(note[0].upper() + note[1:])}.[/]")
     # what was recorded (here, and on a team by everyone) is shown even when the cluster cannot be reached: the
     # client is lazy, so an unreachable cluster fails on the first read as often as on connecting
     status = None

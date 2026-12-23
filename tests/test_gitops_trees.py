@@ -41,7 +41,7 @@ def test_a_proven_fix_pushes_its_own_branch_with_trailers_and_the_tree_goes_afte
     assert pr["branch"] == "sniffdog/fix/fc_tree1"
     bare, _ = remote
     msg = show(bare, "sniffdog/fix/fc_tree1")
-    assert "Sniffdog-Contract: fc_tree1" in msg and "Sniffdog-Verdict: proven" in msg and "Sniffdog-Receipt: " in msg
+    assert "Sniffdog-Contract: fc_tree1" in msg and "Sniffdog-Verdict: weak proof" in msg and "Sniffdog-Receipt: " in msg
     tree = hook.repo.tree_path("fc_tree1")
     assert tree.exists()
     prs.final = "merged"
@@ -103,7 +103,7 @@ def test_an_agent_fix_is_committed_at_submission_and_pushed_only_on_promotion(re
     p = run(ref.promote(s["submission_id"], approved_by="alice"))
     assert p["promotion"] == "pr_opened" and p["production_touched"] is False and ex.applied == []
     msg = show(bare, s["git"]["branch"])
-    assert "Sniffdog-Agent: agent:bits" in msg and "Sniffdog-Verdict: proven" in msg
+    assert "Sniffdog-Agent: agent:bits" in msg and "Sniffdog-Verdict: weak proof" in msg
 
 
 def test_stale_trees_are_pruned(remote):

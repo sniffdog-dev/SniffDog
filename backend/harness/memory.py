@@ -300,6 +300,19 @@ class FixMemory:
             detail[key] = value
             self._db.execute("UPDATE attempts SET detail=? WHERE id=?", (json.dumps(detail, default=str), contract_id))
 
+    def came_back(self, contract_id: str, at: float, shipped: float | None = None) -> bool:
+        """The trouble a shipped fix was for is back: kept with the fix, once, so that it is never taught as one that worked."""
+        with self._db.transaction():
+            row = self._db.execute("SELECT detail, finished_at, recurred_count FROM attempts WHERE id=?" + self._db.for_update,
+                                   (contract_id,)).fetchone()
+            if not row or row["recurred_count"]:
+                return False
+            detail = json.loads(row["detail"])
+            detail["came_back"] = {"at": at, "after_s": max(0.0, at - (shipped or row["finished_at"] or at))}
+            self._db.execute("UPDATE attempts SET recurred_count=1, last_recurred_at=?, detail=? WHERE id=?",
+                             (at, json.dumps(detail, default=str), contract_id))
+        return True
+
     def record_outcome(
         self,
         contract_id: str,

@@ -21,7 +21,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
 
-from . import typing_ahead
+from . import feed, typing_ahead
 from .looks import AMBER, GREEN, RED, WIDE, SafeConsole, clean, keys
 
 # What approving a canary does to the cluster, said before the person approves it.
@@ -42,6 +42,7 @@ THEME = Theme({
 
 SLASH_COMMANDS = {
     "/help": "show this list",
+    "/more": "the rest of the last answer",
     "/doctor": "check the model, the cluster, your permissions and the metrics again",
     "/memory": "what the agent remembers about your systems",
     "/remember": "/remember <note>: keep a fact for future sessions",
@@ -51,6 +52,7 @@ SLASH_COMMANDS = {
     "/scorecard": "how each connected AI agent's fixes did against an unchanged copy",
     "/thinking": "how hard the model thinks (off, between steps, adaptive) and the effort; /thinking adaptive high",
     "/verdict": "/verdict <submission id>: one agent fix's verdict card",
+    "/settings": "switch features on and off: suggestions, memory, thinking and more",
     "/clear": "clear the screen",
     "/exit": "leave (same as ctrl-d); the session is saved",
 }
@@ -116,6 +118,8 @@ def call_line(name: str, args: dict) -> str:
         line = "scorecard"
     elif name == "what_died":
         line = f"sniffdog brief --since {a.get('hours', 24):g}h" + (f" -n {a['namespace']}" if a.get("namespace") else "")
+    elif name == "can_i_leave":
+        line = "sniffdog bye" + (f" --until {a['until']}" if a.get("until") else "")
     elif name == "what_changed":
         line = f"sniffdog brief --timeline --since {a.get('hours', 12):g}h" + (f" -n {a['namespace']}" if a.get("namespace") else "")
     elif name == "remember":
@@ -253,6 +257,7 @@ class ChatUI:
         self.meter = meter
         self.checks = list(checks or [])  # what this session is connected to (doctor.Check)
         self._turn_start = (0.0, 0)
+        self.box = None  # the input line's suggestions (suggest.Box), told what the tools answered
         self._pending: dict[str, str] = {}  # call id -> its line, printed when the result arrives
         self._last_problem: str | None = None
         self._began: float | None = None  # when this answer started
@@ -261,6 +266,7 @@ class ChatUI:
         self._changing = ""  # the approved change that is running now, if any
         self._tested, self._race_at, self._race_rows = "", 0.0, []  # the submission being tested, and its picture
         self._writing = ""  # the answer so far, shown under the spinner until the whole message arrives
+        self.asked, self._whole = "", ""  # what the person asked, and the last answer in full
 
     def turn_started(self) -> None:
         self._began, self._changing = time.monotonic(), ""
@@ -341,9 +347,11 @@ class ChatUI:
         """The last few lines of the answer being written, wrapped to the terminal."""
         import textwrap
 
+        from . import answer
+
         width = max(20, self.console.width - 6)
         lines: list[str] = []
-        for paragraph in clean(self._writing).strip().splitlines():
+        for paragraph in answer.plain(clean(self._writing)).strip().splitlines():
             lines += textwrap.wrap(paragraph, width) or [""]
         return lines[-rows:]
 
@@ -412,10 +420,27 @@ class ChatUI:
     def message(self, text: str) -> None:
         from rich.markdown import Markdown  # loaded with the first answer
 
+        from . import answer, settings
+
         self._writing = ""  # the preview gives way to the finished, rendered message
         self._relabel()
-        self._quiet(lambda: (self.console.print(), self.console.print(Markdown(text.strip())),
-                             self.console.print()))
+        self._whole = answer.plain(text.strip())
+        said, hidden = answer.short(self._whole, self.asked, self.console.width) if settings.on("short") else (self._whole, 0)
+
+        def show():
+            self.console.print()
+            self.console.print(Markdown(said))
+            if hidden:
+                self.console.print(f"  [muted]… {hidden} more lines: /more[/]")
+            self.console.print()
+
+        self._quiet(show)
+
+    def more(self) -> None:
+        """The last answer, all of it."""
+        from rich.markdown import Markdown
+
+        self.console.print(Markdown(self._whole) if self._whole else "[muted]no answer yet[/]")
 
     def _call(self, name: str, line: str, went: bool | None = None) -> None:
         """A step, with how it went at its start (None: not known yet)."""
@@ -435,6 +460,9 @@ class ChatUI:
         self._relabel()
 
     def result(self, name: str, text: str, call_id: str | None = None) -> None:
+        text, remembered = feed.split(text)
+        if self.box is not None:
+            self.box.happened(name, text)
         line = self._pending.pop(call_id, None) if call_id is not None else None
         if name == self._changing:
             self._changing = ""
@@ -455,6 +483,9 @@ class ChatUI:
             else:
                 self._last_problem = problem
                 self.console.print(f"    [muted]└[/] {cross}{escape(problem)}")
+            for note in remembered:  # what memory put beside it: the person sees what the model was reminded of
+                self.console.print(f"    [accent]↺[/] [muted]remembered:[/] {escape(clean(note))}", no_wrap=True,
+                                   overflow="ellipsis")
 
         self._quiet(show)
         self._relabel()
@@ -522,9 +553,17 @@ class ChatUI:
         try:
             show()
             typing_ahead.forget()
-            answer = (await ask("approve? › ")).strip()
+            answer = said = (await ask("approve? › ")).strip()
+            if plain_yes(answer):
+                answer = "y"
+            elif sounds_like_yes(answer):  # neither a yes to act on nor a no to record: ask
+                self.console.print("  [muted]Is that a yes to exactly the change above?[/]")
+                typing_ahead.forget()
+                answer = (await ask("y or n › ")).strip()
+                answer = answer if answer.lower() not in ("", "n", "no") else said
             if code and answer.lower() in ("y", "yes"):
                 answer = (await ask(f"type {code} to approve › ")).strip()
+                answer = "" if answer.lower() in ("y", "yes") else answer
         except (KeyboardInterrupt, EOFError):  # nothing is approved by leaving
             answer = ""
         finally:
@@ -647,6 +686,23 @@ class CanaryView:
         self.console.print()  # a gap before whatever prints next
 
 
+# A yes and nothing else. "Yes, test it" is no yes to shipping, and "yes, but …" is no yes at all: those are asked again.
+_YES = re.compile(r"y|yes(?: (?:please|go ahead|do it|ship it|do that|go for it))*")
+_YES_LIKE = re.compile(r"(?:y|yes|yep|yeah|yup|sure|ok|okay|approved?|ship it|go ahead|do it|go for it|lgtm)\b.*", re.S)
+
+
+def _bare(answer: str) -> str:
+    return " ".join(re.sub(r"[,.!]", " ", answer.lower()).split())
+
+
+def plain_yes(answer: str) -> bool:
+    return bool(_YES.fullmatch(_bare(answer)))
+
+
+def sounds_like_yes(answer: str) -> bool:
+    return bool(_YES_LIKE.fullmatch(_bare(answer)))
+
+
 def proof_bar(lower: float, upper: float, effect: float, *, span: float = 1.0, width: int = 41) -> Text:
     """The causal 95% confidence sequence on a -span..+span axis. The filled run is the interval, the dot is the
     estimate, and the bar marks zero: an interval entirely right of zero is a proven benefit, one that straddles
@@ -687,7 +743,7 @@ def outcome_card(console: Console, contract_id: str, result: dict, status_markup
 
 # ── the referee: a verdict reads as one card that leads with the answer ──────────────
 
-_WORD_STYLE = {"proven": "ok", "resolved": "ok", "improved": "ok", "not improved": "change", "applying": "accent",
+_WORD_STYLE = {"proven": "ok", "weak proof": "change", "resolved": "ok", "improved": "ok", "not improved": "change", "applying": "accent",
                "not proven": "change", "not undone": "bad", "made things worse": "bad", "couldn't tell": "change",
                "blocked": "change", "rejected": "muted", "waiting for approval": "accent", "testing": "accent"}
 
@@ -724,15 +780,20 @@ def verdict_card(view: dict) -> Panel:
         missing = [m.replace("_", " ") for m in guards.get("unchecked") or []]
         rows.add_row("also watched", escape(g) + (f"  [muted](no data here for {escape(', '.join(missing))})[/]"
                                                   if missing else ""))
-    rows.add_row("your deployment", "[change]changed[/]" if view.get("production_touched") else "not changed")
-    if view.get("promotion"):
-        rows.add_row("promotion", escape(view["promotion"].replace("_", " ")))
+    promotion = view.get("promotion")
+    put_back = view.get("put_back")
+    rows.add_row("your deployment", "changed for the test, then put back" if put_back else
+                 "[change]changed[/]" if view.get("production_touched") else "not changed")
+    if promotion and promotion != "applied_as_test":
+        rows.add_row("promotion", escape(promotion.replace("_", " ")))
+    if view.get("since_shipped"):
+        rows.add_row("since it shipped", escape(view["since_shipped"]))
     if words == "waiting for approval":
         how = ("changes the deployment itself; undone if it does not help" if view.get("on_copy") is False
                else "tests it on a copy")
         rows.add_row("approve", f"[accent]sniffdog referee approve {escape(sid)}[/]  [muted]{how}[/]")
         rows.add_row("reject", f"[accent]sniffdog referee reject {escape(sid)} --reason \"...\"[/]")
-    elif words == "proven" and not view.get("promotion"):
+    elif words in ("proven", "weak proof") and not view.get("promotion"):
         rows.add_row("promote", f"[accent]sniffdog referee promote {escape(sid)}[/]  [muted]ships it[/]")
         rows.add_row("decline", f"[accent]sniffdog referee reject {escape(sid)} --reason \"...\"[/]")
     body = Group(Text(view.get("sentence", ""), style=f"bold {style}".strip()), Text(""), rows)

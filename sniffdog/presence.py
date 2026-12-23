@@ -47,8 +47,9 @@ def _ago(seconds: float) -> str:
 
 
 def night_mode_on() -> bool:
-    return (os.getenv("CLAUDE_PLUGIN_OPTION_NIGHT_MODE") or os.getenv("SNIFFDOG_NIGHT_MODE") or "on").strip().lower() \
-        not in ("off", "0", "false", "no")
+    from . import settings
+
+    return settings.on("night")
 
 
 # ── being here ───────────────────────────────────────────────────────────────

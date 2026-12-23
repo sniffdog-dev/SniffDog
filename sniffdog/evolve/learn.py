@@ -36,7 +36,9 @@ MAX_PER_RUN = 3
 
 
 def enabled() -> bool:
-    return os.getenv("SNIFFDOG_LEARN", "on").strip().lower() not in ("off", "0", "false", "no")
+    from .. import settings
+
+    return settings.on("learn")
 
 
 # ── starting it ──────────────────────────────────────────────────────────────

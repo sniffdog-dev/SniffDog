@@ -15,7 +15,7 @@ from rich.markup import escape
 
 from backend.harness import kube
 from backend.harness.casualties import is_system
-from backend.harness.checks.base import AREAS, METRICS, NO_METRICS, RESOURCES, Report, Snapshot, run
+from backend.harness.checks.base import AREAS, METRICS, NO_METRICS, NOT_MEASURED, RESOURCES, Report, Snapshot, run
 
 from . import looks
 
@@ -130,14 +130,21 @@ def _fix_words(fix: dict) -> str:
                                                       for p in service["ports"])
 
 
+def without_metrics(not_checked: list[dict]) -> str:
+    """The checks that found no metrics to read, in words: no Prometheus, or one that does not collect them."""
+    need = sum(n["why"] == NO_METRICS for n in not_checked)
+    unmeasured = sum(n["why"] == NOT_MEASURED for n in not_checked)
+    return (f" · {need} more need Prometheus" if need else "") + (
+        f" · {unmeasured} {'has' if unmeasured == 1 else 'have'} no data in your Prometheus" if unmeasured else "")
+
+
 def render(console, report: dict, *, everything: bool = False) -> None:
     """What is wrong in the cluster, worst first: one thing, why, and the next step."""
     found, ran = report["findings"], sum(report["checked"].values())
     shown = found if everything else [f for f in found if f["severity"] != "notice"][:SHOWN]
-    skipped = list(dict.fromkeys(AREAS[n["area"]] for n in report["not_checked"] if n["why"] != NO_METRICS))
-    blind = sum(n["why"] == NO_METRICS for n in report["not_checked"])
-    unchecked = (f" · not checked: {', '.join(skipped)}" if skipped else "") + (
-        f" · {blind} more need Prometheus" if blind else "")
+    skipped = list(dict.fromkeys(AREAS[n["area"]] for n in report["not_checked"]
+                                 if n["why"] not in (NO_METRICS, NOT_MEASURED)))
+    unchecked = (f" · not checked: {', '.join(skipped)}" if skipped else "") + without_metrics(report["not_checked"])
     if not ran:
         console.print(f"\n  [change]the cluster itself could not be checked{unchecked}[/]")
         return

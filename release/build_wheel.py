@@ -126,6 +126,8 @@ def check_wheel(whl: Path, expect: tuple[str, ...] = ("sniffdog", "backend"), *,
     for pkg in expect:
         if not any(n.split(".")[0] == pkg for n in native):
             problems.append(f"compiled package missing: {pkg}")
+    if models and f"{MODELS_DIR}/minilm-l6.onnx" not in names:
+        problems.append("the search model is missing")
     if models and f"{MODELS_DIR}/toto2-4m.onnx" not in names:
         problems.append(f"the forecaster model is missing: {MODELS_DIR}/toto2-4m.onnx")
     return problems

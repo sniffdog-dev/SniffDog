@@ -21,14 +21,15 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 
 # how a death is named, most telling first (a crash-looping pod whose last exit was an OOM kill is an OOM story)
-CAUSE_ORDER = ["OOMKilled", "ImagePull", "ConfigError", "Crash", "Evicted", "Unschedulable", "RolloutStuck"]
+CAUSE_ORDER = ["OOMKilled", "ImagePull", "ConfigError", "Crash", "Interrupted", "Evicted", "Unschedulable", "RolloutStuck"]
 CAUSE_WORDS = {"OOMKilled": "OOMKilled", "ImagePull": "can't pull its image", "ConfigError": "can't start: config",
-               "Crash": "crashed", "Evicted": "evicted", "Unschedulable": "can't be scheduled",
+               "Crash": "crashed", "Interrupted": "cut off when its node stopped", "Evicted": "evicted", "Unschedulable": "can't be scheduled",
                "RolloutStuck": "rollout stuck"}
 # a single event of these is worth a dossier; a single plain crash goes to "also noticed"
 SERIOUS = {"OOMKilled", "ImagePull", "ConfigError", "Evicted", "Unschedulable", "RolloutStuck"}
 PULL = {"ImagePullBackOff", "ErrImagePull", "InvalidImageName", "ErrImageNeverPull"}
 CONFIG = {"CreateContainerConfigError", "CreateContainerError", "RunContainerError"}
+CUT_OFF = {"Unknown", "ContainerStatusUnknown"}  # what the runtime writes when the node went down under a container
 UNSCHEDULABLE_AFTER = 300.0
 SYSTEM_NAMESPACES = re.compile(r"^(kube-.*|.*-system|local-path-storage)$")
 ERRORISH = re.compile(r"(error|exception|fatal|panic|killed|traceback|out of memory|oom|refused|denied|timeout|"
@@ -213,7 +214,9 @@ def deaths_from_pod(pod: dict, since: float, now: float) -> tuple[list[Death], l
         finished = ts(last.get("finishedAt"))
         if not restarts or not last or finished is None or finished < since:
             continue
-        cause = "OOMKilled" if last.get("reason") == "OOMKilled" else "Crash"
+        cause = _cause_of(last.get("reason") or "")
+        if cause not in ("OOMKilled", "Interrupted"):
+            cause = "Crash"
         # every restart of a pod that started inside the window is a death we can count exactly;
         # a pod older than the window may have restarted before it began, so its count is a lower bound
         exact = started >= since
@@ -275,6 +278,8 @@ class Evidence:
     recorded_events: list = field(default_factory=list)  # archived warning events
     prom_restarts: dict = field(default_factory=dict)  # (ns, pod, container) -> restarts in the window
     prom_reasons: dict = field(default_factory=dict)  # (ns, pod, container) -> last terminated reason
+    prom_memory: dict = field(default_factory=dict)  # (ns, pod, container) -> how many of its restarts were OOM kills
+    prom_times: dict = field(default_factory=dict)  # (ns, pod, container) -> when it first and last died, of pods that are gone
     history: list = field(default_factory=list)  # black-box deaths of the last 14 days (for recurrence)
     week_restarts: dict = field(default_factory=dict)  # (ns, workload) -> restarts in the last 7 days (Prometheus)
 
@@ -394,6 +399,18 @@ def build(ev: Evidence, since: float, now: float, namespaces: set[str] | None = 
                 c.pods.append(pod)
             c.container = c.container or container
         per_container[key]["prometheus"] = max(per_container[key].get("prometheus", 0), n)
+        times[(ns, _workload_for(by, ns, pod))] += ev.prom_times.get((ns, pod, container)) or []
+
+    # a pod only remembers its last death: Prometheus knows which of the earlier ones were memory kills
+    for (ns, pod, container), n in ev.prom_memory.items():
+        mine = {k: s for k, s in per_container.items() if k[:3] == (ns, pod, container)}
+        if not n or not mine or any("blackbox" in s for s in mine.values()):
+            continue
+        for (*_, cause), sources in mine.items():
+            if cause in ("Crash", "Interrupted"):
+                sources.update({src: max(1, count - n) for src, count in sources.items()})
+        memory = per_container[(ns, pod, container, "OOMKilled")]
+        memory["prometheus"] = max(memory.get("prometheus", 0), n)
 
     # counts: per container, the best source wins; never add sources together (they see the same deaths)
     for (ns, pod, container, cause), sources in per_container.items():
@@ -432,8 +449,10 @@ def _cause_of(reason: str) -> str:
         return "ImagePull"
     if reason in CONFIG or reason == "ConfigError":
         return "ConfigError"
-    if reason in ("Evicted", "Unschedulable", "RolloutStuck"):
+    if reason in ("Evicted", "Unschedulable", "RolloutStuck", "Interrupted"):
         return reason
+    if reason in CUT_OFF:
+        return "Interrupted"
     if reason == "ProgressDeadlineExceeded":
         return "RolloutStuck"
     return "Crash"
@@ -449,6 +468,9 @@ def mebibytes(q) -> float | None:
 
 
 # ── what changed before it ───────────────────────────────────────────────────
+
+FIRST_ROLLOUT = "first rollout of this Deployment"
+
 
 def change_before(c: Casualty, replicasets: list[dict], window_hours: float = 6.0) -> dict:
     """The rollout that came closest before the first death, as words ({} when it is not a Deployment)."""
@@ -482,7 +504,7 @@ def change_before(c: Casualty, replicasets: list[dict], window_hours: float = 6.
                 "words": [f"nothing in the {window_hours:g} hours before the first"]}
     older = [m for m in mine if m[0] < rev]
     if not older:
-        return {"revision": rev, "minutes_before": gap / 60, "words": ["first rollout of this Deployment"]}
+        return {"revision": rev, "minutes_before": gap / 60, "words": [FIRST_ROLLOUT]}
     from .undo import describe_template
 
     prev = older[-1][2]
@@ -576,6 +598,24 @@ def _ordinal(n: int) -> str:
 
 # ── what to do next ──────────────────────────────────────────────────────────
 
+_MISSING_ENTRY = re.compile(r"couldn't find key (\S+) in (Secret|ConfigMap) (?:\S+/)?([a-z0-9.-]+)", re.I)
+_MISSING_OBJECT = re.compile(r'(secret|configmap) "([^"]+)" not found', re.I)
+
+
+def _missing(c: Casualty) -> tuple[str, str] | None:
+    """What a pod that cannot be configured waits for, by name, when Kubernetes said it."""
+    ns = c.namespace
+    if m := _MISSING_ENTRY.search(c.message):
+        entry, kind, name = m[1], m[2].lower(), m[3]
+        return (f"kubectl -n {ns} describe {kind} {name}",
+                f"it has no entry called {entry}: add it, and the waiting pods start by themselves")
+    if m := _MISSING_OBJECT.search(c.message):
+        kind, name = m[1].lower(), m[2]
+        return (f"kubectl -n {ns} get {kind}s",
+                f"there is no {kind} {name} in {ns}: create it, and the waiting pods start by themselves")
+    return None
+
+
 def next_step(c: Casualty, *, metrics: bool = False) -> tuple[str, str]:
     """(one command, a short note) chosen by cause, handing off to the Sniffdog feature that fits. No model is
     called: this works with nothing configured.
@@ -587,7 +627,12 @@ def next_step(c: Casualty, *, metrics: bool = False) -> tuple[str, str]:
     pod = c.pods[0] if c.pods else ""
     change = c.change or {}
     words = list(change.get("words") or []) if not change.get("nothing") else []
+    first = words == [FIRST_ROLLOUT]
+    if first or words == ["restarted"]:  # no earlier version, or the same settings again: nothing to put back
+        words = []
     by_us = change.get("sniffdog") or {}
+    if c.cause == "OOMKilled" and words and all(w.startswith("memory limit ") and _more_memory(w) for w in words):
+        words, by_us = [], {}  # it was given more memory and died again: less is not the answer
     changed = bool(words or by_us)
     image_change = next((x for x in words if x.startswith("image ")), "")
     since = (" since " + image_change.split("→")[-1].strip().split(" ")[0]) if image_change else ""
@@ -603,22 +648,26 @@ def next_step(c: Casualty, *, metrics: bool = False) -> tuple[str, str]:
     if cause == "OOMKilled":
         if deployment and metrics and c.memory_limit_mi:
             lim = c.memory_limit_mi
-            sizes = ",".join(f"{_round_mi(lim * f)}Mi" for f in (1.0, 1.25, 1.5))
+            sizes = ",".join(f"{_round_mi(lim * f)}Mi" for f in (1.5, 2, 3))
             return (f"sniffdog tune {ns}/{w} --memory {sizes} --goal smallest",
-                    "finds the smallest limit that stops the kills, on copies taking live traffic")
+                    "compares these limits on copies taking live traffic, and rules out sizes too close to the one it died at")
         return f'sniffdog ask "why is {ns}/{w} OOMKilled{since}?"', ""
     if cause == "ImagePull":
         img = c.image or "its image"
         return (f"kubectl -n {ns} describe pod {pod}" if pod else f"kubectl -n {ns} get pods",
                 f"check that {img} exists and that the cluster may pull it (tag, registry login, imagePullSecrets)")
     if cause == "ConfigError":
-        return (f"kubectl -n {ns} describe pod {pod}" if pod else f"kubectl -n {ns} get pods",
+        return _missing(c) or (f"kubectl -n {ns} describe pod {pod}" if pod else f"kubectl -n {ns} get pods",
                 "usually a Secret or ConfigMap (or one of its keys) that the pod refers to does not exist")
     if cause == "Unschedulable":
         return (f"kubectl -n {ns} describe pod {pod}" if pod else f"kubectl -n {ns} get pods",
                 f"the scheduler says: {c.message}" if c.message else "")
     if cause == "Evicted":
         return f'sniffdog ask "why are {ns}/{w} pods being evicted?"', c.message
+    if cause == "Interrupted":
+        return "sniffdog brief --all", "the container did not fail by itself: look at the node it ran on"
+    if cause == "RolloutStuck" and first:
+        return f"kubectl -n {ns} describe deploy {w}", "its first version never became ready, so there is none to go back to"
     if cause == "RolloutStuck":
         return (f"sniffdog try -- kubectl -n {ns} rollout undo deploy/{w}",
                 "rolls back to the previous revision with an undo timer, so it can be undone too")
@@ -627,6 +676,12 @@ def next_step(c: Casualty, *, metrics: bool = False) -> tuple[str, str]:
                 "a walled copy to re-apply the change in and watch it fail, without touching production")
     code = f" with exit {c.exit_code}" if c.exit_code not in (None, 0) else ""
     return f'sniffdog ask "why does {ns}/{w} crash{code}{since}?"', ""
+
+
+def _more_memory(words: str) -> bool:
+    old, _, new = words.rpartition(" → ")
+    was, now = mebibytes(old.rsplit(" ", 1)[-1]), mebibytes(new.split(" ", 1)[0])
+    return bool(was and now and now > was)
 
 
 def _round_mi(x: float) -> int:

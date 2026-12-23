@@ -42,7 +42,8 @@ def check_model(deep: bool = True) -> Check:
         found = llm.find_local()
         where = f"{found[2]} at {found[0]}" if found else "a local server"
         backup = f" · {len(chain) - 1} API model{'s' if len(chain) > 2 else ''} as fallback" if len(chain) > 1 else ""
-        return Check("model", True, f"{model} on this machine{backup}", more=f"served by {where}; nothing leaves it")
+        return Check("model", True, f"{model} on this machine{backup}", more=f"served by {where}; your questions and evidence stay here"
+                     + (" unless a fallback answers" if len(chain) > 1 else ""))
     if provider not in llm.PROVIDERS:
         return Check("model", True, f"{spec}{extra} · not checked (no key needed)")
     key = store.get(provider)

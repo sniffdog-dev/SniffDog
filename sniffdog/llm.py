@@ -206,6 +206,9 @@ def effective_chain(env, config: LLMConfig) -> list[str]:
 
 # ── a model served on this machine ──────────────────────────────────────────
 
+# A server that is down refuses at once; one that works may need minutes to read the first question without a GPU. A plain
+# number, because newer client libraries refuse an httpx.Timeout.
+LOCAL_SECONDS = 600.0
 LOCAL_SERVERS = (("mistral.rs", "http://127.0.0.1:1234/v1"), ("Ollama", "http://127.0.0.1:11434/v1"))
 _LOCAL: dict[str, tuple[str, str, str] | None] = {}
 
@@ -457,8 +460,13 @@ def build_model(spec: str, *, keys: KeyStore | None = None):
         found = find_local()
         url = os.getenv("SNIFFDOG_LOCAL_URL") or LLMConfig.load().local_url or (found[0] if found else
                                                                                LOCAL_SERVERS[0][1])
-        return ChatOpenAI(model=name or (found[1] if found else "bloodhound"), api_key="local", base_url=url,
-                          temperature=0, max_retries=0, timeout=120)  # a failure hands over to the API fallback
+        model = name or (found[1] if found else "bloodhound")
+        # A bloodhound model answers directly. Ollama turns thinking on unless told not to, and then files the whole
+        # answer as thinking, which nobody sees. mistral.rs and other people's models keep their own defaults.
+        quiet = "bloodhound" in model.lower() and url.rstrip("/") != LOCAL_SERVERS[0][1]
+        return ChatOpenAI(model=model, api_key="local", base_url=url,
+                          temperature=0, timeout=LOCAL_SECONDS, max_retries=0,  # a failure hands over to the fallback
+                          **({"reasoning_effort": "none"} if quiet else {}))
     if provider not in PROVIDERS:  # ollama:..., or anything LangChain knows by itself
         from langchain.chat_models import init_chat_model
 

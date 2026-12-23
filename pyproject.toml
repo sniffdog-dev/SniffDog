@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sniffdog"
-version = "0.4.0"
+version = "0.4.1"
 description = "Know whether a fix worked: an on-call agent for Kubernetes."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -30,6 +30,8 @@ dependencies = [
     "rich>=15",
     "prompt_toolkit>=3.0.52",
     "textual>=8.2,<9",  # the home screen (`sniffdog` with no arguments)
+    "rapidfuzz>=3.9,<5",  # a typo in a service's name still finds it
+    "textual-autocomplete>=4.0.6,<5",  # the list of names in the home screen's boxes
     "keyring>=25",  # model API keys live in the OS keychain (sniffdog setup)
     "ruamel.yaml>=0.18,<0.20",  # GitOps edits that keep comments and formatting
     "kubernetes>=29.0.0",
@@ -43,7 +45,7 @@ dependencies = [
 [project.optional-dependencies]
 laya = ["laya>=0.4"]
 ollama = ["langchain-ollama>=1.0"]  # SNIFFDOG_AGENT_MODEL=ollama:<model>
-dev = ["pytest>=7.0", "pytest-cov>=4.0", "pytest-asyncio>=0.21.0", "py-pglite[psycopg]>=0.5"]  # real Postgres in tests, no Docker (needs Node.js)
+dev = ["pytest>=7.0", "pytest-cov>=4.0", "pytest-asyncio>=0.21.0", "py-pglite[psycopg]>=0.5", "pyflakes>=3"]  # real Postgres in tests, no Docker (needs Node.js)
 
 [project.scripts]
 sniffdog = "sniffdog.cli:main"

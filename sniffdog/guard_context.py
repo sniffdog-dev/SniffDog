@@ -248,6 +248,11 @@ def outcome_words(status: str, contract: dict | None = None, resolved: bool | No
     if status == "confirmed" and (evidence == "canary" or any(
             a.get("kind") in _NOT_ON_A_COPY for a in (contract or {}).get("actions") or [])):
         return "improved, not tested on a copy"
+    if status == "confirmed" and contract:
+        from backend.harness.wording import moved_by_itself
+
+        if moved_by_itself(contract):
+            return "weak proof"
     return OUTCOME_WORDS.get(status, status.replace("_", " "))
 
 

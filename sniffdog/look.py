@@ -37,6 +37,20 @@ def what_died(hours: float = 24, namespace: str = "") -> dict:
         "missing": b["missing"]}
 
 
+def can_i_leave(until: str = "") -> dict:
+    """Can the person log off, and what happens before they are back? The answer of `sniffdog bye`, as data."""
+    from . import kit, leaving
+    from .brief_cli import collect
+
+    now = time.time()
+    back = leaving.back_at(now, until)
+    b, g = collect(kit.kube(quiet=True), 86400.0, None, now=now, cluster=True)
+    a = leaving.answer(b, g.evidence, now, back)
+    keep = ("title", "why", "next", "command")
+    return {**{k: a[k] for k in ("answer", "sentence", "back", "fresh", "again", "meanwhile", "known")},
+            "will_not_wait": [{k: t.get(k) for k in keep} for t in a["stay"]], "not_known": a["unseen"]}
+
+
 def check_cluster(area: str = "", namespace: str = "", limit: int = 0) -> dict:
     from backend.harness.checks.base import AREAS
 
@@ -80,9 +94,10 @@ def cluster_report(report: dict, limit: int = 0) -> dict:
 
 
 def what_changed(hours: float = 12, namespace: str = "") -> list[dict]:
-    from .timeline_cli import events
+    from .timeline_cli import found
 
-    return events(time.time() - _window(hours), [namespace] if namespace else None)
+    rows, note = found(time.time() - _window(hours), [namespace] if namespace else None)
+    return [*rows, {"note": note}] if note else rows
 
 
 def _containers(deployment) -> list[dict]:
@@ -197,7 +212,7 @@ def proof(view: dict, receipt: dict, signed_by: str = "") -> str:
 
     simulated = view.get("evidence") == "simulated"
     controlled = view.get("evidence") == "causal"
-    title = TITLES[view["outcome"]]
+    title = "weak proof" if view.get("words") == "weak proof" else TITLES[view["outcome"]]
     if view.get("tested_on_copy") is False:
         title = {"confirmed": "improved, not tested on a copy",
                  "refuted": "did not improve, not tested on a copy"}.get(view["outcome"], title)

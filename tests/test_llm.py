@@ -246,3 +246,18 @@ def test_sonnet_5_5_builds_with_its_lowest_thinking_setting(monkeypatch):
     m._get_request_payload("hi")  # LangChain checks the thinking setting against the model here
     assert m.thinking == {"type": "between_tools"}
     assert build_model("anthropic:claude-haiku-5-5").thinking == {"type": "disabled"}
+
+
+@pytest.mark.parametrize("url,model,effort", [
+    ("http://127.0.0.1:11434/v1", "bloodhound-agent:latest", "none"),  # Ollama thinks unless told not to
+    ("http://127.0.0.1:1234/v1", "Sidcleo/bloodhound-agent-4b", None),  # mistral.rs: left as it was
+    ("http://127.0.0.1:11434/v1", "qwen3.5:4b", None),  # someone's own model keeps its own defaults
+])
+def test_a_local_bloodhound_model_is_asked_not_to_think(monkeypatch, url, model, effort):
+    """It was trained to answer directly: with Ollama's thinking on, its whole answer comes back as thinking."""
+    from sniffdog import llm
+
+    monkeypatch.delenv("SNIFFDOG_LOCAL_URL", raising=False)
+    monkeypatch.setattr(llm, "find_local", lambda env=None: (url, model, "a server"))
+    monkeypatch.setattr(llm.LLMConfig, "load", classmethod(lambda cls, *a, **k: cls()))
+    assert llm.build_model(f"local:{model}").reasoning_effort == effort

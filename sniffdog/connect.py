@@ -361,14 +361,21 @@ def find_cloud(known: set[str]) -> tuple[list[CloudCluster], list[str]]:
         if not fut.done():
             notes.append(f"{name}: its CLI did not answer in time")
         elif fut.exception() is not None:
-            text = str(fut.exception()).lower()
-            if any(w in text for w in ("expired", "login", "credentials", "authenticat", "token", "not logged")):
-                notes.append(f"{name}: the CLI is installed but not logged in. Run {login[name]}, then "
-                             "`sniffdog connect` again, to list its clusters")
-            else:
-                notes.append(f"{name}: could not list clusters ({str(fut.exception())[:120]})")
+            notes.append(cloud_note(name, fut.exception(), login[name]))
     fresh = [c for c in out if c.name and not any(c.name in k for k in known)]
     return fresh, notes
+
+
+def cloud_note(name: str, error: BaseException, login: str) -> str:
+    """Why a cloud's clusters could not be listed, and what to do about it."""
+    import textwrap
+
+    text = " ".join(str(error).split())
+    if "noregion" in text.lower() or "specify a region" in text.lower():
+        return f"{name}: no region is set. Run `aws configure`, or set AWS_REGION, then `sniffdog connect` again, to list its clusters"
+    if any(w in text.lower() for w in ("expired", "login", "credentials", "authenticat", "token", "not logged")):
+        return f"{name}: the CLI is installed but not logged in. Run {login}, then `sniffdog connect` again, to list its clusters"
+    return f"{name}: could not list clusters ({textwrap.shorten(text, 120, placeholder=' …')})"
 
 
 def find_local_models() -> list[LocalModel]:

@@ -34,7 +34,7 @@ def _output(result) -> str:
 def test_no_addon_team_commands_say_how_to_get_it(fresh):
     from sniffdog.cli import app
 
-    for args in (["team", "list"], ["login", "sdi_x"], ["team", "passkey", "add"]):
+    for args in (["team", "list"], ["logout"], ["team", "passkey", "add"]):
         result = CliRunner().invoke(app, args)
         assert result.exit_code == 1, args
         assert "sniffdog team install" in _output(result)

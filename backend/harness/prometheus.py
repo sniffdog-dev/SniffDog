@@ -47,7 +47,9 @@ DEFAULT_QUERIES: dict[str, str] = {
     "restart_count": f"sum(increase(kube_pod_container_status_restarts_total{{{_POD}}}[10m]))",
     "readiness_failures": f"sum(1 - kube_pod_status_ready{{{_POD},condition=\"true\"}})",
     "available_replicas": 'kube_deployment_status_replicas_available{namespace="$namespace",deployment="$deployment"}',
-    "error_rate": (f"100 * sum(rate(http_requests_total{{{_POD},code=~\"5..\"}}[2m]))"
+    # most client libraries create the 5xx series with the first error: until then the rate is 0, not unknown
+    "error_rate": (f"100 * (sum(rate(http_requests_total{{{_POD},code=~\"5..\"}}[2m]))"
+                   f" or 0 * sum(rate(http_requests_total{{{_POD}}}[2m])))"
                    f" / sum(rate(http_requests_total{{{_POD}}}[2m]))"),
     "requests_per_second": f"sum(rate(http_requests_total{{{_POD}}}[2m]))",
     "p99_latency": (f"1000 * histogram_quantile(0.99, sum by (le) "

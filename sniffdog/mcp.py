@@ -17,7 +17,7 @@ from typing import Annotated
 
 from pydantic import Field
 
-from . import __version__, guard_context, race
+from . import __version__, feed, guard_context, race
 from .ask_person import LATER, REJECT, RUN, Decision, NoDialog
 
 INSTRUCTIONS = """\
@@ -32,7 +32,7 @@ what was already tried. Don't propose again what was not proven or made things w
    "Was it my deploy?": was_it_me. Before touching a memory limit: backtest.
 3. submit_fix with one change and an honest claim. Nothing changes in the cluster.
 4. ask_person with the submission id: the person decides, never you.
-5. get_verdict with wait_seconds. Only "proven" means it worked, and only "resolved" that it is fixed.
+5. get_verdict with wait_seconds: "proven" worked, "resolved" is fixed, "weak proof" can fail at peaks.
 6. proof gives the result as Markdown for the pull request or ticket.
 
 To experiment first, open a sandbox (sandbox_up): a walled virtual cluster with a copy of the workload, where any
@@ -228,6 +228,22 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         """Repeat the notice in every submission result: agents act on results more than on instructions."""
         return {**result, "notice": notice} if notice and isinstance(result, dict) else result
 
+    memory = feed.Told()
+
+    async def remembering(result, tool: str, notes: bool = True, **args):
+        """What earlier notes and tests say about what this result shows, each line once per session (sniffdog/feed.py)."""
+        from backend.harness import kube
+
+        from .memory import Notes
+
+        def add():
+            return memory.add(result, tool, args, Notes() if notes else None, kube.current_context())
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(add), NOTES_TIMEOUT)
+        except Exception:  # noqa: BLE001 - the result matters more than what is remembered about it
+            return result
+
     async def call(fn, *args):
         try:
             return await asyncio.to_thread(fn, *args)
@@ -254,7 +270,7 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         wrong, what broke overnight, or why something keeps restarting. Leave namespace out for all but the system ones."""
         from . import look as L
 
-        return await look(L.what_died, hours, namespace)
+        return await remembering(await look(L.what_died, hours, namespace), "what_died")
 
     @mcp.tool(annotations=read)
     async def check_cluster(area: Annotated[str, Field(
@@ -272,7 +288,7 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         A finding with "fix" shows its own repair: pass it to submit_fix as it is. The person still decides."""
         from . import look as L
 
-        return await look(L.check_cluster, area, namespace)
+        return await remembering(await look(L.check_cluster, area, namespace), "check_cluster")
 
     @mcp.tool(annotations=read)
     async def what_changed(hours: Annotated[float, Field(description="How many hours back to look, up to 336 (14 days).")] = 12,
@@ -298,8 +314,9 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         seen = await look(L.workload, namespace, deployment)
         shared = [guard_context.note_words(n) for n in guard_context.known(guard_context.team_notes, namespace, deployment)]
         now_on_it = guard_context.known(guard_context.on_it_now, namespace, deployment)
-        return {**seen, "notes": guard_context.notes_about([deployment], kube.current_context()),
+        seen = {**seen, "notes": guard_context.notes_about([deployment], kube.current_context()),
                 **({"team_notes": shared} if shared else {}), **({"on_it_now": now_on_it} if now_on_it else {})}
+        return await remembering(seen, "check_workload", notes=False, namespace=namespace, deployment=deployment)
 
     @mcp.tool(annotations=read)
     async def was_it_me(namespace: Annotated[str, Field(
@@ -334,7 +351,8 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         proposing any change to a memory limit. It filters bad ideas; it does not prove good ones: submit_fix does."""
         from . import backtest as T
 
-        return await look(T.memory_limit, namespace, deployment, memory_limit, container, days)
+        return await remembering(await look(T.memory_limit, namespace, deployment, memory_limit, container, days), "backtest",
+                                 namespace=namespace, deployment=deployment)
 
     @mcp.tool(annotations=read)
     async def dead_pod(namespace: Namespace,
@@ -346,7 +364,18 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
         explaining a crash, or for letting the pod tell it itself (/sniffdog:seance): then say only what is in here."""
         from . import afterlife
 
-        return await look(afterlife.life_story, namespace, workload, hours)
+        return await remembering(await look(afterlife.life_story, namespace, workload, hours), "dead_pod",
+                                 namespace=namespace, deployment=workload)
+
+    @mcp.tool(annotations=read)
+    async def can_i_leave(until: Annotated[str, Field(
+            description="When the person is back: 07:30, 14h or 3d. Leave empty for the next working morning at 09:00.")] = "") -> dict:
+        """Can the person log off now? One answer (go, wait, stay or unsure) for "can I go home?" or the end of a shift: what will
+        not wait until they are back, what changed too recently to trust, and what happens while they are away. Give its sentence
+        first, then what it could not know (not_known). Read-only."""
+        from . import look as L
+
+        return await look(L.can_i_leave, until)
 
     @mcp.tool(annotations=read)
     async def sleep_thieves(days: Annotated[int, Field(description="How many past days to count, from 1 to 60.")] = 14,
@@ -521,6 +550,7 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
                               {"exec": [...]} (with "period_seconds" etc.) or null to remove}}].
         claim (optional, fixed at submission): {"metric": "error_rate" | "p99_latency" | "memory_usage" | ...,
                "direction": "down" | "up", "min_effect_pct": 15}. check_workload lists the metrics that have data.
+               It has to move within minutes on a copy: memory_usage for a container that runs out of memory.
         incident (optional): {"summary": "what is wrong, in one sentence"}.
         sure_pct (optional): how sure you are that the test will prove it, 0 to 100. Be honest: it is kept next to the
                verdict, and you are told how often you were right when you were this sure.
@@ -559,10 +589,16 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
     async def second_thoughts(workload: dict, change: list[dict]) -> dict:
         """What the record says against this change, before anyone is asked to test it: a scar, or a higher memory limit on a
         leak. Best effort and quick: it never holds up or fails a submission."""
+        from backend.harness import kube
+
         from . import backtest as T
-        from . import scars
+        from . import lessons, scars
 
         out: dict = {}
+        before = guard_context.known(lambda: [lessons.failed_before(
+            str(workload.get("namespace") or ""), str(workload.get("deployment") or ""), change or [], kube.current_context())])
+        if before and before[0]:
+            out["memory"] = [f"{before[0].text} ({lessons.when(before[0])}). Tell the person this before asking them to test it."]
         found = guard_context.known(scars.in_change, {"workload": workload, "change": change})
         if found:
             out["scars"] = [scars.words(s) for s in found]
@@ -572,7 +608,7 @@ def build_server(backend, *, agent: str | None = None, notice: str | None = None
             try:
                 r = await asyncio.wait_for(asyncio.to_thread(
                     T.memory_limit, workload.get("namespace"), workload.get("deployment"), memory, container, 3), BACKTEST_TIMEOUT)
-                if r["verdict"] in ("buys_time", "still_dies", "would_kill", "not_memory"):
+                if r["verdict"] in T.OBJECTIONS:
                     out["backtest"] = r["sentence"] + " Tell the person this before asking them to test it."
             except Exception:  # noqa: BLE001 - no metrics, too slow, no such container: the test itself will tell
                 pass

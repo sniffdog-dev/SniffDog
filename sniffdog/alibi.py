@@ -16,6 +16,7 @@ is "together", never before or after.
 from __future__ import annotations
 
 import math
+import re
 import statistics
 import time
 from dataclasses import dataclass
@@ -252,6 +253,19 @@ def _series(metrics, source, entity: str, metric: str, start: float, end: float,
     return got
 
 
+_NAMED = re.compile(r"\b(?:deployment|statefulset|daemonset|service|workload)\s+([a-z0-9][a-z0-9.-]*)/([a-z0-9][a-z0-9.-]*)", re.I)
+
+
+def suffering(symptom: str, namespace: str, deployment: str) -> tuple[str, str]:
+    """The workload ``symptom`` names: "namespace/name", a name, or a sentence that names one (a finding's title)."""
+    symptom = symptom.strip()
+    if " " in symptom:
+        named = _NAMED.search(symptom)
+        return (named.group(1), named.group(2)) if named else (namespace, deployment)
+    ns, _, name = symptom.rpartition("/")
+    return ns or namespace, name or deployment
+
+
 def was_it_me(namespace: str, deployment: str, symptom: str = "", metric: str = "", hours: float = 6) -> dict:
     """Did this Deployment's last rollout start what is wrong with ``symptom`` (itself when left out)?"""
     from backend.harness.prometheus import k8s_entity_id
@@ -263,8 +277,7 @@ def was_it_me(namespace: str, deployment: str, symptom: str = "", metric: str = 
     metrics = kit.metrics(k)
     if metrics is None:
         raise ValueError("this needs a Prometheus with the workload's history, and none was found")
-    s_ns, _, s_dep = symptom.rpartition("/") if symptom else (namespace, "", deployment)
-    s_ns, s_dep = s_ns or namespace, s_dep or deployment
+    s_ns, s_dep = suffering(symptom, namespace, deployment)
     span = max(0.5, min(float(hours), 72)) * 3600
     step = max(30.0, span / 720)
     end = now - now % step

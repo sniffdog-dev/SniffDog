@@ -16,12 +16,13 @@ def _spec(tmp_path, *names):
         p = tmp_path / n
         p.write_bytes(b"\x00native " + n.encode())
         files.append(p)
-    model = tmp_path / "toto2-4m.onnx"  # the forecaster ships with every wheel
-    model.write_bytes(b"onnx")
+    models = [tmp_path / "toto2-4m.onnx", tmp_path / "minilm-l6.onnx"]  # the forecaster and the search model ship with every wheel
+    for model in models:
+        model.write_bytes(b"onnx")
     return WheelSpec(name="sniffdog", version="0.2.0", python_tag="cp311", platform="win_amd64",
                      requires_python=">=3.11,<3.12", dependencies=["httpx>=0.25.0", "rich>=15"],
                      scripts={"sniffdog": "sniffdog.cli:main", "sniffdog-guard": "sniffdog.guard:main"},
-                     summary="Fixes that prove they work.", license_files=[], modules=files, models=[model])
+                     summary="Fixes that prove they work.", license_files=[], modules=files, models=models)
 
 
 def test_assemble_writes_a_valid_wheel(tmp_path):

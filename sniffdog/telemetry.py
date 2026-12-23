@@ -66,7 +66,9 @@ def stats_enabled() -> bool:
         return False
     if setting in ("on", "1", "true", "yes"):
         return True  # asked for explicitly, even in CI
-    return not in_ci()  # by default, pipelines are not counted as users
+    from . import settings
+
+    return settings.on("counts") and not in_ci()  # by default, pipelines are not counted as users
 
 
 def _endpoint() -> str | None:

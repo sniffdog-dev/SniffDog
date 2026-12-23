@@ -9,6 +9,8 @@ from typing import Optional
 import typer
 from rich.markup import escape
 
+from . import suggest
+
 referee_app = typer.Typer(help="Grade other agents' fixes: proven on a copy of the service before production.",
                           no_args_is_help=True)
 
@@ -103,14 +105,14 @@ def submit(path: Path = typer.Argument(..., exists=True, dir_okay=False, help="t
 
 
 @referee_app.command()
-def status(submission_id: str):
+def status(submission_id: str = typer.Argument(..., autocompletion=suggest.shell_submissions)):
     """A submission's verdict card."""
     b, con, run = _env()
     _card(b, con, run, submission_id)
 
 
 @referee_app.command()
-def approve(submission_id: str,
+def approve(submission_id: str = typer.Argument(..., autocompletion=suggest.shell_waiting),
             yes: bool = typer.Option(False, "--yes", help="don't ask again before a change to the deployment itself")):
     """Gate 1: run the test on a copy, which receives live traffic. The deployment itself is not changed, except for a
     change that cannot be copied: that one is applied to it (and you are asked first)."""
@@ -154,7 +156,7 @@ def _agreed(question: str, deed: str) -> bool:
 
 
 @referee_app.command()
-def promote(submission_id: str,
+def promote(submission_id: str = typer.Argument(..., autocompletion=suggest.shell_shippable),
             yes: bool = typer.Option(False, "--yes", help="don't ask again before changing the deployment")):
     """Gate 2: send a proven fix to production (or open its pull request when Git owns the workload). You are shown the
     change and asked first."""
@@ -176,7 +178,7 @@ def promote(submission_id: str,
 
 
 @referee_app.command()
-def reject(submission_id: str, reason: str = typer.Option(..., "--reason", help="why (recorded on the receipt)")):
+def reject(submission_id: str = typer.Argument(..., autocompletion=suggest.shell_open), reason: str = typer.Option(..., "--reason", help="why (recorded on the receipt)")):
     """Say no, before the test or after a proven test."""
     b, con, run = _env()
     run(lambda: b.referee_reject(submission_id, reason))

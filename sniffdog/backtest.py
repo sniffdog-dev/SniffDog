@@ -6,16 +6,18 @@ against the proposed limit:
 
 * a death by leak (memory climbing steadily to the limit) would have come anyway; the replay says how much later;
 * a sudden death is *unknown*: the kill cut the spike off, so nobody can read how high it wanted to go. The replay says
-  that instead of counting it as prevented;
+  that instead of counting it as prevented, and names the size that leaves twice the room the spike had: less than that is
+  the same death at the next peak;
 * a lower limit is checked against every peak that was survived: the kills it would have caused.
 
 It changes nothing, needs no approval and takes seconds. It is a filter for bad ideas, not a proof of good ones: a runtime
-that sizes its heap from the limit (the JVM, Go with GOMEMLIMIT) behaves differently under another one. The proof is still
-the test on copies.
+that sizes its heap from the limit (the JVM, Go with GOMEMLIMIT) behaves differently under another one. A test on copies in a
+quiet hour does not show a spike either: only the next peak does.
 """
 
 from __future__ import annotations
 
+import math
 import statistics
 import time
 from dataclasses import dataclass
@@ -60,11 +62,11 @@ def lives(memory: list[float | None], restarts: list[float | None], limits: list
     return out
 
 
-def climb(values: list[float], limit: float) -> float | None:
+def climb(values: list[float], limit: float, near: float = 0.7) -> float | None:
     """The steady climb per reading of a leak, or None when memory was not climbing steadily: a straight line through the
-    last 60% of the life that explains at least 80% of its movement, rises by a tenth of the limit, and ends near it."""
+    last 60% of the life that explains at least 80% of its movement, rises by a tenth of the limit, and ends near it (at ``near`` of the limit or above)."""
     tail = values[int(len(values) * 0.4):]
-    if len(tail) < 8 or tail[-1] < 0.7 * limit:
+    if len(tail) < 8 or tail[-1] < near * limit:
         return None
     n, mx, my = len(tail), (len(tail) - 1) / 2, statistics.fmean(tail)
     sxx = sum((i - mx) ** 2 for i in range(n))
@@ -76,6 +78,14 @@ def climb(values: list[float], limit: float) -> float | None:
     if slope <= 0 or slope * n < 0.1 * limit or sxy * sxy / (sxx * syy) < 0.8:
         return None
     return slope
+
+
+def enough(life: Life) -> int:
+    """The limit (MiB) with twice the room above everyday use that a sudden kill had, and never just a little more."""
+    old = life.limit or max(life.values)
+    want = max(old + 100, 1.2 * old, old + (old - min(old, statistics.median(life.values))))
+    step = 64 if want <= 1024 else 256
+    return math.ceil(want / step) * step
 
 
 def replay(all_lives: list[Life], new_limit: float, step: float) -> dict:
@@ -103,6 +113,7 @@ def replay(all_lives: list[Life], new_limit: float, step: float) -> dict:
         slope = climb(life.values, old)
         if slope is None:
             r["unknown"] += 1
+            r["enough_mi"] = max(r.get("enough_mi", 0), enough(life))
         else:
             r["only_later"] += 1
             later.append((new_limit - old) / slope * step / 3600)
@@ -116,7 +127,7 @@ def _times(n: int, word: str = "time") -> str:
 
 
 def sentence(r: dict, new: float, old: float | None, days: float) -> tuple[str, str]:
-    """(verdict, what it says). verdict: buys_time | still_dies | unknown | would_kill | looks_safe | not_memory."""
+    """(verdict, what it says). verdict: buys_time | still_dies | too_small | unknown | would_kill | looks_safe | not_memory."""
     window, to = f"the last {days:g} days", f"{new:g}Mi"
     if r["only_later"] and r["only_later"] >= r["unknown"]:
         rest = (f" The other {r['unknown']} were sudden, and how high memory wanted to go is not known." if r["unknown"] else "")
@@ -127,8 +138,12 @@ def sentence(r: dict, new: float, old: float | None, days: float) -> tuple[str, 
         return "still_dies", (f"{to} is not above the limit it died at: all {_times(r['still_dies'], 'memory kill')} in {window} would "
                               "have happened again.")
     if r["unknown"]:
-        return "unknown", (f"History can't say: {_times(r['unknown'], 'memory kill')} in {window} came suddenly, and the kill cut off how "
-                           f"high memory wanted to go. {to} may be enough or not; only a test on a copy can tell.")
+        sudden = f"{_times(r['unknown'], 'memory kill')} in {window} came suddenly, and the kill cut off how high memory wanted to go"
+        if new < r["enough_mi"]:
+            return "too_small", (f"Probably too small: {sudden}. {to} leaves little more room than it died with. Use at least "
+                                 f"{r['enough_mi']}Mi, or lower what the program keeps in memory.")
+        return "unknown", (f"History can't say for sure: {sudden}. {to} leaves at least twice the room it had. Whether that is "
+                           "enough shows at the next peak, not in a quiet test.")
     if r["new_kills"]:
         return "would_kill", (f"Too low: with {to}, {_times(r['new_kills'], 'container')} that lived through {window} would have been killed "
                               f"(the highest survived {r['highest_survived_mi']:g}Mi).")
@@ -148,6 +163,11 @@ def mebibytes(quantity: str) -> float:
     if not value or value <= 0:
         raise ValueError(f"{quantity!r} is not a memory size (write it like 512Mi)")
     return value
+
+
+# what the person should hear before testing a size, and the sizes not worth a test
+OBJECTIONS = ("buys_time", "still_dies", "too_small", "would_kill", "not_memory")
+POINTLESS = ("still_dies", "too_small", "would_kill")
 
 
 def memory_limit(namespace: str, deployment: str, limit: str, container: str = "", days: float = 7) -> dict:
