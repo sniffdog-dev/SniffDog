@@ -58,6 +58,17 @@ export function Support() {
             at once, write to us. The <a href="/privacy">privacy policy</a> says what is kept and for how long.
           </p>
         </section>
+        <section id="our-access">
+          <h2>When we ask to look at your team’s records</h2>
+          <p>
+            Sometimes we can only help when we see what your team has recorded. Then we ask: the request says why, and for how many minutes.
+            We can read, and change nothing. Values locked with your team key stay locked for us too.
+          </p>
+          <p>
+            An admin answers on their computer: <code>sniffdog team access</code> shows the request, and how to allow it with a passkey or
+            refuse it. Without a yes, nothing opens. <code>sniffdog team access log</code> lists everything we have read.
+          </p>
+        </section>
         <section id="security">
           <h2>Report a security problem</h2>
           <p>
