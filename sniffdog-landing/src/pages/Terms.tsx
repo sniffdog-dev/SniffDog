@@ -37,7 +37,8 @@ export function Terms() {
           <p>
             The Team plan is a hosted service, sold by Paddle as merchant of record. It costs ${TEAM_PRICE.monthly} a month
             or ${TEAM_PRICE.yearly.toLocaleString('en-US')} a year for {TEAM_PRICE.people} people, plus $
-            {TEAM_PRICE.extraPerson} a month for each extra person; price changes are published on the{' '}
+            {TEAM_PRICE.extraPerson} a month for each extra person. With a yearly plan, a person you add is charged right away for
+            the rest of the year; with a monthly plan, on the next bill. Price changes are published on the{' '}
             <a href="/pricing">pricing page</a> at least 30 days before they apply. A subscription renews every month or year
             until you cancel it. A trial lasts {TEAM_PRICE.trialDays}{' '}
             days, needs no card, and is never turned into a paid plan without you choosing one. Refunds follow the{' '}

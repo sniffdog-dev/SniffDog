@@ -138,8 +138,8 @@ function TeamCard() {
         <button type="button" aria-pressed={yearly} onClick={() => setYearly(true)}>Yearly (2 months free)</button>
       </div>
       <p className="plan-for">
-        {TEAM_PRICE.people} people included, then ${TEAM_PRICE.extraPerson} a month per extra person. Put your whole team
-        on one fix history.
+        {TEAM_PRICE.people} people included, then ${TEAM_PRICE.extraPerson} a month per extra person. With a yearly plan,
+        someone you add is charged right away for the rest of the year. Put your whole team on one fix history.
       </p>
       {paid ? (
         <p className="plan-note" role="status">
