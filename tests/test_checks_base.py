@@ -39,7 +39,8 @@ def test_what_could_not_be_read_is_not_checked_never_fine(checks):
         return []
 
     r = run(Snapshot(objects={"services": []}, missing={"pods": "no permission"}))
-    assert r.checked == {} and r.not_checked == [{"check": "needy", "area": "dns", "why": "pods: no permission"}]
+    assert r.checked == {} and r.not_checked == [{"check": "needy", "area": "dns", "why": "pods: no permission",
+                                                  "unread": {"pods": "no permission"}}]
     assert run(Snapshot(objects={"services": [], "pods": []})).not_checked == []
 
 
@@ -115,7 +116,8 @@ def test_a_check_can_need_the_api_servers_own_health(checks):
     def healthz(snap):
         return []
 
-    assert run(Snapshot()).not_checked == [{"check": "healthz", "area": "control_plane", "why": "health: not read"}]
+    assert run(Snapshot()).not_checked == [{"check": "healthz", "area": "control_plane", "why": "health: not read",
+                                            "unread": {"health": "not read"}}]
     assert run(Snapshot(health={"ping": "ok"})).checked == {"control_plane": 1}
 
 
@@ -217,7 +219,7 @@ def test_streaming_requests_do_not_count_as_a_slow_api():
 def test_version_skew_is_not_checked_without_a_version():
     assert "version" in base.all_checks()["node_version_skew"].needs
     r = run(Snapshot(objects={k: [] for k in base.RESOURCES}), only=["nodes"])
-    assert {"check": "node_version_skew", "area": "nodes", "why": "version: not read"} in r.not_checked
+    assert {"check": "node_version_skew", "area": "nodes", "why": "version: not read", "unread": {"version": "not read"}} in r.not_checked
 
 
 def test_two_causes_can_explain_a_finding_together(checks):
@@ -260,3 +262,29 @@ def test_every_area_has_its_checks_in_the_released_program_too():
     """This also runs against the compiled build: an area that is missing there would look like a healthy one."""
     found = base.all_checks()
     assert {c.area for c in found.values()} == set(base.AREAS) and len(found) >= 88
+
+
+def test_a_part_does_not_pass_for_the_whole():
+    """The pods of one namespace say nothing about cluster DNS, and nothing about how full a node is."""
+    @check("dns", needs=("pods",))
+    def one_dns(snap):
+        return []
+
+    @check("rollouts", needs=("pods",))
+    def one_rollout(snap):
+        return []
+
+    @check("nodes", needs=("pods", "nodes"))
+    def one_node(snap):
+        return []
+
+    try:
+        part = Snapshot(objects={"pods": [], "nodes": []}, only=("shop",), partial={"pods"})
+        mine = [n["check"] for n in run(part).not_checked if n["check"].startswith("one_")]
+        assert sorted(mine) == ["one_dns", "one_node"]
+        assert "pods in other namespaces: no permission" in [n["why"] for n in run(part).not_checked if n["check"] == "one_dns"]
+        system = Snapshot(objects={"pods": [], "nodes": []}, only=("kube-system",), partial={"pods"})
+        assert "one_dns" not in [n["check"] for n in run(system).not_checked]
+    finally:
+        for name in ("one_dns", "one_rollout", "one_node"):
+            base._CHECKS.pop(name, None)

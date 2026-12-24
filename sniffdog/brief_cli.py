@@ -17,12 +17,14 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import typer
+from rich.console import Console
 from rich.markup import escape
 
 from backend.harness import casualties as C
+from backend.harness import kube
 
 from . import blackbox as B
 
@@ -63,12 +65,14 @@ class Gathered:
     blackbox: bool = False
     blackbox_since: float | None = None
     notes: list[str] = field(default_factory=list)
+    revisions: dict = field(default_factory=dict)  # namespace -> what its StatefulSets and DaemonSets ran before
 
 
 def _items(obj) -> list[dict]:
+    """What a list answer holds. Nobody changes it, so plain data is handed over as it is."""
     from backend.harness.executors import _api_dict
 
-    return _api_dict(obj).get("items") or []
+    return (obj if isinstance(obj, dict) else _api_dict(obj)).get("items") or []
 
 
 def choose_namespaces(clients: kit.Kube, names: list[str] | None, all_ns: bool, system: bool) -> tuple[list[str] | None, str, list[str]]:
@@ -83,54 +87,72 @@ def choose_namespaces(clients: kit.Kube, names: list[str] | None, all_ns: bool, 
         from backend.harness.undo import default_namespace
 
         ns = default_namespace()
-        return [ns], ns, [f"your account may not list namespaces, so only {ns} was read (add -n for others)"]
+        return [ns], ns, [f"only {ns} was read, as your account may not list namespaces (another one: sniffdog brief -n <name>)"]
     keep = [n for n in listed if all_ns or system or not C.is_system(n)]
     skipped = len(listed) - len(keep)
     scope = "every namespace" if not skipped else f"{len(keep)} namespaces (system ones skipped; --system adds them)"
     return keep, scope, []
 
 
+def nothing_to_see(context: str, names: list[str]) -> kube.CannotSee:
+    where = ", ".join(names[:3]) + (f" and {len(names) - 3} more namespaces" if len(names) > 3 else "")
+    from backend.harness.undo import default_namespace
+
+    if names == [default_namespace()]:  # where it looks when no namespace was named
+        return kube.CannotSee(
+            f"Your account may not list the namespaces of {context or 'this cluster'}, and may not read pods in {where}.",
+            f"Name one you may read: `{in_your_shell(f'kubectl config set-context {context} --namespace=<namespace>')}` keeps it, "
+            "`sniffdog brief -n <namespace>` asks once.")
+    return kube.CannotSee(f"Your account may not read pods in {where}.",
+                          "Ask for the built-in role `view` there, or name another namespace with -n.")
+
+
 def gather(clients: kit.Kube, namespaces: list[str] | None, since: float, now: float, *, prom=None,
-           store: "B.Store | None" = None) -> Gathered:
+           store: "B.Store | None" = None, read: dict | None = None) -> Gathered:
+    """``read``: lists of the whole cluster that were read a moment ago (pods, events, ...)."""
     ev = C.Evidence()
     wanted = set(namespaces) if namespaces is not None else None
     notes: list[str] = []
 
-    def collect(all_fn, ns_fn) -> list[dict]:
-        if wanted is not None and len(wanted) <= 3:
-            out = []
-            for ns in wanted:
-                try:
-                    out += _items(ns_fn(ns))
-                except Exception as exc:  # noqa: BLE001
-                    if getattr(exc, "status", None) == 403:
-                        notes.append(f"no permission to read {ns}")
-                        continue
-                    raise
-            return out
+    def one(ns_fn, ns: str) -> list[dict] | None:
         try:
-            items = _items(all_fn())
+            return _items(ns_fn(ns))
         except Exception as exc:  # noqa: BLE001
-            if getattr(exc, "status", None) != 403 or wanted is None:
+            if getattr(exc, "status", None) != 403:
                 raise
-            items = []
-            for ns in wanted:
-                try:
-                    items += _items(ns_fn(ns))
-                except Exception:  # noqa: BLE001
-                    notes.append(f"no permission to read {ns}")
-        return [i for i in items if wanted is None or (i.get("metadata") or {}).get("namespace") in wanted]
+            return None
+
+    def collect(what: str, all_fn, ns_fn) -> list[dict]:
+        if read and what in read:
+            return [i for i in read[what] if wanted is None or (i.get("metadata") or {}).get("namespace") in wanted]
+        if wanted is None or len(wanted) > 3:
+            try:
+                return [i for i in _items(all_fn()) if wanted is None or (i.get("metadata") or {}).get("namespace") in wanted]
+            except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "status", None) != 403 or wanted is None:
+                    raise
+        from concurrent.futures import ThreadPoolExecutor
+
+        names = sorted(wanted)
+        with ThreadPoolExecutor(8) as pool:  # an account may be allowed to read 200 namespaces, each on its own
+            got = dict(zip(names, pool.map(lambda ns: one(ns_fn, ns), names)))
+        if barred := [ns for ns in names if got[ns] is None]:
+            if what == "pods" and len(barred) == len(names):
+                raise nothing_to_see(clients.context, names)
+            notes.append(f"no permission to read {what}" + (
+                "" if len(barred) == len(names) else f" in {', '.join(barred[:3])}" + (
+                    f" and {len(barred) - 3} more" if len(barred) > 3 else "")))
+        return [i for items in got.values() for i in items or []]
 
     core, apps = clients.core, clients.apps
-    ev.pods = collect(core.list_pod_for_all_namespaces, core.list_namespaced_pod)
-    ev.events = collect(core.list_event_for_all_namespaces, core.list_namespaced_event)
+    ev.pods = collect("pods", core.list_pod_for_all_namespaces, core.list_namespaced_pod)
+    ev.events = collect("events", core.list_event_for_all_namespaces, core.list_namespaced_event)
     try:
-        ev.replicasets = collect(apps.list_replica_set_for_all_namespaces, apps.list_namespaced_replica_set)
-        ev.deployments = collect(apps.list_deployment_for_all_namespaces, apps.list_namespaced_deployment)
+        ev.replicasets = collect("replicasets", apps.list_replica_set_for_all_namespaces, apps.list_namespaced_replica_set)
+        ev.deployments = collect("deployments", apps.list_deployment_for_all_namespaces, apps.list_namespaced_deployment)
     except Exception:  # noqa: BLE001 - without them the brief still tells what died, just not what changed
         notes.append("rollout history could not be read, so what changed before each death is not shown")
-    g = Gathered(ev, namespaces, "", workloads=len(ev.deployments) or len({
-        C.owner_of(p, C.rs_owners(ev.replicasets)) for p in ev.pods}), notes=notes)
+    g = Gathered(ev, namespaces, "", workloads=_how_many(ev), notes=notes)
     if store is not None:
         ev.recorded = store.deaths(since, namespaces)
         ev.recorded_events = store.events(since)
@@ -142,6 +164,14 @@ def gather(clients: kit.Kube, namespaces: list[str] | None, since: float, now: f
         g.prometheus = prom.label
         _prom_evidence(prom, ev, since, now)
     return g
+
+
+def _how_many(ev) -> int:
+    """The workloads that were looked at: whatever has pods (a Job that runs once is none), and Deployments that have none right now."""
+    owners = C.rs_owners(ev.replicasets)
+    found = {((p.get("metadata") or {}).get("namespace"), *C.owner_of(p, owners)) for p in ev.pods}
+    found |= {(d["metadata"].get("namespace"), "Deployment", d["metadata"].get("name")) for d in ev.deployments}
+    return sum(kind != "Job" for _, kind, _ in found)
 
 
 def _prom_query(prom, query: str, at: float | None = None) -> list[dict]:
@@ -308,9 +338,21 @@ def _keep_the_lesson(sid: str, shipped: float, at: float) -> None:
         return
 
 
+def _kept_versions(c: C.Casualty, g: Gathered, clients: kit.Kube) -> list[dict]:
+    """What the StatefulSets and DaemonSets of a namespace ran before; read only where one of them died."""
+    if c.kind not in ("StatefulSet", "DaemonSet"):
+        return []
+    if c.namespace not in g.revisions:
+        try:
+            g.revisions[c.namespace] = _items(clients.apps.list_namespaced_controller_revision(c.namespace))
+        except Exception:  # noqa: BLE001 - then it is told without what changed before it
+            g.revisions[c.namespace] = []
+    return g.revisions[c.namespace]
+
+
 def enrich(c: C.Casualty, g: Gathered, clients: kit.Kube, prom) -> None:
     """Add what changed, how it looked, and its last words to one casualty (best effort; nothing here fails it)."""
-    c.change = C.change_before(c, g.evidence.replicasets)
+    c.change = C.change_before(c, g.evidence.replicasets, revisions=_kept_versions(c, g, clients))
     by_us = sniffdog_change(c)
     if by_us:
         c.change = {**c.change, "sniffdog": by_us}
@@ -689,63 +731,91 @@ def to_html(b: dict, context: str, now: float) -> str:
 
 # ── Slack ────────────────────────────────────────────────────────────────────
 
+def _unwatched(store: "B.Store", since: float, now: float) -> str:
+    """When `brief --live` runs, and did not all the time: what died then is known only as far as the cluster remembers it."""
+    try:
+        holes = store.unwatched(since, now)
+    except Exception:  # noqa: BLE001 - a locked file, say
+        return ""
+    gone = sum(b - a for a, b in holes)
+    if not holes or gone > 0.98 * (now - since):
+        return ""
+    longest = max(holes, key=lambda h: h[1] - h[0])
+    when = " to ".join(time.strftime("%a %H:%M" if now - since > 86400 else "%H:%M", time.localtime(t)) for t in longest)
+    return (f"nobody recorded for {_since_words(gone)} of this time ({'' if len(holes) == 1 else 'longest: '}{when}): deaths then are known only "
+            "as far as the cluster still remembers them")
+
+
 def slack_payload(b: dict, context: str, now: float, with_logs: bool = False) -> dict:
-    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": f"*{_slack(headline(b, context))}*"}}]
-    wrong = wrong_in_cluster(b)
-    for f in wrong[:5]:
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": (
-            f"{':red_circle:' if f['severity'] == 'broken' else ':warning:'} *{_slack(f['title'])}*\n"
-            f"why: {_slack(f['cause'])}\nnext: {_slack(f['next_step'])}")[:2900]}})
-    if len(wrong) > 5:
-        blocks.append({"type": "context", "elements": [{"type": "mrkdwn",
-                                                        "text": f"+{len(wrong) - 5} more in the cluster itself"}]})
-    for c in b["casualties"][:10]:
-        lines = [f"{':red_circle:' if c['still_dying'] else ':large_orange_circle:'} *{_slack(c['ref'])}*  "
-                 f"{_slack(c['headline'])}" + (f", last {_clock(c.get('last'), now)}" if c.get("last") else "")
-                 + (f"  _{_slack(c['recurrence'])}_" if c.get("recurrence") else "")]
+    """The brief for a phone: a line or three about each thing, the worst first, and how many more there are."""
+    from .slack import _context, _logs, _section, clean, code
+
+    top = headline(b, context)
+    blocks = [_section(f"*{clean(top, 300)}*")]
+    wrong, died, soon = wrong_in_cluster(b), b["casualties"], b.get("heading") or []
+    for f in wrong[:3]:
+        blocks.append(_section([f"{':red_circle:' if f['severity'] == 'broken' else ':warning:'} *{clean(f['title'])}*", clean(f["cause"], 300),
+                                f"next: {clean(f['next_step'], 300)}"]))
+    for c in died[:5]:
+        lines = [f"{':red_circle:' if c['still_dying'] else ':large_orange_circle:'} *{clean(c['ref'], 120)}*  {clean(c['headline'], 200)}"
+                 + (f", last {_clock(c.get('last'), now)}" if c.get("last") else "")
+                 + (f"  _{clean(c['recurrence'], 80)}_" if c.get("recurrence") else "")]
         mem = c.get("memory") or {}
         if mem.get("peak_mi"):
-            lines.append(f"memory peak {mem['peak_mi']:.0f}Mi" + (f" of {mem['limit_mi']:.0f}Mi"
-                                                                 if mem.get("limit_mi") else ""))
+            lines.append(f"memory peak {mem['peak_mi']:.0f}Mi" + (f" of {mem['limit_mi']:.0f}Mi" if mem.get("limit_mi") else ""))
         ch = c.get("change") or {}
         us = ch.get("sniffdog") or {}
         if us:
-            lines.append("changed: " + _slack(", ".join(us["words"][:3])) + f" (sniffdog {us['tool']} `{us['ref']}`"
-                         + _slack(_by(us)) + ")")
+            lines.append(f"changed: {clean(', '.join(us['words'][:3]), 240)} (sniffdog {us['tool']} {code(us['ref'])}{clean(_by(us), 40)})")
         elif ch.get("words"):
-            lines.append("changed: " + _slack(", ".join(ch["words"][:3])))
+            lines.append("changed: " + clean(", ".join(ch["words"][:3]), 240))
         if c.get("next_step"):
-            lines.append(f"next: `{_slack(c['next_step'])}`")
+            lines.append(f"next: {code(c['next_step'], 300)}")
+        blocks.append(_section(lines))
         if with_logs and c.get("last_words"):
-            lines.append("```" + _slack("\n".join(c["last_words"][-5:]))[:900] + "```")
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)[:2900]}})
-    for h in (b.get("heading") or [])[:5]:
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": (
-            f":warning: *{_slack(h['ref'])}*  {_slack(heading_line(h, now))}"
-            + (f"\nnext: `{_slack(h['next_step'])}`" if h.get("next_step") else ""))[:2900]}})
-    if len(b["casualties"]) > 10:
-        blocks.append({"type": "context", "elements": [{"type": "mrkdwn",
-                                                        "text": f"+{len(b['casualties']) - 10} more in the full brief"}]})
+            blocks.append(_logs(c["last_words"][-5:]))
+    for h in soon[:3]:
+        blocks.append(_section([f":warning: *{clean(h['ref'], 120)}*  {clean(heading_line(h, now), 240)}"]
+                               + ([f"next: {code(h['next_step'], 300)}"] if h.get("next_step") else [])))
+    more = [f"{len(found) - shown} more {what}" for found, shown, what in (
+        (wrong, 3, "in the cluster itself"), (died, 5, "that died"), (soon, 3, "heading for trouble")) if len(found) > shown]
+    if more:
+        blocks.append(_context("and " + ", ".join(more) + ": `sniffdog brief`"))
     if b["also_noticed"]:
-        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": _slack(
-            "also noticed: " + "; ".join(b["also_noticed"]))[:2900]}]})
-    return {"text": headline(b, context), "blocks": blocks}
+        blocks.append(_context("also noticed: " + "; ".join(clean(x, 160) for x in b["also_noticed"][:4])
+                               + (f" and {len(b['also_noticed']) - 4} more" if len(b["also_noticed"]) > 4 else "")))
+    return {"text": top[:300], "blocks": blocks}
 
 
-def _slack(text: str) -> str:
-    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-def post_slack(url: str, payload: dict) -> tuple[bool, str]:
+def post_slack(url: str, payload: dict, patience: float = 30.0) -> tuple[bool, str]:
+    """Through an incoming webhook. Sent again only when Slack said that it did not take it."""
     import httpx
 
-    try:
-        r = httpx.post(url, json=payload, timeout=10)
-    except httpx.HTTPError as exc:
-        return False, f"Slack did not answer ({type(exc).__name__})"
-    if r.status_code != 200:
-        return False, f"Slack refused it ({r.status_code} {r.text[:80]})"
-    return True, ""
+    from .net import trusted
+
+    until = time.monotonic() + patience
+    while True:
+        wait = 3.0
+        try:
+            r = httpx.post(url, json=payload, timeout=10, verify=trusted())
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            why = f"Slack can't be reached ({type(exc).__name__})"
+        except httpx.HTTPError as exc:
+            return False, f"Slack did not answer ({type(exc).__name__}): look in the channel whether it arrived"
+        else:
+            if r.status_code == 200:
+                return True, ""
+            why = f"Slack refused it ({r.status_code} {r.text[:80]})" + (
+                ": the webhook was removed or its app was; make a new one" if r.status_code in (403, 404, 410) else "")
+            if r.status_code not in (429, 503):
+                return False, why
+            try:
+                wait = float(r.headers.get("Retry-After") or 3)
+            except ValueError:
+                pass
+        if time.monotonic() + wait > until:
+            return False, why
+        time.sleep(max(1.0, wait))
 
 
 # ── scheduling (prints; installs nothing) ────────────────────────────────────
@@ -789,16 +859,6 @@ def _ns_match(names: list[str] | None) -> str:
     return 'namespace=~"' + "|".join(re.escape(n) for n in names) + '",'
 
 
-def _merge_max(series: list[list]) -> list:
-    """Point-wise max over several series on the same grid (pods of one workload come and go)."""
-    out = list(series[0])
-    for s in series[1:]:
-        for i, v in enumerate(s):
-            if v is not None and (out[i] is None or v > out[i]):
-                out[i] = v
-    return out
-
-
 def _last_rollout(rs_list: list[dict], ns: str, workload: str) -> tuple[float, str] | None:
     best = None
     for rs in rs_list:
@@ -814,33 +874,67 @@ def _last_rollout(rs_list: list[dict], ns: str, workload: str) -> tuple[float, s
     return best
 
 
+# A cluster may have ten thousand containers, and a day of each is a lot to ask for. So the past is looked at only for the few that matter:
+# the ones closest to their limit, and the ones that reserve most.
+MOST = 40
+MOMENTS = (0, 3, 6, 12, 24, 36)  # hours before now: a leak that restarts is low at some of them, but not at all
+
+
+def _fullest(prom, used: str, limit: str, by: str, now: float, hours: tuple = MOMENTS) -> list[tuple]:
+    """The values of the labels ``by`` of what was above half of its limit now or at one of these moments, the fullest first."""
+    share: dict[tuple, float] = {}
+    for h in hours:
+        for r in prom.query(f"max by ({by}) ({used}) / max by ({by}) ({limit}) > 0.5", now - h * 3600):
+            key = tuple((r.get("metric") or {}).get(label, "") for label in by.split(", "))
+            share[key] = max(share.get(key, 0.0), float(r["value"][1]))
+    return sorted(share, key=lambda key: (-share[key], key))
+
+
+def _for_each(ask, queries: dict[tuple, str]) -> dict[tuple, Any]:
+    """{key: answer}, of one query for each key. Each has to find one series; many are asked at a time."""
+    from backend.harness.prometheus import fitting
+
+    keys, out = list(queries), {}
+    for some in fitting([f'label_replace({queries[key]}, "as", "{i}", "", "")' for i, key in enumerate(keys)]):
+        for labels, answer in ask(some):
+            if str(labels.get("as")).isdigit() and int(labels["as"]) < len(keys):
+                out[keys[int(labels["as"])]] = answer
+    return out
+
+
+def _of(key: tuple, pattern: str) -> str:
+    """The selector of one container of one workload: ``key`` is (namespace, workload, container)."""
+    return f'namespace="{_lv(key[0])}",pod=~"{_lv(pattern)}",container="{_lv(key[2])}"'
+
+
 def forecast(prom, names: list[str] | None, ev: C.Evidence, now: float) -> list[dict]:
     """Memory and volumes heading for their limit, forecast with the bundled Toto model."""
     from backend.harness import forecast as F
+    from backend.harness.kinds import by_pod_name
 
     match = _ns_match(names)
     wanted = set(names) if names else None
     series: list[F.Series] = []
 
+    def at_once(query: str) -> list[tuple[dict, float]]:
+        return [(r.get("metric") or {}, float(r["value"][1])) for r in prom.query(query, now)]
+
     # memory: the last ~42 hours at 5-minute steps, per workload and container (the most-used pod at each step)
     step, end = 300.0, now - (now % 300)
     start = end - (F.CONTEXT - 1) * step
-    use = prom.range_all(f'max by (namespace, pod, container) (container_memory_working_set_bytes{{{match}container!="",'
-                         f'container!="POD"}}) / 1048576', start, end, step)
-    limits = {}
-    for r in prom.query(f'max by (namespace, pod, container) (kube_pod_container_resource_limits{{{match}'
-                        f'resource="memory"}}) / 1048576', now):
-        m = r.get("metric") or {}
-        limits[(m.get("namespace"), C.workload_of_pod_name(m.get("pod", "")), m.get("container"))] = float(r["value"][1])
-    grouped: dict[tuple, list] = {}
-    for labels, vals in use:
-        key = (labels.get("namespace"), C.workload_of_pod_name(labels.get("pod", "")), labels.get("container"))
-        if wanted is None or key[0] in wanted:
-            grouped.setdefault(key, []).append(vals)
+    used, limit = "container_memory_working_set_bytes", "kube_pod_container_resource_limits"
+    pods: dict[tuple, str] = {}
+    for ns, pod, container in _fullest(prom, f'{used}{{{match}container!="",container!="POD"}}', f'{limit}{{{match}resource="memory"}}',
+                                       "namespace, pod, container", now):
+        workload, pattern = by_pod_name(pod)
+        if (wanted is None or ns in wanted) and len(pods) < MOST:
+            pods.setdefault((ns, workload, container), pattern)
+    limits = _for_each(at_once, {key: f'max by (namespace, container) ({limit}{{{_of(key, p)},resource="memory"}}) / 1048576' for key, p in pods.items()})
+    pasts = _for_each(lambda query: prom.range_all(query, start, end, step),
+                      {key: f"max by (namespace, container) ({used}{{{_of(key, p)}}}) / 1048576" for key, p in pods.items() if key in limits})
     times = [start + i * step for i in range(F.CONTEXT)]
-    for (ns, workload, container), parts in grouped.items():
-        lim = limits.get((ns, workload, container))
-        vals = _merge_max(parts)
+    for (ns, workload, container), vals in pasts.items():
+        lim = limits[(ns, workload, container)]
         known = [v for v in vals if v is not None]
         if not lim or not known or max(known) < 0.5 * lim:
             continue  # far below its limit: nothing to warn about
@@ -854,20 +948,17 @@ def forecast(prom, names: list[str] | None, ev: C.Evidence, now: float) -> list[
     # volumes: the last ~21 days at 1-hour steps, so the 96-step horizon is four days ahead
     vstep, vend = 3600.0, now - (now % 3600)
     vstart = vend - (F.CONTEXT - 1) * vstep
-    used = prom.range_all(f"max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_used_bytes{{{match.rstrip(',')}}})"
-                          " / 1073741824", vstart, vend, vstep)
-    caps = {}
-    for r in prom.query(f"max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_capacity_bytes"
-                        f"{{{match.rstrip(',')}}}) / 1073741824", now):
-        m = r.get("metric") or {}
-        caps[(m.get("namespace"), m.get("persistentvolumeclaim"))] = float(r["value"][1])
-    for labels, vals in used:
-        key = (labels.get("namespace"), labels.get("persistentvolumeclaim"))
+    used, size, by = "kubelet_volume_stats_used_bytes", "kubelet_volume_stats_capacity_bytes", "namespace, persistentvolumeclaim"
+    fullest = _fullest(prom, f"{used}{{{match.rstrip(',')}}}", f"{size}{{{match.rstrip(',')}}}", by, now, (0, 24, 72, 168))
+    volumes = {key: 'namespace="{}",persistentvolumeclaim="{}"'.format(*map(_lv, key)) for key in fullest if wanted is None or key[0] in wanted}
+    volumes = dict(list(volumes.items())[:MOST])
+    caps = _for_each(at_once, {key: f"max by ({by}) ({size}{{{sel}}}) / 1073741824" for key, sel in volumes.items()})
+    filled = _for_each(lambda query: prom.range_all(query, vstart, vend, vstep),
+                       {key: f"max by ({by}) ({used}{{{sel}}}) / 1073741824" for key, sel in volumes.items() if caps.get(key)})
+    for key, vals in filled.items():
         known = [v for v in vals if v is not None]
-        if (wanted is not None and key[0] not in wanted) or not known or not caps.get(key) or \
-                max(known) < 0.5 * caps[key]:
-            continue
-        series.append(F.Series("volume", key[0], key[1], vals, caps[key], vstep, vend, "Gi"))
+        if known and max(known) >= 0.5 * caps[key]:
+            series.append(F.Series("volume", key[0], key[1], vals, caps[key], vstep, vend, "Gi"))
 
     out = []
     for h in F.heading_for_trouble(series, now):
@@ -895,25 +986,29 @@ def _by_workload(rows: list[dict], scale: float, deployments: set[tuple[str, str
 def savings(prom, names: list[str] | None, ev: C.Evidence, now: float) -> dict:
     """Workloads that reserve far more than they use over a week, priced, each with the tune that proves a smaller
     size is safe. Requests are what a cluster pays for, so that is what is compared."""
+    from backend.harness.kinds import pod_names
     from backend.harness.pricing import basis, monthly
 
     match = _ns_match(names)
     wanted = set(names) if names else None
     deps = {((d.get("metadata") or {}).get("namespace", ""), (d.get("metadata") or {}).get("name", ""))
             for d in ev.deployments}
-    sel = f'{{{match}container!="",container!="POD"}}'
     req_mem = _by_workload(prom.query(f'max by (namespace, pod, container) (kube_pod_container_resource_requests'
                                       f'{{{match}resource="memory"}})', now), 1 / 1048576, deps, wanted)
     req_cpu = _by_workload(prom.query(f'max by (namespace, pod, container) (kube_pod_container_resource_requests'
                                       f'{{{match}resource="cpu"}})', now), 1000, deps, wanted)
-    peak_mem = _by_workload(prom.query(f"max by (namespace, pod, container) (max_over_time("
-                                       f"container_memory_working_set_bytes{sel}[7d]))", now), 1 / 1048576, deps, wanted)
-    p95_cpu = _by_workload(prom.query(f"max by (namespace, pod, container) (quantile_over_time(0.95, "
-                                      f"rate(container_cpu_usage_seconds_total{sel}[5m])[7d:15m]))", now), 1000, deps,
-                           wanted)
+
+    def over_the_week(requests: dict, query: str) -> dict[tuple, float]:
+        """Of the workloads that reserve most: a week of all of them is more than Prometheus gives out."""
+        most = sorted(requests, key=lambda key: (-requests[key][0] * requests[key][1], key))[:MOST]
+        return _for_each(lambda q: [(r.get("metric") or {}, float(r["value"][1])) for r in prom.query(q, now)],
+                         {key: f"max by (namespace, container) ({query.replace('SEL', _of(key, pod_names(key[1])))})" for key in most})
+
+    peak_mem = over_the_week(req_mem, "max_over_time(container_memory_working_set_bytes{SEL}[7d]) / 1048576")
+    p95_cpu = over_the_week(req_cpu, "1000 * quantile_over_time(0.95, rate(container_cpu_usage_seconds_total{SEL}[5m])[7d:15m])")
     items = []
     for key, (req, pods) in req_mem.items():
-        peak = (peak_mem.get(key) or [None])[0]
+        peak = peak_mem.get(key)
         if not peak or peak >= 0.5 * req:
             continue
         size = max(64, int(round(peak * 1.3 / 32)) * 32)
@@ -927,7 +1022,7 @@ def savings(prom, names: list[str] | None, ev: C.Evidence, now: float) -> dict:
                           "next_step": f"sniffdog tune {key[0]}/{key[1]} --memory {size}Mi,{mid}Mi,{int(req)}Mi "
                                        "--goal smallest"})
     for key, (req, pods) in req_cpu.items():
-        p95 = (p95_cpu.get(key) or [None])[0]
+        p95 = p95_cpu.get(key)
         if not p95 or p95 >= 0.4 * req:
             continue
         size = max(50, int(round(p95 * 1.5 / 50)) * 50)
@@ -955,39 +1050,62 @@ def heading_next(h) -> tuple[str, str]:
             "finds the limit it needs on live traffic, before it runs out")
 
 
-def cluster_check(clients: kit.Kube, namespace: list[str] | None, now: float, reading=None) -> dict:
-    """What is wrong in the cluster itself (DNS, nodes, networking...). A fault here must not cost the brief."""
+def cluster_check(clients: kit.Kube, namespace: list[str] | None, now: float, reading=None,
+                  names: list[str] | None = None) -> tuple[Callable[[], dict], dict]:
+    """(what is wrong in the cluster itself: DNS, nodes, networking...; and what was read for that, for the brief to use as well).
+    A fault here must not cost the brief."""
     from . import checkup
 
-    try:
-        return checkup.check(clients, _prometheus(clients), now, namespace, reading).to_dict()
-    except Exception as exc:  # noqa: BLE001
+    def failed(exc: Exception) -> dict:
         return {"findings": [], "checked": {}, "not_checked": [], "error": f"{type(exc).__name__}: {exc}"[:200]}
+
+    try:
+        snap = checkup.snapshot(clients, _prometheus(clients), now, reading, namespace or names)
+    except Exception as exc:  # noqa: BLE001
+        said = failed(exc)
+        return lambda: said, {}
+
+    def judge() -> dict:
+        try:
+            return checkup.only_for(checkup.run(snap), namespace).to_dict()
+        except Exception as exc:  # noqa: BLE001
+            return failed(exc)
+    return judge, {k: v for k, v in snap.objects.items() if k not in snap.partial}
 
 
 def collect(clients: kit.Kube, window: float, namespace: list[str] | None = None, all_namespaces: bool = False,
             system: bool = False, now: float | None = None, cluster: bool = False, reading=None) -> tuple[dict, "Gathered"]:
     """The brief as data: what the terminal, --json, --html, Slack, the timeline and the chat agent all show.
     ``cluster``: also check the cluster itself, at the same time; ``reading`` is told how far that is."""
-    if cluster:
-        from concurrent.futures import ThreadPoolExecutor
-
-        now = now or NOW()
-        pool = ThreadPoolExecutor(1)
-        try:
-            checked = pool.submit(cluster_check, clients, namespace, now, reading)
-            b, g = collect(clients, window, namespace, all_namespaces, system, now)
-            b["cluster"] = checked.result()
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)  # a brief that failed must not wait for the checks
-        return b, g
     now = now or NOW()
+    if namespace:
+        kube.knock(clients.api)
+    chosen = choose_namespaces(clients, namespace, all_namespaces, system)  # asked alone: when nothing answers, that is all we wait for
+    if not cluster:
+        return _collect(clients, window, namespace, chosen, now)
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(1)
+    try:
+        judge, read = cluster_check(clients, namespace, now, reading, chosen[0])  # everything is read once, for both
+        checked = pool.submit(judge)
+        b, g = _collect(clients, window, namespace, chosen, now, read)
+        b["cluster"] = checked.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)  # a brief that failed must not wait for the checks
+    return b, g
+
+
+def _collect(clients: kit.Kube, window: float, namespace: list[str] | None, chosen: tuple, now: float,
+             read: dict | None = None) -> tuple[dict, "Gathered"]:
     start = now - window
-    names, scope, notes = choose_namespaces(clients, namespace, all_namespaces, system)
+    names, scope, notes = chosen
     prom = _prometheus(clients)
     store = B.Store.existing()
-    g = gather(clients, names, start, now, prom=prom, store=store)
+    g = gather(clients, names, start, now, prom=prom, store=store, read=read)
     g.scope, g.notes = scope, notes + g.notes
+    if store is not None and (hole := _unwatched(store, now - window, now)):
+        g.notes.append(hole)
     casualties, minor = C.build(g.evidence, start, now, set(names) if names is not None else None)
     for c in casualties:
         enrich(c, g, clients, prom)
@@ -999,8 +1117,9 @@ def collect(clients: kit.Kube, window: float, namespace: list[str] | None = None
     b["fixes"] = held.check(prom, now, clients.context or "")
     b["savings"] = savings(prom, names, g.evidence, now) if prom is not None else {"items": [], "total": 0, "count": 0}
     if prom is None:
-        b["notes"] = list(b.get("notes") or []) + ["no metrics history (no Prometheus), so nothing could be forecast"]
+        b["notes"] = list(b.get("notes") or []) + ["no metrics history, so nothing could be forecast (sniffdog doctor says why there is none)"]
     return b, g
+
 
 def _keep_names(context: str, g: "Gathered", casualties: list, whole: bool) -> None:
     """The services this look saw, so that they can be offered while someone types."""
@@ -1018,7 +1137,7 @@ def on_timer(now: float) -> list[dict]:
 
     out = []
     for r in U.all_records(100):
-        if r.get("status") != U.ARMED:
+        if r.get("status") != U.ARMED or (r.get("cluster_timer") or {}).get("state") == "off":  # (kept: only its timer is left over)
             continue
         out.append({"id": r["id"], "namespace": r.get("namespace"), "left": r.get("deadline", 0) - now,
                     "by": r.get("by") or "",
@@ -1178,8 +1297,9 @@ def brief(
     slack: Optional[str] = typer.Option(None, "--slack", help="post it to Slack: 'app' (buttons; sniffdog setup --slack), an "
                                                               "incoming-webhook URL, or 'env' (SNIFFDOG_SLACK_WEBHOOK)"),
     slack_logs: bool = typer.Option(False, "--slack-logs", help="include last log lines in the Slack post"),
-    schedule: Optional[str] = typer.Option(None, "--schedule", help="print the line that runs this brief daily at "
-                                                                    "HH:MM (installs nothing)"),
+    schedule: Optional[str] = typer.Option(None, "--schedule", help="print the line that runs this brief daily at HH:MM; with "
+                                                                    "--live and 'login', what keeps --live running from every login "
+                                                                    "on (installs nothing)"),
     handover: bool = typer.Option(False, "--handover", help="write the shift handover (Markdown): what is still open, "
                                                             "what happened, what is coming"),
     postmortem: Optional[str] = typer.Option(None, "--postmortem", metavar="NAMESPACE/WORKLOAD",
@@ -1191,14 +1311,21 @@ def brief(
     """What happened, and why: what died, what is on an undo timer, and what was changed. Read-only.
 
     Works with no model and no Prometheus. --live keeps it open and records each death as it happens."""
-    from .timeline_cli import found
+    from .timeline_cli import found, with_rollouts
 
     console = _console()
     window = parse_since(since)
+    if schedule and live:
+        from .live import show_service
+
+        if schedule != "login":
+            raise typer.BadParameter("--live runs all the time: use --schedule login")
+        return show_service([f"-n={n}" for n in namespace or []] + (["-A"] if all_namespaces else []) + (["--system"] if system else [])
+                            + (["--slack-logs"] if slack_logs else []))
     if schedule:
         args = [f"--since={since}"] + [f"-n={n}" for n in namespace or []] + (["-A"] if all_namespaces else []) + (
             ["--system"] if system else []) + ([f"--html={html_file}"] if html_file else []) + (
-            ["--slack=env"] if slack else []) + (["--slack-logs"] if slack_logs else [])
+            [f"--slack={'app' if _slack_app(slack) else 'env'}"] if slack else []) + (["--slack-logs"] if slack_logs else [])
         lines = schedule_lines(schedule, args)
         where = "Task Scheduler" if sys.platform == "win32" else "your crontab (crontab -e)"
         console.print(f"Add this to {where} to get the brief every day at {schedule}:\n")
@@ -1206,7 +1333,7 @@ def brief(
             console.print(f"  {escape(line)}", soft_wrap=True)
         if not (slack or html_file):
             console.print("\n[muted]Add --slack or --html so the daily brief goes somewhere a person reads it.[/]")
-        if slack and slack != "env":
+        if slack and slack != "env" and not _slack_app(slack):
             console.print("\n[muted]The webhook URL is not written into the line: set SNIFFDOG_SLACK_WEBHOOK for the "
                           "job instead (it is a secret).[/]")
         return
@@ -1233,7 +1360,7 @@ def brief(
         if status:
             status.stop()
             status = None
-        from backend.harness import journal, kube
+        from backend.harness import journal
 
         problem, fix = kube.explain(exc, context=kube.current_context())
         if as_json:
@@ -1249,6 +1376,8 @@ def brief(
     finally:
         if status:
             status.stop()
+    if timeline or postmortem:  # everybody's changes, out of what was read anyway; the short brief stays short
+        story = with_rollouts(story, g.evidence.replicasets, now - window)
     b["on_timer"], b["timeline"] = timers, story
     casualties = b["casualties"]
     from . import telemetry
@@ -1282,14 +1411,16 @@ def brief(
             except Exception as e:  # noqa: BLE001 - the handover is shown either way
                 console.print(f"  [bad]✗[/] not delivered: {escape(str(e))}")
         if slack:
-            if _slack_app(slack):
-                from . import slack as S
+            from . import slack_post
 
-                ok, why = S.post(md[:2900], [S._section(md[:2900])])
+            whole = "sniffdog brief --handover" if handover else f"sniffdog brief --postmortem {postmortem}"
+            message = {"text": f"Shift handover, {clients.context}" if handover else f"Postmortem draft: {postmortem}",
+                       "blocks": slack_post.markdown(md, whole)}
+            if _slack_app(slack):
+                _said_in_slack(console, *slack_post.now("plain", message))
             else:
-                url = os.getenv("SNIFFDOG_SLACK_WEBHOOK", "") if slack in ("env", "-") else slack
-                ok, why = post_slack(url, {"text": md[:39000]})
-            console.print("  [ok]✓[/] posted to Slack" if ok else f"  [bad]✗[/] not posted to Slack: {escape(why)}")
+                ok, why = post_slack(_webhook(console, slack), message)
+                console.print("  [ok]✓[/] posted to Slack" if ok else f"  [bad]✗[/] not posted to Slack: {escape(why)}")
         return
     if as_json:
         typer.echo(json.dumps(b, indent=2, default=str))
@@ -1301,22 +1432,11 @@ def brief(
         if not as_json:
             console.print(f"  [ok]✓[/] wrote {escape(str(html_file))} [muted](one file, opens anywhere)[/]")
     if slack and _slack_app(slack):
-        from . import slack as S
+        from . import slack_post
 
-        text, blocks = S.brief_blocks(b, timers, clients.context, now, with_logs=slack_logs)
-        ok, why = S.post(text, blocks)
-        if not as_json:
-            console.print("  [ok]✓[/] posted to Slack with Keep / Undo / Approve buttons [muted](they work while "
-                          "`sniffdog brief --live` runs)[/]" if ok else f"  [bad]✗[/] not posted to Slack: {escape(why)}")
-        if not ok:
-            raise typer.Exit(1)
+        _said_in_slack(Console(stderr=True) if as_json else console, *slack_post.now("brief", slack_post.brief(b, timers, clients.context, now, with_logs=slack_logs)))
     elif slack:
-        url = os.getenv("SNIFFDOG_SLACK_WEBHOOK", "") if slack in ("env", "-") else slack
-        if not url.startswith("https://"):
-            console.print("[red]error:[/] --slack needs an incoming-webhook URL (https://hooks.slack.com/...), or "
-                          "--slack env with SNIFFDOG_SLACK_WEBHOOK set.")
-            raise typer.Exit(2)
-        ok, why = post_slack(url, slack_payload(b, clients.context, now, with_logs=slack_logs))
+        ok, why = post_slack(_webhook(console, slack), slack_payload(b, clients.context, now, with_logs=slack_logs))
         if ok and not as_json:
             logs = "with last log lines" if slack_logs else "without log lines (--slack-logs adds them)"
             console.print(f"  [ok]✓[/] posted to Slack: {len(b['casualties'])} "
@@ -1325,9 +1445,30 @@ def brief(
             console.print(f"  [bad]✗[/] not posted to Slack: {escape(why)}")
             raise typer.Exit(1)
     if live and not as_json:
-        names, _, _ = kit.guarded(lambda: choose_namespaces(clients, namespace, all_namespaces, system),
-                                  clients.context)
-        record_live(clients, names, system or all_namespaces)
+        names, _, limited = kit.guarded(lambda: choose_namespaces(clients, namespace, all_namespaces, system),
+                                        clients.context)
+        from . import live as L
+
+        b = g = story = casualties = timers = None  # it stays open for days: what was shown is not kept in memory
+        L.record(clients, names if namespace or limited else None, system or all_namespaces, with_logs=slack_logs, known=names)
+
+
+def _webhook(console, slack: str) -> str:
+    url = os.getenv("SNIFFDOG_SLACK_WEBHOOK", "") if slack in ("env", "-") else slack
+    if not url.startswith("https://"):
+        console.print("[red]error:[/] --slack needs an incoming-webhook URL (https://hooks.slack.com/...), --slack app after "
+                      "`sniffdog setup --slack`, or --slack env with SNIFFDOG_SLACK_WEBHOOK set.")
+        raise typer.Exit(2)
+    return url
+
+
+def _said_in_slack(console, state: str, why: str) -> None:
+    """The brief was shown already: only what needs a person ends the command with an error, so that a scheduled one is noticed."""
+    if state == "stuck":
+        console.print(f"  [bad]✗[/] not posted to Slack: {escape(why)}")
+        raise typer.Exit(1)
+    console.print("  [ok]✓[/] posted to Slack" if state == "sent" else f"  [change]▲[/] Slack does not take it now, so it is kept and sent "
+                  f"with the next one or by `sniffdog brief --live`: [muted]{escape(why)}[/]")
 
 
 def _slack_app(value: str | None) -> bool:
@@ -1339,82 +1480,6 @@ def _slack_app(value: str | None) -> bool:
             kit.say_error("Slack is not connected yet: run [accent]sniffdog setup --slack[/] first.", 2)
         return True
     return value in ("env", "-") and not os.getenv("SNIFFDOG_SLACK_WEBHOOK") and S.configured()
-
-
-def record_live(clients: kit.Kube, namespaces: list[str] | None, system: bool) -> None:
-    """Stay open and record each death as it happens: one line per death, a calm status line, Ctrl-C stops."""
-    console = _console()
-    store = B.Store()
-    store.prune()
-    scope = B.scope_words(namespaces if namespaces and len(namespaces) <= 4 else None, system)
-    started = NOW()
-    store.set_meta("started", store.meta("started") or started)
-
-    def on_death(d: dict) -> None:
-        kept = len(d.get("logs") or [])
-        exit_code = f" (exit {d['exit_code']})" if d.get("exit_code") not in (None, 0) else ""
-        console.print(f"    [muted]{kit.clock(d.get('finished') or NOW())}[/] [bad]●[/] "
-                      f"[bold]{escape(d['namespace'])}/{escape(d.get('workload') or d['pod'])}[/]  "
-                      f"{escape(str(d.get('reason') or 'died'))}{escape(exit_code)}  "
-                      f"[muted]{f'{kept} log lines kept' if kept else 'no logs were left to keep'}[/]")
-
-    from . import slack as S
-
-    listener = None
-    if S.configured():
-        def note(msg: str) -> None:
-            console.print(f"    [muted]slack:[/] {escape(re.sub(r'<@[^>]+>', 'someone', msg))[:200]}")
-
-        listener = S.Listener(on_note=note)
-        try:
-            if listener.start():
-                console.print("  [accent]●[/] Slack buttons are live: Keep, Undo and Approve act from the channel")
-        except Exception as exc:  # noqa: BLE001 - recording goes on without the buttons
-            console.print(f"  [bad]✗[/] Slack buttons are off: {escape(str(exc).splitlines()[0][:160])}")
-            listener = None
-        _plain_death = on_death
-
-        def on_death(d: dict) -> None:  # noqa: F811 - the same line, and the same news in the channel
-            _plain_death(d)
-            kept = len(d.get("logs") or [])
-            S.post(f"died: {d['namespace']}/{d.get('workload') or d['pod']}", [S._section(
-                f":skull: *{S._esc(d['namespace'])}/{S._esc(d.get('workload') or d['pod'])}* "
-                f"{S._esc(str(d.get('reason') or 'died'))}" + (f" (exit {d['exit_code']})" if d.get("exit_code") not in
-                                                                (None, 0) else "")
-                + (f"\n_{kept} log lines kept for the brief_" if kept else ""))])
-
-    rec = B.Recorder(clients.core, clients.apps, store, namespaces, on_death=on_death)
-    rec.include_system = system
-    rec.start()
-    console.print(f"  [accent]●[/] live: recording each death in {escape(scope)} as it happens  [muted]Ctrl-C "
-                  "stops · to keep it running: tmux new -d 'sniffdog brief --live'[/]")
-    next_prune, next_beat = NOW() + 3600, 0.0
-    try:
-        with console.status("", spinner="dots") as status:
-            while True:
-                rec.pump(0.5)
-                now = NOW()
-                if now >= next_beat:
-                    B.heartbeat(store, scope)
-                    next_beat = now + 30
-                if now >= next_prune:
-                    store.prune()
-                    next_prune = now + 3600
-                problem = f"  [bad]reconnecting: {escape(rec.problem)}[/]" if rec.problem else ""
-                status.update(f"[muted]watching for {_since_words(now - started)} · {rec.captured} "
-                              f"{'death' if rec.captured == 1 else 'deaths'} recorded[/]{problem}")
-    except KeyboardInterrupt:
-        pass
-    finally:
-        rec.stop.set()
-        if listener is not None:
-            listener.stop()
-        B.heartbeat(store, scope)
-        from . import telemetry
-
-        telemetry.event("blackbox", hours=round((NOW() - started) / 3600, 2), captured=rec.captured)
-        console.print(f"  stopped after {_since_words(NOW() - started)}: {rec.captured} "
-                      f"{'death' if rec.captured == 1 else 'deaths'} recorded; the next brief reads them.")
 
 
 def _since_words(seconds: float) -> str:

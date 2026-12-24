@@ -10,18 +10,20 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import threading
 import time
 from typing import Callable
 
 from rich.markup import escape
 from rich.text import Text
 
-from . import kit, looks, typing_ahead
+from . import files, kit, looks, typing_ahead, updates
 from .looks import AMBER, GREEN, card, keys, line, of_casualty, strip
 
 WINDOW = 24 * 3600.0
 OTHERS = 3  # findings named under the first one
 BAR = 16  # how wide the progress of a look is
+SAY_SO_AFTER = 4.0  # seconds without an answer after which that is said
 
 
 # ── the one thing that matters ───────────────────────────────────────────────
@@ -65,15 +67,9 @@ def since_last(context: str, found: list[dict], now: float, unseen: str = "") ->
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
     path, key = _seen_file(), mark(f"{context}\n{unseen}")
+    last, ids = files.read(path).get(key) or {}, {mark(t["id"]) for t in found}
     try:
-        kept = json.loads(path.read_text(encoding="utf-8"))
-        kept = kept if isinstance(kept, dict) else {}
-    except (OSError, ValueError):
-        kept = {}
-    last, ids = kept.get(key) or {}, {mark(t["id"]) for t in found}
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({**kept, key: {"at": now, "ids": sorted(ids)}}), encoding="utf-8")
+        files.change(path, lambda kept: {**kept, key: {"at": now, "ids": sorted(ids)}})
     except OSError:
         pass  # a read-only home: the look still counts
     before = set(last.get("ids") or [])
@@ -91,27 +87,42 @@ def _since_words(at: float, new: int, gone: int, now: float) -> str:
 
 def look(con) -> dict | None:
     """{"b", "context", "now"} of the current cluster, saying what is being read; None when there is none to read."""
-    from backend.harness import kube
+    from backend.harness import kube, login
 
     from . import brief_cli, leaving
 
     now, context = time.time(), kube.current_context()
     where = f" [bold]{escape(context)}[/]" if context else " your cluster"
+    slow = threading.Timer(SAY_SO_AFTER, lambda: None)
     try:
         said = f"looking at{where} [muted]· read-only, Secrets are never read[/]"
         with con.status(said, spinner="dots", spinner_style=GREEN) as status:
+            def still_waiting() -> None:
+                helper = login.running()
+                status.update(f"{said} [muted]· {f'waiting for {escape(helper)} to log you in' if helper else 'no answer yet (is a VPN off?)'}[/]")
+
+            slow.function = still_waiting
+            slow.start()
+
             def reading(done: int, total: int) -> None:
+                slow.cancel()
                 filled = round(BAR * done / total)
                 status.update(f"{said}  [{GREEN}]{'━' * filled}[/][muted]{'━' * (BAR - filled)}[/]")
 
             clients = kit.kube(quiet=True)
             window = leaving.look_back(clients.context or context, WINDOW, now)  # as far back as they were away
             b, g = brief_cli.collect(clients, window, now=now, cluster=True, reading=reading)
+            kube.note_up()
     except Exception as exc:  # noqa: BLE001 - said in one sentence, with the way on
-        problem, fix = kube.explain(exc, context=context)
+        problem, fix = kube.note_down(exc, context)
         con.print(f"\n  [bad]✗[/] {escape(problem)} [muted]{escape(fix)}[/]")
         return None
-    return {"b": b, "context": clients.context or context, "now": now, "window": window, "evidence": getattr(g, "evidence", None)}
+    finally:
+        slow.cancel()
+    from backend.harness import gitops
+
+    return {"b": b, "context": clients.context or context, "now": now, "window": window, "evidence": getattr(g, "evidence", None),
+            "held": gitops.still_held(getattr(clients, "api", None))}
 
 
 def tell(con, seen: dict) -> list[dict]:
@@ -119,25 +130,32 @@ def tell(con, seen: dict) -> list[dict]:
     from backend.harness.checks.base import NO_METRICS, NOT_MEASURED
 
     from . import leaving
-    from .checkup import without_metrics
+    from .checkup import without_metrics, without_rights
 
     b, found = seen["b"], things(seen["b"])
     cluster = b.get("cluster") or {}
     ran = sum((cluster.get("checked") or {}).values())
     skipped = [n for n in cluster.get("not_checked") or [] if n["why"] not in (NO_METRICS, NOT_MEASURED)]
+    barred, rights = without_rights(skipped)
     unread, error = looks.unread(b), cluster.get("error")
     blind = bool(error or skipped or unread)
     unseen = json.dumps(sorted([*unread, *(f"{n['check']}: {n['why']}" for n in cluster.get("not_checked") or [])]))
     at, new, gone = (None, 0, 0) if error else since_last(seen["context"], found, seen["now"], unseen)
     head = Text.assemble(("  ◆ ", f"bold {GREEN}"), (seen["context"] or "your cluster", "bold"),
-                         (f"   {b['totals']['workloads']} workloads · {ran} checks", "dim"),
-                         (f" · {len(skipped)} could not be made" if skipped else "", AMBER),
+                         (f"   {looks.count(b['totals']['workloads'], 'workload')} · {ran} checks", "dim"),
+                         (f" · {len(skipped) - len(barred)} could not be made (sniffdog brief --all says why)" if len(skipped) > len(barred)
+                          else "", AMBER),
                          (without_metrics(cluster.get("not_checked") or []), "dim"))
     con.print()
     con.print(head)
     if at:
         con.print(f"    [muted]{_since_words(at, new, gone, seen['now'])}[/]")
-    for note in ([f"the cluster itself could not be checked: {error}"] if error else []) + unread[:3]:
+    for note in seen.get("held") or []:
+        con.print(f"    [{AMBER}]{escape(note)}[/] [muted]· sniffdog gitops sync ends that once Git has the change[/]")
+    said = [f"the cluster itself could not be checked: {error}"] if error else []
+    said += [n for n in b.get("notes") or [] if "may not list namespaces" in n]
+    said += [f"{rights} (sniffdog brief --all)"] if rights else unread[:3]
+    for note in said:
         con.print(f"    [{AMBER}]{escape(note)}[/]")
     con.print()
     strip(con, b)
@@ -151,7 +169,10 @@ def tell(con, seen: dict) -> list[dict]:
         if len(found) > 1 + OTHERS:
             con.print(f"   [muted]  and {len(found) - 1 - OTHERS} more[/]")
     elif ran and not blind:
-        con.print(f"  [bold {GREEN}]✓ Nothing is wrong.[/]  [muted]Nothing died in the last {_span(seen.get('window') or WINDOW)} either.[/]")
+        span = _span(seen.get("window") or WINDOW)
+        con.print(f"  [bold {GREEN}]✓ Nothing is wrong.[/]  [muted]" + (
+            f"Nothing died in the last {span} either.[/]" if (b.get("sources") or {}).get("prometheus") else
+            f"Kubernetes remembers no death in the last {span} either. It keeps no record of deleted pods.[/]"))
     else:
         con.print("  [bold]Nothing wrong was found in what could be read.[/]\n  [muted]sniffdog brief --all says what could not be.[/]")
     return found
@@ -256,21 +277,36 @@ def goodbye(con, seen: dict) -> None:
 
 
 def notice(con) -> None:
-    """Said once, before the first count is sent."""
+    """Said once, before the first tested fix is reported: also to someone who read an earlier, shorter notice."""
     from . import telemetry
 
-    me = telemetry.identity()
-    if not telemetry.stats_enabled() or me.get("notice_shown") or telemetry.registered() or telemetry.declined():
-        return
-    con.print("  [muted]Sniffdog counts sessions, fixes and verdicts, never cluster names, logs or code. Off: "
-              "SNIFFDOG_TELEMETRY=off[/]")
-    telemetry._save({**telemetry.identity(), "notice_shown": True})
+    if text := telemetry.unsaid():
+        con.print(f"  [muted]{escape(text)}[/]")
+        telemetry.mark_told()
+
+
+def stuck(con, read: Callable[[str], str]) -> str:
+    """The cluster did not answer, and it was said why: what the person wants to do now. "again" after a login or a VPN."""
+    for row in ["", *keys(con, ("⏎", "try again"), ("c", "choose another cluster"), ("r", "see a recorded incident"), ("q", "quit")), ""]:
+        con.print(row)
+    try:
+        said = read("› ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        said = "q"
+    return {"": "again", "again": "again", "c": "choose", "r": "recording"}.get(said, "quit")
+
+
+def recording(con) -> None:
+    from . import cli, demo
+
+    if cli._can_prompt():
+        demo.run()
+    else:
+        demo.play(con)
 
 
 def without_a_cluster(con, read: Callable[[str], str]) -> None:
     """Nothing to look at on this machine: show how it goes on a recorded incident, if the person wants to see it."""
-    from . import cli, demo
-
     con.print("\n  See how it goes on a recorded incident? It takes a minute and needs no cluster and no key.\n")
     con.print(keys(con, ("⏎", "show me"), ("q", "not now"))[0])
     try:
@@ -279,10 +315,19 @@ def without_a_cluster(con, read: Callable[[str], str]) -> None:
         said = "q"
     if said in ("q", "quit", "exit", "n", "no"):
         con.print("  [muted]sniffdog connect finds clusters again · sniffdog demo shows the recording[/]\n")
-    elif cli._can_prompt():
-        demo.run()
     else:
-        demo.play(con)
+        recording(con)
+
+
+def glance() -> int:
+    """The same look where nobody can be asked anything: a pipe, a file, a CI job. Returns the exit code."""
+    con = kit.console()
+    if (seen := look(con)) is None:
+        con.print("  [muted]sniffdog doctor checks every connection[/]")
+        return 1
+    tell(con, seen)
+    con.print("\n  [muted]sniffdog brief has the details · sniffdog in a terminal asks what to do next[/]")
+    return 0
 
 
 def run(read: Callable[[str], str] | None = None) -> None:
@@ -292,17 +337,26 @@ def run(read: Callable[[str], str] | None = None) -> None:
     if first:
         con.print(f"\n  [bold #04130d on {GREEN}] sniffdog [/]  finds what broke, and tests the fix before you ship it")
     notice(con)  # shown once, whoever connected this machine
-    seen = look(con)
-    if seen is None and first:  # nothing to read with what kubectl uses: now a question is worth asking
-        if connect_cli.run(first_run=True) is connect_cli.NOTHING:
-            return without_a_cluster(con, read or input)
-        connect.apply_saved()
+    if not first:
+        updates.tell(con)
+    seen, search = look(con), first  # first: with what kubectl uses, before anything is asked
+    while seen is None:
+        if search:
+            if (found := connect_cli.run(first_run=first)) is connect_cli.NOTHING:
+                return without_a_cluster(con, read or input)
+            connect.start_over()  # what was chosen just now
+        if not search or not found:
+            what = stuck(con, read or input)
+            if what == "recording":
+                return recording(con)
+            if what == "quit":
+                con.print("  [muted]sniffdog connect chooses another cluster · sniffdog doctor checks every connection[/]\n")
+                return
+            if search := what == "choose":
+                continue
+        search = False
         kit.forget()
         seen = look(con)
-    if seen is None:
-        con.print("  [muted]sniffdog connect chooses another cluster · sniffdog doctor checks every connection · "
-                  "sniffdog demo shows a recorded incident[/]\n")
-        return
     connect.save(ran_at=time.time())
     connect.stay_on_this_cluster(seen["context"])  # what is asked next is about this cluster
     found = tell(con, seen)

@@ -10,7 +10,7 @@ from backend.harness.causal import CausalConfig
 from backend.harness.contract import Evidence
 from backend.harness.executors import ARM_LABEL, CONTRACT_LABEL, K8sDeploymentExecutor
 
-from .harness_helpers import FakeClock, RealishExecutor, contract, prediction
+from .harness_helpers import PodReadings, FakeClock, RealishExecutor, contract, prediction
 
 FAST = CausalConfig(batch_seconds=20, warmup_seconds=10)  # 4 polls per batch at a 5s poll
 
@@ -19,7 +19,7 @@ def run(coro):
     return asyncio.run(coro)
 
 
-class ArmWorld:
+class ArmWorld(PodReadings):
     """memory_usage per arm. Arms are told apart by name: <dep>-sdt* treatment, <dep>-sdb* baseline."""
 
     def __init__(self, clock: FakeClock, scenario: str) -> None:
@@ -309,3 +309,23 @@ def test_the_kubernetes_executor_reads_services_and_fails_closed():
 
     blind = K8sDeploymentExecutor(apps, None)  # no Service access: unknown is unsafe
     assert "cannot tell" in asyncio.run(blind.clone_blockers("shop", "checkout-api"))[0]
+
+
+@pytest.mark.parametrize("back", [True, False])
+def test_whoever_watches_hears_when_nothing_is_read_any_more(back):
+    h, ex, mem, events = rig("real_fix")
+    world, value = h.metrics, h.metrics.value
+    start: list[float] = []
+
+    def cut_off(role, t):
+        if role == "original":
+            return value(role, t)
+        start or start.append(t)
+        return None if t - start[0] > 60 and (t - start[0] < 260 or not back) else value(role, t)
+
+    world.value = cut_off
+    c = add(mem, contract(cid="fc_cut", within=300, sustain=280))
+    report = run(h.execute(c.id, approved_by="alice"))
+    said = [e for e in events if e["type"] in ("silent", "heard_again")]
+    assert [e["type"] for e in said] == (["silent", "heard_again"] if back else ["silent"]), said
+    assert "does not answer" in said[0]["content"] and report.outcome.value != "refuted"

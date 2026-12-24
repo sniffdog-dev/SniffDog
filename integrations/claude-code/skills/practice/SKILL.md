@@ -39,9 +39,9 @@ Write the fix as a container change and submit it with `submit_fix`, the same wa
 
 ## 4. The person tests it
 
-Call `ask_person` with the submission id. They approve the test in their terminal (`sniffdog referee approve <id>`),
-which runs it on a copy next to an unchanged copy, both taking live traffic. The checkout deployment itself does not
-change. Tell them it takes a few minutes.
+Call `ask_person` with the submission id. They see the exact change in a dialog and decide there; if the result says it could
+not be shown, give them the command it names for their terminal. The test runs on a copy next to an unchanged copy, both
+taking live traffic. The checkout deployment itself does not change. Tell them it takes a few minutes.
 
 ## 5. Read the verdict together
 

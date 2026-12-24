@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { useSideways } from './sideways';
 
 export function CopyButton({ text }: { text: string }) {
   const [done, setDone] = useState(false);
@@ -18,13 +19,14 @@ export function CopyButton({ text }: { text: string }) {
 
 /** A command or a config block, labelled, with its own Copy button. */
 export function Code({ label, code, children }: { label: string; code: string; children?: ReactNode }) {
+  const pre = useSideways<HTMLPreElement>();
   return (
     <div className="console snippet">
       <div className="console-head">
         <span>{label}</span>
         <CopyButton text={code} />
       </div>
-      <pre><code>{children ?? code}</code></pre>
+      <pre ref={pre}><code>{children ?? code}</code></pre>
     </div>
   );
 }

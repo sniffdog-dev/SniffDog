@@ -1,7 +1,9 @@
 // Run: node --experimental-strip-types --test tests/checkout.test.ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkoutOptions, hasTeam } from '../src/checkout.ts';
+import { askAbout, checkoutOptions, hasTeam } from '../src/checkout.ts';
+
+const TEAM_LINK = `t_abcdefgh23.${'a'.repeat(32)}`; // the signed form, as a trial's link carries it
 
 test('a trial link with a founding code keeps both the team and the code', () => {
   const team = `t_abcdefgh23.${'a'.repeat(32)}`; // the signed form, as a trial's link carries it
@@ -39,4 +41,20 @@ test('the founding code only rides along with the monthly plan it was made for',
 test('only the signed link of a team counts as keeping that team', () => {
   assert.equal(hasTeam(`?team=t_abcdefgh23.${'a'.repeat(32)}`), true);
   for (const link of ['', '?team=t_abcdefgh23', '?team=<b>x</b>', '?code=FOUNDING']) assert.equal(hasTeam(link), false, link);
+});
+
+test('what paying with a team link would do is asked before anyone pays', async () => {
+  const asked: string[] = [];
+  const answers = (body: unknown, ok = true) => (async (url: string) => {
+    asked.push(url);
+    if (!ok) throw new TypeError('Failed to fetch'); // offline, or a service that does not know this question yet
+    return { json: async () => body };
+  }) as unknown as typeof fetch;
+  assert.deepEqual(await askAbout(`?team=${TEAM_LINK}`, answers({ state: 'card', name: 'Acme' })), { state: 'card', name: 'Acme' });
+  assert.equal(asked[0], `https://api.sniffdog.dev/v1/team?team=${TEAM_LINK}`);
+  for (const state of ['waiting', 'paid', 'paused', 'gone']) assert.equal((await askAbout(`?team=${TEAM_LINK}`, answers({ state }))).state, state);
+  // no answer, or one nobody expected, changes nothing on the page
+  assert.deepEqual(await askAbout(`?team=${TEAM_LINK}`, answers({}, false)), { state: 'unknown' });
+  assert.deepEqual(await askAbout(`?team=${TEAM_LINK}`, answers({ state: 'something new' })), { state: 'unknown' });
+  assert.deepEqual(await askAbout(`?team=${TEAM_LINK}`, answers('<html>')), { state: 'unknown' });
 });

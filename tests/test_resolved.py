@@ -121,7 +121,8 @@ def test_an_image_fault_is_fixed_and_checked_without_prometheus():
     assert not [k for k in cluster.objects if "-sdt" in k[2] or "-sdb" in k[2]]
 
 
-def test_a_crash_loop_is_rolled_back_tested_on_a_copy_and_promoted():
+def test_a_crash_loop_is_rolled_back_tested_on_a_copy_and_promoted(monkeypatch):
+    from backend.harness import loop
     from backend.harness.collab import Workspace
     from backend.harness.referee import Referee
 
@@ -140,10 +141,15 @@ def test_a_crash_loop_is_rolled_back_tested_on_a_copy_and_promoted():
     assert out["production_touched"] is False and out["verdict"]["words"] == "proven"
     assert "unchanged copy" in out["verdict"]["sentence"] and not out["verdict"].get("resolved")
 
+    events = []
+    ref.harness.subscribe(events.append)
+    monkeypatch.setattr(loop, "watch_seconds", lambda before, seen: 600.0)  # as after a real one: the next crash can be minutes away
     promoted = run(ref.promote(r["submission_id"], "alice"))
     assert promoted["promotion"] == "applied"
     assert promoted["verdict"]["resolved"] is True and "Resolved" in promoted["verdict"]["sentence"]
     assert image(cluster) == "shop/checkout:1.9"
+    said = [e for e in events if e["type"] == "watching"]  # it is in place, and minutes follow: said once
+    assert [e["content"] for e in said] == ["it runs with the change; watched for 10 minutes, until the trouble would have come back"]
 
 
 def test_a_copy_that_is_no_healthier_than_the_unchanged_one_proves_nothing():
@@ -372,7 +378,7 @@ def test_the_do_no_harm_checks_hold_during_a_health_copy_test():
     c.abort_if = [AbortCondition(metric="error_rate", comparator=Comparator.RISE_PCT, value=20)]
     mem.add_proposed(c := c.model_copy(update={"id": "fc_res0000002"}))
     report = run(h.execute(c.id, approved_by="alice"))
-    assert report.outcome is Outcome.ABORTED and "error_rate" in report.detail
+    assert report.outcome is Outcome.ABORTED and "error rate 90.0% with the change, 10.0% without it" in report.detail
 
 
 def test_a_healthy_service_change_that_was_not_tested_on_a_copy_is_not_called_proven():

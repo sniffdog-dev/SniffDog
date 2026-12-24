@@ -8,14 +8,16 @@ report *and* the audit / change-advisory record, so:
 * ``content_sha256`` is a hash of the canonical JSON of the redacted receipt;
 * issued receipts form a hash chain (``chain_sha256 = sha256(prev_chain + content)``), so
   editing or deleting any earlier receipt breaks verification of every later one;
-* with ``SNIFFDOG_RECEIPT_KEY`` set, the chain hash is also HMAC-signed (authenticity, not
-  just integrity).
+* the chain hash is signed with this machine's own key, which anyone can check without a secret, and the receipt
+  carries the measurements behind its verdict, so anyone can compute the verdict again (``proof``);
+* with ``SNIFFDOG_RECEIPT_KEY`` set, the chain hash is also HMAC-signed, as before signatures existed.
 
 Receipts for fixes still in flight are *drafts*: rendered on demand, never chained.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import html
@@ -24,9 +26,11 @@ import os
 import re
 from datetime import datetime, timezone
 
+from . import proof as checks
+from .quoted import code, words
 from .redaction import redact
 
-VERSION = 1
+VERSION = 2  # 2: signed with a public key, and with the measurements inside
 GENESIS = "0" * 64
 
 
@@ -59,6 +63,7 @@ def build(att, prediction: dict | None, stats=None, *, generated_at: float | Non
     causal = dict(detail.get("causal") or {})
     mechanical = causal.pop("_mechanical", [])
     automatable = [a for a in c.actions if a.kind.value != "notify"]
+    part = detail.get("part") or {}  # some of the workload's own pods had the change first
     target = automatable[0] if automatable else None
     body = {
         "receipt_version": VERSION,
@@ -102,7 +107,12 @@ def build(att, prediction: dict | None, stats=None, *, generated_at: float | Non
             "evidence": att.evidence.value if att.evidence else None,
             "verdict": detail.get("detail"),
             "causal": causal or None,
-            "tested_on_copy": c.copy_testable and not (att.evidence is not None and att.evidence.value == "canary"),
+            "measured": detail.get("measured"),
+            **({"metrics_at": detail["metrics_at"]} if detail.get("metrics_at") else {}),
+            "pods": detail.get("tested"),  # which pods were tested, exactly: workload.pods_version
+            "tested_on_copy": c.copy_testable and not part and not (
+                att.evidence is not None and att.evidence.value == "canary"),
+            **({"on_part": {"changed": part["size"], "of": part["of"], "restarted": part["beside"]}} if part else {}),
             "resolved": detail.get("resolved"),
             "caveats": [f"{m} is moved by the change itself; part of the effect is by construction"
                         for m in mechanical]
@@ -114,7 +124,7 @@ def build(att, prediction: dict | None, stats=None, *, generated_at: float | Non
         "changes": {
             "rollbacks": detail.get("rollbacks") or [],
             "promoted": att.evidence is not None and att.evidence.value == "causal" and att.outcome is not None
-            and att.outcome.value == "confirmed",
+            and att.outcome.value == "confirmed" and (part.get("state") == "shipped" if part else c.source != "agent"),
             "recurred_count": att.recurred_count,
         },
         "memory": None if stats is None else {
@@ -134,7 +144,7 @@ def _downsample(points: list, limit: int) -> list:
     return [points[int(i * step)] for i in range(limit - 1)] + [points[-1]]
 
 
-def seal(body: dict, *, seq: int, prev_chain: str, key: str | None = None) -> dict:
+def seal(body: dict, *, seq: int, prev_chain: str, key: str | None = None, sign: bool = True) -> dict:
     """Attach the integrity block that links this receipt into the ledger."""
     content = sha256(canonical(body))
     chain = sha256((prev_chain + content).encode())
@@ -146,12 +156,21 @@ def seal(body: dict, *, seq: int, prev_chain: str, key: str | None = None) -> di
         "prev_chain_sha256": prev_chain,
         "chain_sha256": chain,
         "hmac_sha256": hmac.new(key.encode(), chain.encode(), hashlib.sha256).hexdigest() if key else None,
+        "signature": checks.sign(chain) if sign else None,
     }
     return {**body, "integrity": integrity}
 
 
 def verify(receipt: dict, *, key: str | None = None) -> list[str]:
-    """Problems with one receipt on its own (empty list = intact). Ledger order is checked separately."""
+    """Problems with one receipt on its own (empty list = intact). Ledger order is checked separately. A file that is not
+    shaped like a receipt is a problem too, never a crash: this is what anyone runs on a file somebody sent them."""
+    try:
+        return _verify(receipt, key=key)
+    except (KeyError, TypeError, AttributeError, ValueError, IndexError, ArithmeticError) as exc:
+        return [f"this is not a receipt Sniffdog issued, or it is damaged ({type(exc).__name__}: {str(exc)[:80]})"]
+
+
+def _verify(receipt: dict, *, key: str | None = None) -> list[str]:
     integ = receipt.get("integrity")
     if not integ:
         return ["no integrity block: this is a draft, not an issued receipt"]
@@ -169,7 +188,42 @@ def verify(receipt: dict, *, key: str | None = None) -> list[str]:
                 hmac.new(key.encode(), integ["chain_sha256"].encode(), hashlib.sha256).hexdigest(),
                 integ["hmac_sha256"]):
             problems.append("signature mismatch: not issued with this key")
-    return problems
+    if integ.get("signature") and (why := checks.signature_problem(integ["signature"], integ["chain_sha256"])):
+        problems.append(why)
+    return problems + checks.follows(receipt)
+
+
+def facts(receipt: dict) -> list[str]:
+    """What an intact receipt lets anyone see for themselves, in words (used by ``sniffdog verify``)."""
+    integ, measured = receipt.get("integrity") or {}, (receipt.get("proof") or {}).get("measured") or {}
+    out = ["not edited since it was issued"]
+    if signed := integ.get("signature"):
+        out.append(f"signed with key {signed['key']}: compare it with the one the sender publishes")
+    if measured.get("metrics"):
+        pods = sum(len(m["changed"]) + len(m["unchanged"]) for m in measured["metrics"][:1])
+        out.append(f"its verdict was computed again from the readings of its {pods} pods over "
+                   f"{float(measured['lasted']) / 60:.0f} minutes, and is the same")
+    return out
+
+
+def not_shown(receipt: dict) -> list[str]:
+    """What an intact receipt leaves open. Anyone could have written these parts, so it is no proof to an outsider."""
+    out = []
+    if not (receipt.get("integrity") or {}).get("signature"):
+        out.append("not signed: anyone could have written it")
+    proof = receipt.get("proof") or {}
+    if any(isinstance(j, dict) and j.get("decision") for j in (proof.get("causal") or {}).values()) and not (
+            proof.get("measured") or {}).get("metrics"):
+        out.append("the readings behind its verdict are not in it, so the verdict can't be computed again")
+    return out
+
+
+def runs_what_was_tested(receipt: dict, template: dict) -> bool | None:
+    """Whether a pod template is, to the letter, what this receipt's test ran on. None: the receipt does not say."""
+    from .workload import pods_of, pods_version
+
+    tested = (receipt.get("proof") or {}).get("pods")
+    return pods_version(pods_of(template)) == tested if tested else None
 
 
 # ── rendering ────────────────────────────────────────────────────────────────
@@ -194,42 +248,55 @@ def _expectations(r: dict) -> list[str]:
 
 
 def render_markdown(r: dict) -> str:
+    """For a file or a pull request. Values and words from elsewhere stay words (``quoted``)."""
     inc, fix, proof, mem = r["incident"], r["fix"], r["proof"], r["memory"]
     lines = [
         f"# {_BADGE.get(r['status'], '')} Fix {r['contract_id']}: {r['status'].replace('_', ' ')}",
         "",
         f"**{fix['fix_class']}** on `{inc.get('namespace')}/{inc.get('workload')}` · evidence: "
-        f"**{proof.get('evidence') or 'none yet'}** · approved by: {r['decision'].get('approved_by') or '-'}",
+        f"**{proof.get('evidence') or 'none yet'}** · approved by: {words(r['decision'].get('approved_by') or '-')}",
         "",
         "## The story",
-        f"- **Incident** `{inc['id']}` ({inc.get('source')}): {inc.get('failure_label') or inc['failure_type']}"
+        f"- **Incident** {code(inc['id'])} ({words(inc.get('source'))}): {words(inc.get('failure_label') or inc['failure_type'])}"
         f", severity {inc.get('severity') or '-'}",
     ]
     if inc.get("explanation"):
-        lines.append(f"- **Signal:** {inc['explanation']}")
+        lines.append(f"- **Signal:** {words(inc['explanation'])}")
     lines += [
-        f"- **Hypothesis:** {fix['hypothesis']}",
-        f"- **Change:** {'; '.join(_actions(r))}",
+        f"- **Hypothesis:** {words(fix['hypothesis'])}",
+        f"- **Change:** {words('; '.join(_actions(r)))}",
         f"- **Prediction:** {'; '.join(_expectations(r))}",
         "",
         "## The proof",
         f"- **Verdict:** {proof.get('verdict') or 'pending'}",
     ]
+    if on := proof.get("on_part"):
+        lines.append(f"- **Tested on:** {on['changed']} of {on['of']} pods of the workload itself, next to {on['restarted']} "
+                     "restarted as they were")
     if resolved := proof.get("resolved"):
         said = {True: "yes", False: "no"}.get(resolved.get("resolved"), "not shown")
-        lines.append(f"- **Resolved:** {said}: {resolved.get('detail')}")
+        lines.append(f"- **Resolved:** {said}: {words(resolved.get('detail'))}")
     for metric, j in (proof.get("causal") or {}).items():
         if j.get("effect") is not None:
             lines.append(f"- **{metric}:** benefit {j['effect']:+.1%} vs control "
                          f"(95% CS {j['lower']:+.1%} .. {j['upper']:+.1%}, {j['batches']} batches, "
                          f"treatment {j['treatment_level']:.3g} vs control {j['control_level']:.3g})")
+    for m in (proof.get("measured") or {}).get("metrics") or []:
+        if m.get("from"):
+            lines.append(f"- **Read from:** {m['metric']} from `{m['from']}`, on both sides")
+    if proof.get("metrics_at"):
+        lines.append(f"- **Metrics from:** `{proof['metrics_at']}`")
     for cav in proof.get("caveats") or []:
-        lines.append(f"- ⚠️ {cav}")
+        lines.append(f"- ⚠️ {words(cav)}")
     lines += ["", "## Outcome"]
     ch = r["changes"]
-    lines.append(f"- {'Promoted to the workload after a causal canary' if ch['promoted'] else 'Not promoted'}")
+    how = "after a test on a part of its pods" if proof.get("on_part") else "after a causal canary"
+    lines.append(f"- {'Promoted to the workload ' + how}" if ch["promoted"] else
+                 "- Applied to the workload itself, and checked before and after" if proof.get("evidence") == "canary" and proof.get("outcome") == "confirmed"
+                 else "- The workload itself was not changed by this test: shipping the fix is a person's separate decision"
+                 if fix.get("source") == "agent" and proof.get("outcome") == "confirmed" else "- Not promoted")
     for rb in ch["rollbacks"]:
-        lines.append(f"- {rb}")
+        lines.append(f"- {words(rb)}")
     if mem:
         lines += ["", "## Memory", f"- `{mem['fix_class']}`: held {mem['held']}/{mem['trials']} trials, "
                                      f"recurred {mem['recurred']}, Wilson lower bound {mem['wilson_lower_bound']:.2f}"]
@@ -238,6 +305,11 @@ def render_markdown(r: dict) -> str:
     if integ:
         lines += [f"- receipt #{integ['seq']} · content sha256 `{integ['content_sha256']}`",
                   f"- chain sha256 `{integ['chain_sha256']}`" + (" · HMAC-signed" if integ.get("hmac_sha256") else "")]
+        if integ.get("signature"):
+            lines.append(f"- signed with key `{integ['signature']['key']}`; anyone can check it with `sniffdog verify`, "
+                         "without a secret")
+        if proof.get("measured"):
+            lines.append("- the readings behind the verdict are inside, so anyone can compute it again")
     else:
         lines.append("- draft: issued and chained when the fix reaches a verdict")
     if r.get("redactions"):
@@ -303,6 +375,8 @@ def render_html(r: dict) -> str:
         elif line.strip():
             body.append(f"<p>{esc}</p>")
     payload = json.dumps(r, ensure_ascii=False, default=str).replace("</", "<\\/")
+    body_only = canonical({k: v for k, v in r.items() if k != "integrity"}).decode()
+    exact = base64.b64encode(body_only.encode()).decode()  # the very bytes that were hashed, for checkers in other languages
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sniffdog fix receipt</title>
@@ -317,6 +391,7 @@ text{{fill:var(--fg)}}
 </style></head><body><main>
 {''.join(body)}
 <script type="application/json" id="sniffdog-receipt">{payload}</script>
+<script type="text/plain" id="sniffdog-exact">{exact}</script>
 </main></body></html>
 """
 

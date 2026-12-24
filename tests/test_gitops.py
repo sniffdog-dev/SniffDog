@@ -1,8 +1,11 @@
 """GitOps: verified fixes become PRs, files keep their comments, and Argo self-heal is paused only as needed."""
 
 import asyncio
+import copy
 import json
+import re
 import subprocess
+import time
 
 import httpx
 import pytest
@@ -10,8 +13,7 @@ import pytest
 from backend.harness import Outcome
 from backend.harness.collab import Workspace
 from backend.harness.gitops import (
-    PAUSE_ANNOTATION,
-    ArgoSelfHeal,
+    ArgoCD,
     Change,
     GitHubPRs,
     GitOpsConfig,
@@ -126,40 +128,82 @@ def test_github_pull_request_shape():
 
 
 class FakeArgo:
-    def __init__(self, self_heal=True):
-        self.app = {"metadata": {"annotations": {}}, "spec": {"syncPolicy": {"automated": {"selfHeal": self_heal}}}}
-        self.patches = []
+    """Argo CD as its controller behaves towards one Application (the real one is asked in tests/control_plane/check_argocd.py). It
+    keeps the workload as it is in Git at the commit it knows: by itself after a new commit, whatever that changed, and at once with
+    self-heal. What a rule takes out of both versions is no difference, and a sync leaves it as it is live."""
+
+    def __init__(self, self_heal=True, remote=None, ex=None):
+        self.app = {"metadata": {"name": "checkout-prod", "annotations": {}, "labels": {}, "resourceVersion": "1"},
+                    "spec": {"syncPolicy": {"automated": {"selfHeal": self_heal}}}, "status": {"sync": {}}}
+        self.others, self.patches, self.put_back = {}, [], []  # (plural, name) -> object; what it was sent; (live, Git) it undid
+        self.remote, self.ex, self.asleep, self.later = remote, ex, False, 0.0
+        self.known = self.synced = self.head()
+
+    def head(self):
+        return subprocess.run(["git", "rev-parse", "main"], cwd=self.remote, capture_output=True, text=True).stdout.strip() if self.remote else ""
+
+    def in_git(self, revision):
+        text = subprocess.run(["git", "show", f"{revision}:apps/checkout/values-prod.yaml"], cwd=self.remote, capture_output=True, text=True).stdout
+        return int(re.search(r"memory: (\d+)Mi", text).group(1))
+
+    def leaves_memory_alone(self):
+        for rule in self.app["spec"].get("ignoreDifferences") or []:
+            for expr in rule["jqPathExpressions"]:
+                about = expr.startswith(".spec | ") or '.resources.limits["memory"]' in expr
+                if about and rule["name"] == "checkout-api" and time.time() + self.later < int(re.search(r"now < (\d+)", expr).group(1)):
+                    return "RespectIgnoreDifferences=true" in self.app["spec"]["syncPolicy"].get("syncOptions", [])
+        return False
+
+    def turn(self, look=False):
+        """One round of its controller."""
+        if self.ex is None:
+            return
+        if look and not self.asleep:
+            self.known = self.head()
+        dep = self.ex.state.setdefault(("default", "checkout-api"), {"replicas": 2, "memory_mb": 512})
+        want, live, auto = self.in_git(self.known), dep["memory_mb"], self.app["spec"]["syncPolicy"].get("automated")
+        if want != live and not self.leaves_memory_alone() and auto and (auto.get("selfHeal") or self.known != self.synced):
+            self.put_back.append((live, want))
+            dep["memory_mb"] = want
+        self.synced = self.known
+        self.app["status"]["sync"]["revision"] = self.known
 
     def get_namespaced_custom_object(self, g, v, ns, plural, name):
-        return self.app
+        if (plural, name) == ("applications", self.app["metadata"]["name"]):
+            self.turn()
+            return copy.deepcopy(self.app)
+        if (plural, name) in self.others:
+            return self.others[plural, name]
+        raise NotThere()
+
+    def list_namespaced_custom_object(self, g, v, ns, plural, label_selector=""):
+        key, _, value = label_selector.partition("=")
+        return {"items": [copy.deepcopy(self.app)] if self.app["metadata"]["labels"].get(key) == value else []}
 
     def patch_namespaced_custom_object(self, g, v, ns, plural, name, body):
         self.patches.append(body)
-        ann = body.get("metadata", {}).get("annotations", {})
-        for k, val in ann.items():
-            if val is None:
-                self.app["metadata"]["annotations"].pop(k, None)
-            else:
-                self.app["metadata"]["annotations"][k] = val
-        self.app["spec"]["syncPolicy"]["automated"].update(body["spec"]["syncPolicy"]["automated"])
+        merge(self.app, copy.deepcopy(body))
+        self.turn(look=self.app["metadata"]["annotations"].pop("argocd.argoproj.io/refresh", None) is not None)
+
+
+class NotThere(Exception):
+    status = 404
+
+
+def merge(obj, patch):
+    """A JSON merge patch, as the API server applies it."""
+    for k, v in patch.items():
+        if v is None:
+            obj.pop(k, None)
+        elif isinstance(v, dict):
+            merge(obj.setdefault(k, {}), v)
+        else:
+            obj[k] = v
 
 
 class FakeApps:
     def read_namespaced_deployment(self, name, ns):
         return {"metadata": {"labels": {"app.kubernetes.io/instance": "checkout-prod"}, "annotations": {}}}
-
-
-def test_self_heal_is_paused_and_restored_only_by_its_owner():
-    api = FakeArgo()
-    argo = ArgoSelfHeal(api, FakeApps())
-    assert argo.find_app("shop", "checkout-api") == "checkout-prod"
-    assert argo.pause("checkout-prod", "fc_1") is True
-    assert api.app["spec"]["syncPolicy"]["automated"]["selfHeal"] is False
-    assert argo.resume("checkout-prod", "fc_other") is False  # someone else's pause: leave it
-    assert argo.resume("checkout-prod", "fc_1") is True
-    assert api.app["spec"]["syncPolicy"]["automated"]["selfHeal"] is True
-    assert PAUSE_ANNOTATION not in api.app["metadata"]["annotations"]
-    assert ArgoSelfHeal(FakeArgo(self_heal=False), FakeApps()).pause("checkout-prod", "fc_2") is False
 
 
 # ── end to end on a real git remote ─────────────────────────────────────────
@@ -204,8 +248,8 @@ def wire(scenario, remote, *, causal=True):
     h.subscribe(ws.on_harness_event)
     cfg = GitOpsConfig(repo=str(bare), workloads={
         "default/checkout-api": WorkloadSource(file="apps/checkout/values-prod.yaml", format="helm-values")})
-    prs, api = RecordingPRs(), FakeArgo()
-    hook = GitOpsHook(cfg, mem, ex, prs=prs, argo=ArgoSelfHeal(api, FakeApps()), workdir=tmp / "work",
+    prs, api = RecordingPRs(), FakeArgo(remote=bare, ex=ex)
+    hook = GitOpsHook(cfg, mem, ex, prs=prs, argo=ArgoCD(api, FakeApps()), workdir=tmp / "work",
                       receipt_fn=ws.issue_receipt)
     h.hooks.append(hook)
     return h, ex, mem, ws, hook, prs, api
@@ -230,37 +274,55 @@ def test_a_proven_fix_becomes_a_pull_request_with_its_receipt(remote):
     assert "memory: 640Mi  # raised in INC-1201" in pushed and "# checkout service, production" in pushed
 
     st = mem.get_attempt(c.id).detail["gitops"]
-    assert st["state"] == "open" and st["argo_app"] == "checkout-prod" and st["self_heal_paused"] is True
-    assert api.app["spec"]["syncPolicy"]["automated"]["selfHeal"] is False  # held until the PR lands
+    assert st["state"] == "open" and st["argo_app"] == "checkout-prod" and st["held_until"]
+    assert live(ex) == 640 and api.put_back == [] and api.app["spec"]["syncPolicy"]["automated"]["selfHeal"] is True  # never switched off
 
+    merged(remote, "sniffdog/fix/fc_gitops1")
     prs.final = "merged"
-    assert run(hook.sync()) == [{"contract_id": c.id, "state": "merged", "note": None}]
-    assert api.app["spec"]["syncPolicy"]["automated"]["selfHeal"] is True
-    assert mem.get_attempt(c.id).detail["gitops"]["state"] == "merged"
+    (done,) = run(hook.sync())
+    assert (done["state"], done["note"]) == ("merged", "Argo CD is at that commit, and keeps checkout-prod as it is in Git again")
+    assert "ignoreDifferences" not in api.app["spec"] and api.app["metadata"]["annotations"] == api.app["metadata"]["labels"] == {}
+    assert live(ex) == 640 and api.put_back == []
+    assert mem.get_attempt(c.id).detail["gitops"]["state"] == "merged" and run(hook.sync()) == []
 
 
-def test_a_closed_pr_restores_self_heal_and_warns(remote):
+def live(ex):
+    return ex.state["default", "checkout-api"]["memory_mb"]
+
+
+def merged(remote, branch):
+    """The hosting service merges it, as one squashed commit of its own."""
+    seed = remote[1] / "seed"
+    git(seed, "pull", "--quiet", "origin", "main")
+    git(seed, "fetch", "--quiet", "origin", branch)
+    git(seed, "checkout", "--quiet", "FETCH_HEAD", "--", ".")
+    git(seed, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "merged")
+    git(seed, "push", "--quiet", "origin", "main")
+
+
+def test_a_closed_pr_ends_the_rule_and_warns(remote):
     h, ex, mem, ws, hook, prs, api = wire("real_fix", remote)
     c = add(mem, contract(cid="fc_gitops2", within=300, sustain=20))
     run(h.execute(c.id, approved_by="alice"))
     prs.final = "closed"
     (res,) = run(hook.sync())
     assert res["state"] == "closed" and "revert" in res["note"]
-    assert api.app["spec"]["syncPolicy"]["automated"]["selfHeal"] is True
+    api.turn()
+    assert live(ex) == 512 and "ignoreDifferences" not in api.app["spec"]
 
 
-def test_a_failed_fix_opens_nothing_and_gives_self_heal_back(remote):
+def test_a_failed_fix_opens_nothing_and_leaves_no_rule(remote):
     # before/after verification of a fix that does nothing: refuted and rolled back
     h, ex, mem, ws, hook, prs, api = wire("harmful", remote, causal=False)
     c = add(mem, contract(cid="fc_gitops3", within=60, sustain=10, abort=False))
     report = run(h.execute(c.id, approved_by="alice"))
     assert report.outcome is Outcome.REFUTED, report.detail
-    assert prs.opened == []
-    assert api.app["spec"]["syncPolicy"]["automated"]["selfHeal"] is True
-    assert api.patches and api.patches[0]["spec"]["syncPolicy"]["automated"]["selfHeal"] is False  # was paused
+    assert prs.opened == [] and api.put_back == []
+    assert api.patches[0]["spec"]["ignoreDifferences"] and "ignoreDifferences" not in api.app["spec"]  # there was one while it was tested
+    assert api.app["spec"]["syncPolicy"].get("syncOptions") is None
 
 
-def test_if_self_heal_cannot_be_paused_the_change_is_not_applied(remote):
+def test_if_argo_cannot_be_asked_the_change_is_not_applied(remote):
     h, ex, mem, ws, hook, prs, api = wire("real_fix", remote)
 
     def broken(*a, **k):

@@ -9,11 +9,13 @@ locked or in another shape reads as "nothing known": the guard never fails a too
 
 from __future__ import annotations
 
-import hashlib
+import contextlib
 import json
 import os
 import re
 import time
+
+from . import names
 
 # kept fresh by Sniffdog Team while an agent session is open (never by the guard: it makes no network call)
 LIVE_FILE, NOTES_FILE = "team-live.json", "team-notes.json"
@@ -28,6 +30,7 @@ METRIC_WORDS = {"error_rate": "error rate", "p99_latency": "p99 latency", "memor
 OUTCOME_WORDS = {"confirmed": "proven", "refuted": "not proven", "aborted": "made things worse",
                  "inconclusive": "couldn't tell", "failed_to_apply": "couldn't tell", "rejected": "rejected",
                  "blocked": "blocked", "rolled_back": "rolled back"}
+WITHDRAWN = "withdrawn by the agent"  # how the reason of a fix begins that no person said no to; backend/harness/referee.py has it too
 FINISHED = ("confirmed", "refuted", "aborted", "inconclusive", "failed_to_apply")
 
 
@@ -81,7 +84,7 @@ class State:
         if not self.path:
             return
         try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
             tmp = f"{self.path}.{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh)
@@ -115,6 +118,8 @@ def forget_old_sessions(now: float | None = None) -> None:
 
 
 def key_for(text: str) -> str:
+    import hashlib  # slow to load, and most calls never need it
+
     return hashlib.sha256(" ".join((text or "").split()).encode("utf-8", "replace")).hexdigest()[:16]
 
 
@@ -138,6 +143,38 @@ def current_context(explicit: str | None = None) -> str:
     return ""
 
 
+# what kind, k3d, minikube, Docker Desktop and the like call the cluster they run on somebody's own machine, and where it answers
+LOCAL_NAMES = r"(?:kind-.+|k3d-.+|minikube|docker-(?:for-)?desktop|rancher-desktop|orbstack|colima(?:-.+)?|microk8s)"
+LOCAL_ADDRESS = r"https?://(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0|\[::1\]|(?:kubernetes|host|gateway)\.docker\.internal)(?::\d+)?/?"
+PRIVATE_ADDRESS = r"https?://(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+)?/?"
+
+
+def on_this_machine(context: str = "") -> str:
+    """This context, or the current one, when its cluster is one that somebody runs on their own machine to try things out; else "".
+    Its name and its address both have to say so: a tunnel to production ends at 127.0.0.1 too."""
+    context = context or current_context()
+    if not re.fullmatch(LOCAL_NAMES, context):
+        return ""
+    paths = [p for p in (os.getenv("KUBECONFIG") or "").split(os.pathsep) if p] or [
+        os.path.join(os.path.expanduser("~"), ".kube", "config")]
+    text = ""
+    for path in paths:
+        with contextlib.suppress(OSError):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text += "\n" + fh.read()
+
+    def entry(name: str, field: str) -> str:
+        """A field of the list item with this name, read as text."""
+        named = re.compile(rf"(?m)^\s*name:\s*[\"']?{re.escape(name)}[\"']?\s*$")
+        wanted = re.compile(rf"(?m)^\s*{field}:[ \t]*[\"']?([^\s\"'#]+)")
+        return next((m[1] for item in re.split(r"(?m)^\s*- ", text) if named.search(item) and (m := wanted.search(item))), "")
+
+    server = entry(entry(context, "cluster"), "server")
+    if re.fullmatch(LOCAL_ADDRESS, server) or context == "minikube" and re.fullmatch(PRIVATE_ADDRESS, server):
+        return context
+    return ""
+
+
 # ── the fix memory, the notes and the undo timers, as files ───────────────────
 
 def _memory_path() -> str | None:
@@ -146,9 +183,15 @@ def _memory_path() -> str | None:
         if value.startswith("sqlite:///"):
             return value[len("sqlite:///"):]
         return None if "://" in value else value  # a server database: not something to read before a tool call
-    if os.path.isfile(os.path.join("runs", "fix_memory.sqlite3")):
-        return os.path.join("runs", "fix_memory.sqlite3")
     return os.path.join(home(), "memory.sqlite3")
+
+
+def changes(ids: list[str]) -> dict[str, str]:
+    """What these fixes change, in a few words, by their ids."""
+    if not ids:
+        return {}
+    rows = _rows(_memory_path(), f"SELECT id, contract FROM attempts WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
+    return {r["id"]: change_words(_json(r["contract"], {})) for r in rows}
 
 
 def _rows(path: str | None, query: str, args: tuple = ()) -> list[dict]:
@@ -271,8 +314,9 @@ def _result(att: dict, sub: dict | None) -> str:
     judged = (detail.get("causal") or {}).get(metric) or {}
     if status == "confirmed" and isinstance(judged, dict) and isinstance(judged.get("effect"), (int, float)):
         moved = "fell" if expected.get("comparator") in ("drop_pct", "lt", "le") else "rose"
+        n = (judged.get("pods") or [1, 1])[-1]
         words += (f" ({METRIC_WORDS.get(metric, metric.replace('_', ' '))} {moved} "
-                  f"{abs(round(judged['effect'] * 100, 1)):g}% against an unchanged copy)")
+                  f"{abs(round(judged['effect'] * 100, 1)):g}% against {'an unchanged copy' if n < 2 else f'{n} unchanged copies'})")
     promotion = (sub or {}).get("promotion")
     if promotion:
         words += {"applied": ", then promoted to production", "pr_opened": ", pull request opened",
@@ -302,7 +346,7 @@ def fixes_for(namespace: str | None, deployment: str, limit: int = 5) -> list[di
         contract = _json(row.get("contract"), {})
         where = next(((a.get("namespace"), a.get("target")) for a in contract.get("actions") or []
                       if a.get("kind") != "notify"), (None, None))
-        if where[1] != deployment or (namespace and where[0] != namespace):
+        if not names.same(where[1], deployment) or (namespace and where[0] != namespace):
             continue
         att = {**row, "contract": contract, "detail": _json(row.get("detail"), {})}
         sub = subs.get(row["id"])
@@ -332,17 +376,23 @@ def notes_about(words: list[str], context: str, limit: int = 3) -> list[str]:
     """Notes a person asked the agent to keep that mention any of these words (this cluster's and the general ones)."""
     wanted = [w.lower() for w in words if w and len(w) > 2]
     rows = _rows(os.path.join(home(), "notes.sqlite3"),
-                 "SELECT text FROM notes WHERE scope IN (?, '') ORDER BY created_at DESC LIMIT 300", (context,))
-    hits = [r["text"] for r in rows if any(w in str(r["text"]).lower() for w in wanted)] if wanted else []
+                 "SELECT text, source FROM notes WHERE scope IN (?, '') ORDER BY created_at DESC, rowid DESC LIMIT 300", (context,))
+    hits = [_note_words(r) for r in rows if any(w in str(r["text"]).lower() for w in wanted)] if wanted else []
     return hits[:limit]
 
 
+def _note_words(note: dict) -> str:
+    """What an agent has written down may come from a log that fooled it: whoever reads the note has to know that."""
+    return str(note["text"]) + ("  (written down by an agent, not by a person)" if note.get("source") == "agent" else "")
+
+
 def notes_for(context: str, limit: int = 8, max_chars: int = 900) -> list[str]:
-    rows = _rows(os.path.join(home(), "notes.sqlite3"),
-                 "SELECT text FROM notes WHERE scope IN (?, '') ORDER BY created_at DESC LIMIT ?", (context, limit))
+    """The newest ones, a person's before an agent's."""
+    rows = _rows(os.path.join(home(), "notes.sqlite3"), "SELECT text, source FROM notes WHERE scope IN (?, '') "
+                 "ORDER BY source = 'agent', created_at DESC, rowid DESC LIMIT ?", (context, limit))
     out, used = [], 0
     for r in rows:
-        text = str(r["text"])
+        text = _note_words(r)
         if used + len(text) > max_chars:
             break
         out.append(text)
@@ -615,7 +665,9 @@ def session_brief(mode: str, source: str = "startup", now: float | None = None, 
     now = now or time.time()
     context = current_context()
     out = ["Sniffdog is active in this session." + (f" Cluster (kubeconfig context): {context}." if context else ""),
-           f"Cluster guard: {mode}" + ("" if mode == "off" else f" - {GUARD_WORDS.get(mode, '')}") + ".",
+           f"Cluster guard: {mode}" + ("" if mode == "off" else f" - {GUARD_WORDS.get(mode, '')}") + "."
+           + (f" {local} runs on this machine: changes to it pass when the command names it (--context {local})."
+              if mode == "auto" and (local := on_this_machine(context)) else ""),
            "For anything about the cluster's health, start with the sniffdog tools: what_died (what crashed and why), "
            "then check_workload. Never say a fix worked before get_verdict says it is proven."]
     waiting = known(submissions, ("awaiting_approval",), since=now - 14 * 86400, limit=5)

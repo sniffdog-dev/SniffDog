@@ -1,7 +1,7 @@
 /** Copy shared by the pages and the pre-render step (which turns the FAQ into structured data). */
 
 export const SITE = 'https://sniffdog.dev';
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 export const PLUGIN_REPO = 'https://github.com/sniffdog-dev/sniffdog_plugin';
 export const SOURCE_REPO = 'https://github.com/sniffdog-dev/SniffDog';
 
@@ -35,7 +35,7 @@ export const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'How do I use Sniffdog with Claude Code, Cursor or another AI agent?',
-    a: 'In Claude Code, run /plugin marketplace add sniffdog-dev/sniffdog_plugin and then /plugin install sniffdog@sniffdog. Cursor, VS Code, Windsurf and other MCP clients add sniffdog mcp as an MCP server. Custom agents submit fixes with sniffdog referee submit. Agents can submit fixes and read verdicts. Approving a test or applying a fix needs a person at a terminal, and the Claude Code plugin blocks Claude from running those commands.',
+    a: 'In Claude Code, run /plugin marketplace add sniffdog-dev/sniffdog_plugin and then /plugin install sniffdog@sniffdog. Cursor, VS Code, Windsurf and other MCP clients add sniffdog mcp as an MCP server. Custom agents submit fixes with sniffdog referee submit. Agents can submit fixes and read verdicts. You approve a test: in Claude Code in a dialog, elsewhere at a terminal or in Slack. Applying a fix needs a person at a terminal, and the Claude Code plugin blocks Claude from running those commands.',
   },
   {
     q: 'How is this different from canary deployments with Argo Rollouts or Flagger?',
@@ -47,15 +47,15 @@ export const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'Do the test copies receive real traffic, and which fixes can be tested this way?',
-    a: 'Yes. Both test copies take a share of live traffic alongside the original pods. The copy with the fix serves real requests until the test ends or a guardrail stops it, and the copies add pods (quota and cost) for the duration. During a test on a copy, the original Deployment is not changed until you approve a proven fix. Sniffdog tests changes to a Deployment that a Service routes traffic to: image, environment variables, resources, command, arguments, health probes, scheduling, restarts and rollbacks to an earlier revision. Changes to a Service, ConfigMap, network policy, resource quota or rollout strategy cannot be tried on a copy: they are applied to your cluster when you approve them, checked, undone if they do not help, and not reported as proven. If a workload isn’t safe to copy, a fix from another agent is blocked. Sniffdog’s own fix falls back to a before/after test that changes the Deployment after your approval, and the verdict is labelled as weaker evidence.',
+    a: 'Yes. Both test copies take a share of live traffic alongside the original pods. The copy with the fix serves real requests until the test ends or a guardrail stops it, and the copies add pods (quota and cost) for the duration. During a test on a copy, the original Deployment is not changed until you approve a proven fix. Sniffdog tests changes to a Deployment that a Service routes traffic to: image, environment variables, resources, command, arguments, health probes, scheduling, restarts and rollbacks to an earlier revision. Changes to a Service, ConfigMap, network policy, resource quota or rollout strategy cannot be tried on a copy: they are applied to your cluster when you approve them, checked, undone if they do not help, and not reported as proven. A StatefulSet, a DaemonSet or a queue worker has no safe copy: there some of its own pods get the change first, next to unchanged ones, once you have been told which and agreed. If it does not help, they go back.',
   },
   {
     q: 'Which metrics does it need?',
-    a: 'Sniffdog reads Prometheus. If no URL is configured, it finds the Prometheus service in your cluster and queries it with your existing credentials, so there is nothing to port-forward. kube-prometheus-stack works without configuration. Without metrics, some broken workloads, such as one whose containers keep crashing, can still be judged on their health in Kubernetes. Where nothing can judge a fix, it is held rather than applied unverified.',
+    a: 'Sniffdog reads Prometheus. If no URL is configured, it finds the Prometheus service in your cluster and queries it with your existing credentials, so there is nothing to port-forward. kube-prometheus-stack works without configuration. Errors and latency are read from Istio, Linkerd, OpenTelemetry, Spring Boot, gRPC and other common libraries, and your own queries can replace the built-in ones. If your metrics are kept elsewhere, sniffdog connect asks where. Without metrics, some broken workloads, such as one whose containers keep crashing, can still be judged on their health in Kubernetes. Where nothing can judge a fix, it is held rather than applied unverified.',
   },
   {
     q: 'Which language models does it support?',
-    a: 'Anthropic, OpenAI, Groq, Google Gemini and OpenRouter, which gives access to many more models with one key. You bring your own API key, stored in your operating system keychain, or in a file only your user can read where there is no keychain. Add fallback providers, and every answer shows its token usage and cost.',
+    a: 'Anthropic, OpenAI, Groq, Google Gemini and OpenRouter, which gives access to many more models with one key, or a model on your own machine, for example with Ollama. You bring your own API key, stored in your operating system keychain, or in a file only your user can read where there is no keychain. Add fallback providers, and every answer shows its token usage and cost.',
   },
   {
     q: 'Does it remember previous incidents?',
@@ -63,7 +63,7 @@ export const FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'Where is my data stored?',
-    a: 'Fix history, receipts and notes stay on your machine. Nothing about your cluster is sent to Sniffdog, unless your team uses the Team plan: then fix records, comments and history are shared through our hosted service, with the environment values, commands and ConfigMap entries a fix sets encrypted by a key only your team holds. The model provider you configure (Anthropic, OpenAI, Groq, Google, OpenRouter or your own endpoint) receives your questions and the context the agent reads to answer them: pod logs with secrets redacted and output truncated, events, metric query results, workload settings with values that look like credentials hidden, and saved notes. Sniffdog itself receives usage statistics, such as the version and counts of sessions and fixes, and your email if you choose to register. Turn statistics off with SNIFFDOG_TELEMETRY=off, and run sniffdog unregister to delete both. See the privacy policy at sniffdog.dev/privacy.',
+    a: 'Fix history, receipts and notes stay on your machine. If your team uses the Team plan, fix records, comments and history are shared through our hosted service, with the environment values, commands and ConfigMap entries a fix sets encrypted by a key only your team holds. The model provider you configure (Anthropic, OpenAI, Groq, Google, OpenRouter or your own endpoint) receives your questions and the context the agent reads to answer them: pod logs with secrets redacted and output truncated, events, metric query results, workload settings with values that look like credentials hidden, and saved notes. Sniffdog itself receives usage statistics, such as the version and counts of sessions and fixes. For a tested fix it also receives what was wrong, why, the kind of change and the verdict, in fixed words such as “out of memory”, and never names, logs or code. It receives your email only if you choose to register. Turn all of it off with SNIFFDOG_TELEMETRY=off. sniffdog unregister deletes your email and this install’s usage statistics; results of tested fixes are stored without a link to your install, so they cannot be found again. See the privacy policy at sniffdog.dev/privacy.',
   },
   {
     q: 'How much does Sniffdog cost?',
@@ -82,7 +82,7 @@ export const PRICING_FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'What is in the Team plan, and what does it cost?',
-    a: '$199 a month, or $1,990 a year, for 10 people; each extra person is $15 a month, and agent keys are free. It is a hosted service that keeps your team’s fixes, verdicts, receipts, comments and history in one place, lets a teammate approve and run a fix someone else proposed with their own cluster access, and makes suggestions better with your whole team’s history. The environment values, commands and ConfigMap entries a fix sets are encrypted with a key only your team holds. Every Team plan starts with a 14-day free trial, no card required.',
+    a: '$199 a month, or $1,990 a year, for 10 people; each extra person is $15 a month, and agent keys are free. It is a hosted service that keeps your team’s fixes, verdicts, receipts, comments and history in one place, lets a teammate approve and run a fix someone else proposed with their own cluster access, and makes suggestions better with your whole team’s history. The environment values, commands and ConfigMap entries a fix sets are encrypted with a key only your team holds. You can try it free for 14 days first, no card required.',
   },
   {
     q: 'Will the free features become paid?',
@@ -90,7 +90,7 @@ export const PRICING_FAQ: Array<{ q: string; a: string }> = [
   },
   {
     q: 'Will I be charged without agreeing?',
-    a: 'No. Sniffdog never bills you automatically. Using a paid plan requires you to choose it.',
+    a: 'No. A trial never turns into a paid plan by itself. A plan you choose renews every month or year until you cancel it, and each person over 10 adds $15 a month.',
   },
   {
     q: 'How do I cancel, change the card or get an invoice?',
@@ -128,14 +128,16 @@ export const FEATURES: Feature[] = [
     lead: 'Sniffdog tests a fix on a copy of your workload next to an unchanged copy, on the same live traffic. Where a change can be tried on a copy, you get a verdict before the original Deployment is changed.',
     points: [
       'Separates the effect of the fix from traffic changes, cache warm-up and upstream recovery',
-      'A statistical test decides whether the difference is real, and stops early if things get worse',
-      'A clear verdict with the measured effect and its 95% interval: proven, not proven or made things worse',
-      'False “proven” verdicts are kept under 5%. This is checked in simulation and on live traffic in our CI, not yet on a large set of production incidents',
+      'Looks at how much your own pods differ, and starts as many copies as it takes to tell the fix from that. Stops early if things get worse',
+      'A clear verdict with the measured effect and its 95% interval: proven, not proven or made things worse. When it couldn’t tell, it says so and why',
+      'Checked on recordings of real pods: between identical pods of 23 services, about 1 in 100 tests called a change that did nothing “proven”. Not yet checked on a large set of production incidents',
+      'A signed receipt with the readings behind it: anyone can compute the verdict again, offline',
       'Fixes that take time to show, such as stopping a slow memory leak, are tested too',
       'Guardrails stop the test if error rate, p99 latency or restarts get worse',
       'Test copies take a share of live traffic. The copy with the fix serves real requests until the test ends or a guardrail stops it',
       'Won’t copy a workload that isn’t safe to copy, and tells you why',
       'Tests changes to a Deployment that a Service routes traffic to: image, environment, resources, command, probes, scheduling, restart and rollback',
+      'A StatefulSet, a DaemonSet or a queue worker has no safe copy: some of its own pods get the change first, next to unchanged ones, after you agree',
       'Changes to a Service, ConfigMap, network policy, quota or rollout strategy are applied when you approve them, checked, and undone if they do not help. They are reported as improved, not proven',
     ],
     link: ['/docs/verification', 'How verification works'],
@@ -184,11 +186,11 @@ export const FEATURES: Feature[] = [
     title: 'Ship AI-agent fixes with proof',
     lead: 'Claude Code, Cursor and your own agents submit the fixes they want to make. Sniffdog tests each one and keeps score.',
     points: [
-      'A Claude Code plugin that sends Claude’s fixes to verification and flags kubectl and Helm write commands run from Claude’s shell. It is a safety net, not a security boundary',
+      'A Claude Code plugin that sends Claude’s fixes to verification and stops untested changes that Claude makes with kubectl, Helm or a Kubernetes MCP server. It is a safety net, not a security boundary',
       'An MCP server for Cursor, VS Code, Windsurf and any other MCP client',
       'A JSON format and CLI for scripts and incident bots',
       'A scorecard of each agent’s proven, not proven and made-worse fixes',
-      'Agents can submit fixes and read verdicts. Approving needs a person at a terminal, and the plugin blocks Claude from running the approval commands',
+      'Agents can submit fixes and read verdicts. You approve each test: in Claude Code in a dialog, elsewhere at a terminal or in Slack. The plugin blocks Claude from running the approval commands',
     ],
     code: ['Claude Code', PLUGIN_INSTALL],
     link: ['/docs/claude-code', 'Set up the Claude Code plugin'],
@@ -202,8 +204,8 @@ export const FEATURES: Feature[] = [
       'Changes it cannot write into Git, such as a rollback or a ConfigMap, are left for you to make in the repository',
       'Edits Helm values and manifests in place, keeping comments and formatting',
       'Opens the pull request with the change and its receipt',
-      'Handles Argo CD self-heal for the affected application, so it doesn’t undo a proven fix',
-      'Blocks the promotion if self-heal can’t be paused, rather than letting Argo CD undo the change',
+      'Has Argo CD leave the tested fields alone until the pull request is merged, for a week at most, while everything else keeps syncing',
+      'Blocks the promotion where Argo CD or Flux would undo the change anyway, and says why',
     ],
     link: ['/docs/verification#gitops', 'Git and Argo CD'],
   },
@@ -213,7 +215,7 @@ export const FEATURES: Feature[] = [
     lead: 'Bring your own key from Anthropic, OpenAI, Groq, Google or OpenRouter, and keep spending visible.',
     points: [
       'Paste a key and Sniffdog identifies the provider and checks it with one real request',
-      'Keys are stored in your operating system keychain. Where there is none (headless Linux, containers), they are stored in ~/.sniffdog/llm.json, readable by your user alone',
+      'Keys are stored in your operating system keychain. Where there is none (headless Linux, containers), they are stored in ~/.sniffdog/llm-keys.json, readable by your user alone',
       'Add fallback providers: when one is down, rate limited or out of credit, Sniffdog switches and tells you',
       'Every answer shows its token usage and cost, and a session budget stops a runaway loop',
       'Set your own prices for models with negotiated rates',

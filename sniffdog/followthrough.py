@@ -38,8 +38,9 @@ def _waiting(messages) -> tuple[str, str, int] | None:
         if m.name == "propose_change":
             if sid and re.search(r'"status":\s*"awaiting_approval"', text):
                 now = ("test_change", sid.group(1), i)
-        elif m.name == "test_change" and getattr(m, "status", "") != "error" and sid and re.search(
-                r'"words":\s*"(proven|weak proof)"', text):
+        elif m.name == "test_change" and getattr(m, "status", "") != "error" and sid and (
+                re.search(r'"words":\s*"(proven|weak proof)"', text)
+                or re.search(r'"on_part":\s*true', text) and re.search(r'"words":\s*"improved"', text)):  # the rest of its pods wait
             now = ("ship_change", sid.group(1), i)
         else:  # it ran and did not work, it was declined, or it is shipped: nothing waits any more
             now = None

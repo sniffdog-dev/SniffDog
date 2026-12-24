@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -23,6 +24,8 @@ from .db import Database
 from .contract import REAL_EVIDENCE, TRIAL_OUTCOMES, Evidence, FixContract, Outcome
 from .signature import IncidentSignature, similarity
 
+ASKED = "ref-"  # how the id of an incident begins that a submission made up for itself, because it named none (``Referee._incident``)
+SHIPPED = re.compile(r"-p\d*$")  # how the id of the step ends that shipped a proven fix (``Referee.promote``)
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS incidents (
     id TEXT PRIMARY KEY,
@@ -34,6 +37,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     prediction TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_failure ON incidents(failure_type, seen_at);
+CREATE INDEX IF NOT EXISTS idx_incidents_entity ON incidents(entity_name);
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY,
     incident_id TEXT NOT NULL,
@@ -165,6 +169,7 @@ class FixMemory:
         sig = IncidentSignature.from_prediction(prediction)
         now = self._clock()
         recurred: list[str] = []
+        asked = str(incident_id).startswith(ASKED)  # an agent's next idea for the workload is no sign that the trouble is back
         with self._db.transaction():
             # insert-first: of two servers seeing the same incident, exactly one counts its recurrences
             created = self._db.execute(
@@ -175,28 +180,26 @@ class FixMemory:
             ).rowcount == 1
             if not created:
                 self._db.execute(
-                    "UPDATE incidents SET signature=?, prediction=? WHERE id=?",
-                    (sig.to_json(), json.dumps(prediction, default=str), incident_id),
+                    "UPDATE incidents SET signature=?, prediction=?, entity_name=? WHERE id=?",
+                    (sig.to_json(), json.dumps(prediction, default=str), sig.entity_name, incident_id),
                 )
                 return sig, recurred
 
-            rows = self._db.execute(
-                """SELECT a.id, a.finished_at, i.signature FROM attempts a
+            rows = () if asked else self._db.execute(
+                """SELECT a.id, a.finished_at, a.source, a.evidence, i.signature FROM attempts a
                    JOIN incidents i ON i.id = a.incident_id
-                   WHERE a.outcome=? AND a.finished_at IS NOT NULL
+                   WHERE i.entity_name=? AND a.outcome=? AND a.finished_at IS NOT NULL
                      AND a.finished_at BETWEEN ? AND ? AND a.incident_id != ?""",
-                (Outcome.CONFIRMED.value, now - self.recurrence_window, now - self.recurrence_min_gap, incident_id),
+                (sig.entity_name, Outcome.CONFIRMED.value, now - self.recurrence_window, now - self.recurrence_min_gap, incident_id),
             ).fetchall()
             for row in rows:
-                prior = IncidentSignature.from_json(row["signature"])
-                if prior.entity_name != sig.entity_name:
-                    continue
-                if similarity(prior, sig) >= self.recurrence_similarity:
-                    self._db.execute(
-                        "UPDATE attempts SET recurred_count = recurred_count + 1, last_recurred_at=? WHERE id=?",
-                        (now, row["id"]),
-                    )
-                    recurred.append(row["id"])
+                if row["source"] == "agent" and row["evidence"] == Evidence.CAUSAL.value:
+                    continue  # proven on copies: whether it shipped is another attempt's record (``SHIPPED``)
+                if similarity(IncidentSignature.from_json(row["signature"]), sig) >= self.recurrence_similarity:
+                    for fix in {row["id"], SHIPPED.sub("", row["id"])}:  # the step that shipped it, and the fix that was proven
+                        self._db.execute(
+                            "UPDATE attempts SET recurred_count = recurred_count + 1, last_recurred_at=? WHERE id=?", (now, fix))
+                    recurred.append(SHIPPED.sub("", row["id"]))
         return sig, recurred
 
     def get_prediction(self, incident_id: str) -> dict | None:
@@ -239,6 +242,19 @@ class FixMemory:
                                     ('%"watching": true%',)).fetchall()
         return [r["id"] for r in rows]
 
+    def held_parts(self) -> list[str]:
+        """Fixes that helped on a part of a workload's pods and wait there to be shipped, as far as is known here."""
+        with self._lock:
+            rows = self._db.execute("SELECT id, detail FROM attempts WHERE status='finished' AND detail LIKE ?",
+                                    ('%"state": "held"%',)).fetchall()
+        return [r["id"] for r in rows if ((json.loads(r["detail"]) or {}).get("part") or {}).get("state") == "held"]
+
+    def copies_left(self) -> dict[str, dict]:
+        """{fix: its test copies} that could not be removed when their test was over."""
+        with self._lock:
+            rows = self._db.execute("SELECT id, detail FROM attempts WHERE detail LIKE ?", ('%"copies_left": {%',)).fetchall()
+        return {r["id"]: left for r in rows if (left := (json.loads(r["detail"]) or {}).get("copies_left"))}
+
     def running_attempts(self) -> list[str]:
         """Contracts marked running: in-flight canaries, or ones orphaned by a crash."""
         with self._lock:
@@ -253,7 +269,7 @@ class FixMemory:
         return [{**json.loads(r["prediction"]), "id": r["id"], "seen_at": r["seen_at"]} for r in rows]
 
     def list_attempts(self, *, since: float | None = None, statuses: list[str] | None = None,
-                      limit: int = 200) -> list[StoredAttempt]:
+                      limit: int = 200, offset: int = 0) -> list[StoredAttempt]:
         """Most recent attempts first (the fix tracker's raw feed)."""
         sql, args = "SELECT * FROM attempts WHERE 1=1", []
         if since is not None:
@@ -262,9 +278,9 @@ class FixMemory:
         if statuses:
             sql += f" AND status IN ({','.join('?' * len(statuses))})"
             args += statuses
-        sql += " ORDER BY COALESCE(finished_at, proposed_at) DESC LIMIT ?"
+        sql += " ORDER BY COALESCE(finished_at, proposed_at) DESC, id LIMIT ? OFFSET ?"
         with self._lock:
-            rows = self._db.execute(sql, (*args, limit)).fetchall()
+            rows = self._db.execute(sql, (*args, limit, offset)).fetchall()
         return [self._to_attempt(r) for r in rows]
 
     def attempts_for_incident(self, incident_id: str) -> list[StoredAttempt]:
@@ -282,6 +298,11 @@ class FixMemory:
                 (approved_by, contract_id),
             )
             return cur.rowcount == 1
+
+    def put_off(self, contract_id: str) -> None:
+        """Move running -> proposed: it could not start here now, and nothing was changed."""
+        with self._lock:
+            self._db.execute("UPDATE attempts SET status='proposed', approved_by=NULL WHERE id=? AND status='running'", (contract_id,))
 
     def mark_running(self, contract_id: str, approved_by: str | None) -> None:
         with self._lock:

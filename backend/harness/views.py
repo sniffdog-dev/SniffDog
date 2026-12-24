@@ -227,6 +227,31 @@ def template_differences(current: dict, other: dict) -> list[str]:
     return words or ["pod template differs"]
 
 
+def kept_revisions(obj: dict, items: list[dict]) -> dict[int, dict]:
+    """{revision: an object that holds its pod template} of a StatefulSet or DaemonSet. Kubernetes keeps each as the patch
+    that would bring it back, in a ControllerRevision the workload owns."""
+    uid = (obj.get("metadata") or {}).get("uid")
+    out = {}
+    for r in items:
+        if not uid or not any(o.get("uid") == uid for o in (r.get("metadata") or {}).get("ownerReferences") or []):
+            continue
+        template = copy.deepcopy(((r.get("data") or {}).get("spec") or {}).get("template") or {})
+        template.pop("$patch", None)
+        out[int(r.get("revision") or 0)] = {"spec": {"template": template}}
+    return out
+
+
+def kept_history_view(obj: dict, items: list[dict]) -> list[dict]:
+    """``history_view`` for a StatefulSet or DaemonSet: going back makes a revision the newest one again."""
+    kept, template = kept_revisions(obj, items), (obj.get("spec") or {}).get("template") or {}
+    newest = max(kept, default=0)
+    return [compact({
+        "revision": n, "current": n == newest or None,
+        "images": [_short_image(c.get("image")) for c in (theirs.get("spec") or {}).get("containers") or []],
+        "differs_from_current": None if n == newest else template_differences(template, theirs),
+    }) for n in sorted(kept, reverse=True)[:HISTORY_LIMIT] for theirs in [kept[n]["spec"]["template"]]]
+
+
 def history_view(dep: dict, replicasets: list[dict]) -> list[dict]:
     current = revision_of(dep)
     template = (dep.get("spec") or {}).get("template") or {}
@@ -260,8 +285,11 @@ def deployment_view(dep: dict, *, limit: int = VALUE_LIMIT) -> dict:
             "pod_labels": template_labels(dep),
             "init_containers": [container_view(c, limit) for c in pod.get("initContainers") or []],
             "scheduling": scheduling_view(pod),
-            "strategy": spec.get("strategy"),
+            "strategy": spec.get("strategy") or spec.get("updateStrategy"),
             "volumes": [volume_view(v) for v in pod.get("volumes") or []],
+            "storage": [compact({"name": (v.get("metadata") or {}).get("name"),
+                                 "size": (((v.get("spec") or {}).get("resources") or {}).get("requests") or {}).get("storage")})
+                        for v in spec.get("volumeClaimTemplates") or []],
             "service_account": pod.get("serviceAccountName"),
             "paused": spec.get("paused"),
         }),

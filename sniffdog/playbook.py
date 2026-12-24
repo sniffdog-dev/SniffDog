@@ -38,11 +38,11 @@ contract. For a fix the plan can't express (config, image, limit, probe, rollbac
 test_change. Never invent
 kubectl commands.
 
-Answer in this shape, under 100 words:
-<the finding, in one sentence that names the cause>
-- <the exact log line, event or value that shows it>
-- still unclear: <what you did not confirm> (only when something is)
-<the one next step you offer, as a question>
+Answer in under 100 words, in this order, without headings:
+First, one sentence: what is wrong and what causes it.
+Then a line that begins with "- " and quotes the log line, event or value that shows it.
+Only when something is open, a line that begins with "- still unclear: " and says what you did not confirm.
+Last, one question: the next step you offer.
 """
 
 

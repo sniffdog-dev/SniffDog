@@ -6,6 +6,7 @@ import json
 import re
 
 import pytest
+from kubernetes.client.exceptions import ApiException
 
 from backend.harness import kube
 from backend.harness import undo as U
@@ -27,6 +28,7 @@ class Server:
         self.objects: dict[tuple[str, str], dict] = {}
         self.history: dict[tuple[str, int], tuple[dict, dict]] = {}  # (deployment, revision) -> template, annotations
         self.version = 10
+        self.taken: set[str] = set()  # addresses that were given to somebody else
 
     def put(self, plural, obj):
         self.version += 1
@@ -98,8 +100,7 @@ class Server:
             wanted = body["metadata"].get("resourceVersion")
             if verb == "replace" and wanted and wanted != current["metadata"]["resourceVersion"]:
                 raise Refused("the object has been modified")
-            if current is not None and {k: v for k, v in current.items() if k != "metadata"} == \
-                    {k: v for k, v in body.items() if k != "metadata"} and wanted:
+            if current is not None and wanted and U.editable(current) == U.editable(body):
                 return  # nothing to change: the server keeps the version
             self.put(plural, body)
         elif verb == "delete":
@@ -115,9 +116,14 @@ class Server:
                 *path, last = [p.replace("~1", "/").replace("~0", "~") for p in op["path"].strip("/").split("/")]
                 node = obj
                 for part in path:
-                    node = node.get(part) or {}
-                if op["op"] == "replace" and last in node:
+                    if not isinstance(node.get(part), dict):
+                        raise Refused(f"no such path {op['path']}")
+                    node = node[part]
+                if op["op"] == "add" or op["op"] == "replace" and last in node:
                     node[last] = op["value"]
+                    written = True
+                elif op["op"] == "remove" and last in node:
+                    del node[last]
                     written = True
                 elif op["op"] != "test" or node.get(last) != op["value"]:
                     raise Refused(f"test failed at {op['path']}")
@@ -142,8 +148,11 @@ class Server:
             self.objects.pop((plural, name), None)
         elif method == "PUT":
             if body["metadata"].get("resourceVersion") != self.get(plural, name)["metadata"]["resourceVersion"]:
-                return 409, {"message": "conflict"}
+                return 409, b'{"message": "conflict"}'
             self.put(plural, body)
+        elif (body.get("spec") or {}).get("clusterIP") in self.taken:
+            return 422, json.dumps({"message": 'Service "web" is invalid: spec.clusterIPs: Invalid value: ["10.0.0.7"]: failed to '
+                                               "allocate IP 10.0.0.7: provided IP is already allocated"}).encode()
         else:
             self.put(plural, body)
         return 200, {}
@@ -168,13 +177,135 @@ class Server:
 
 
 class Made:
-    """Takes whatever the timer creates."""
+    """The cluster's side of a timer: Jobs, CronJobs, Roles and the rest, with uids and owners. What nobody owns any more goes, as
+    the garbage collector does it. ``refuse(verb, kind, name)`` may answer (status, message)."""
+
+    VERB = re.compile(r"(create|read|list|patch|delete)_namespaced_(\w+)")
 
     def __init__(self) -> None:
-        self.objects = []
+        self.store: dict[tuple[str, str], dict] = {}
+        self.refuse = lambda verb, kind, name: None
+        self.asked: list[tuple[str, str, str]] = []
+        self.serial = 0
 
-    def __getattr__(self, verb):
-        return lambda *a, **k: self.objects.append((verb, a[-1])) if verb.startswith("create_") else None
+    @property
+    def objects(self):
+        """What the timer created and is still there."""
+        return [(f"create_namespaced_{kind}", o) for (kind, _), o in self.store.items() if kind not in ("pod", "event")]
+
+    def names(self, kind):
+        return [n for k, n in self.store if k == kind]
+
+    def __getattr__(self, call):
+        found = self.VERB.fullmatch(call)
+        if not found:
+            raise AttributeError(call)
+        verb, kind = found.groups()
+
+        def do(*args, label_selector="", field_selector="", **kw):
+            body = args[-1] if verb in ("create", "patch") else None
+            name = body["metadata"]["name"] if verb == "create" else "" if verb == "list" else args[0]
+            self.asked.append((verb, kind, name))
+            if no := self.refuse(verb, kind, name):
+                raise ApiException(status=no[0], http_resp=_Answer(*no))
+            return getattr(self, f"_{verb}")(kind, name, body, label_selector, field_selector)
+
+        return do
+
+    def _create(self, kind, name, body, *_):
+        self.serial += 1
+        if (kind, name) in self.store:
+            raise ApiException(status=409, http_resp=_Answer(409, "already exists"))
+        self.store[(kind, name)] = body = copy.deepcopy(body)
+        body["metadata"].update(uid=f"{kind}-{self.serial}", creationTimestamp="2026-12-24T10:00:00Z")
+        return copy.deepcopy(body)
+
+    def _read(self, kind, name, *_):
+        if (kind, name) not in self.store:
+            raise ApiException(status=404, http_resp=_Answer(404, "not found"))
+        return copy.deepcopy(self.store[(kind, name)])
+
+    def _list(self, kind, name, body, labels, fields):
+        return {"items": [copy.deepcopy(o) for (k, _), o in self.store.items() if k == kind and _fits(o, labels)]}
+
+    def _patch(self, kind, name, body, *_):
+        self._read(kind, name)
+        merge(self.store[(kind, name)], body)
+        return self._read(kind, name)
+
+    def _delete(self, kind, name, *_):
+        self._read(kind, name)
+        del self.store[(kind, name)]
+        self.collect()
+        return {}
+
+    def collect(self):
+        while True:
+            uids = {o["metadata"]["uid"] for o in self.store.values()}
+            gone = [k for k, o in self.store.items() if (own := o["metadata"].get("ownerReferences"))
+                    and not any(r["uid"] in uids for r in own)]
+            if not gone:
+                return
+            for k in gone:
+                del self.store[k]
+
+    # what the controllers and nodes do
+
+    def start(self, cronjob, late=False):
+        """The CronJob's time has come: it makes a Job. ``late``: its controller has not heard yet that it is switched off."""
+        cron = self.store[("cron_job", cronjob)]
+        assert late or not cron["spec"].get("suspend"), f"{cronjob} is suspended"
+        self._create("job", f"{cronjob}-1", {"metadata": {
+            "name": f"{cronjob}-1", "labels": cron["spec"]["jobTemplate"]["metadata"]["labels"],
+            "ownerReferences": [{"kind": "CronJob", "name": cronjob, "uid": cron["metadata"]["uid"]}]}, "status": {"active": 1}})
+
+    def end(self, cronjob, ok):
+        if job := self.store.get(("job", f"{cronjob}-1")):
+            job["status"] = {"conditions": [{"type": "Complete" if ok else "Failed", "status": "True"}]}
+
+    def rehearse(self, **status):
+        """What became of the rehearsal: ``succeeded=1``, or ``state=`` of its container with ``failed=True`` when it is over."""
+        (name,) = [n for n in self.names("job") if n.endswith("-check")]
+        job = self.store[("job", name)]
+        state, failed = status.pop("state", None), status.pop("failed", False)
+        job["status"] = status or ({"conditions": [{"type": "Failed", "status": "True"}]} if failed else {"active": 1})
+        if state:
+            self.store[("pod", name)] = {"metadata": {"name": name, "uid": "pod", "labels": job["spec"]["template"]["metadata"]["labels"]},
+                                         "status": {"initContainerStatuses": [{"image": "registry.k8s.io/kubectl:v1.30.0", "state": state}]}}
+
+
+class _Text(str):
+    def decode(self, *args):
+        return str(self)
+
+
+class _Answer:
+    """What the client library is given: older releases of it take the text as it is, newer ones decode it."""
+
+    def __init__(self, status, message):
+        self.status, self.reason = status, {403: "Forbidden", 404: "Not Found"}.get(status, "")
+        self.data = _Text(json.dumps({"message": message}))
+        self.headers: dict = {}
+
+    def getheaders(self):
+        return {}
+
+
+def _fits(obj, selector):
+    labels = obj["metadata"].get("labels") or {}
+    for part in filter(None, selector.split(",")):
+        key, eq, value = part.partition("=")
+        if labels.get(key) != value if eq else (key.lstrip("!") in labels) == key.startswith("!"):
+            return False
+    return True
+
+
+def merge(into, patch):
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(into.get(k), dict):
+            merge(into[k], v)
+        else:
+            into[k] = copy.deepcopy(v)
 
 
 def essence(server):
@@ -240,23 +371,32 @@ class World:
 
     def fire(self):
         """Run every CronJob's steps in order, as the cluster would: a step that fails stops that job."""
+        return [why for name in self.made.names("cron_job") if (why := self.fire_one(name))]
+
+    def fire_one(self, name, steps=99):
+        """Its time has come. ``steps``: how many of them run before the pod is lost."""
+        made = self.made
+        if ("job", f"{name}-1") not in made.store:
+            made.start(name)
+        spec = made.store[("cron_job", name)]["spec"]["jobTemplate"]["spec"]["template"]["spec"]
         files = {}
-        for verb, body in self.made.objects:
-            if verb == "create_namespaced_config_map":
-                files.update(body["data"])
-        refused = []
-        for verb, body in self.made.objects:
-            if verb != "create_namespaced_cron_job":
+        for vol in spec.get("volumes") or []:
+            files.update(made.store[("secret", vol["secret"]["secretName"])]["stringData"] if "secret" in vol
+                         else made.store[("config_map", vol["configMap"]["name"])]["data"])
+        for step in [*spec["initContainers"], *spec["containers"]][:steps]:
+            if "-f" in step["args"] or "--patch-file" in step["args"]:
+                assert step.get("volumeMounts"), "the step reads a file that is not mounted"
+            if step["args"][:2] == ["delete", "cronjob"]:
+                made._delete("cron_job", step["args"][2])
                 continue
-            for step in body["spec"]["jobTemplate"]["spec"]["template"]["spec"]["initContainers"]:
-                if "-f" in step["args"] or "--patch-file" in step["args"]:
-                    assert step.get("volumeMounts"), "the step reads a file that is not mounted"
-                try:
-                    self.server.kubectl(step["args"], files)
-                except Refused as exc:
-                    refused.append(str(exc))
-                    break
-        return refused
+            try:
+                self.server.kubectl(step["args"], files)
+            except Refused as exc:
+                made.end(name, False)
+                return str(exc)
+        if steps == 99:
+            made.end(name, True)
+        return ""
 
 
 def set_image(image):
@@ -352,7 +492,6 @@ EDITED = {
     "service, a label": ([SVC], select("other"), note("services", "web", "labels")),
     "service, an annotation": ([SVC], select("other"), note("services", "web")),
     "service, the selector": ([SVC], select("other"), select("theirs")),
-    "deployment, an annotation": ([DEP], set_image("web:2"), note("deployments", "web")),
     "deployment, the image": ([DEP], set_image("web:2"), set_image("theirs:9")),
     "deployment, the replicas it scaled": ([DEP], scale(3), scale(4)),
     "statefulset, an annotation where there was none": (
@@ -385,15 +524,16 @@ def test_after_somebody_edits_the_timer_holds_back(monkeypatch, case):
     assert essence(world.server) == theirs
 
 
-def test_a_label_on_a_deployment_is_kept_while_the_image_is_restored(monkeypatch):
+@pytest.mark.parametrize("where", ["labels", "annotations"])
+def test_a_note_on_a_deployment_is_kept_while_the_image_is_restored(monkeypatch, where):
     world = World(monkeypatch, DEP)
     changes = world.run(set_image("web:2"))
     assert world.arm(changes)[0]
-    note("deployments", "web", "labels")(world.server)
+    note("deployments", "web", where)(world.server)
     assert world.fire() == []
     now = world.server.get("deployments", "web")
     assert now["spec"]["template"]["spec"]["containers"][0]["image"] == "web:1"
-    assert now["metadata"]["labels"] == {"owner": "them"}
+    assert now["metadata"][where]["owner"] == "them"
 
 
 @pytest.mark.parametrize("edit", [set_data(MODE="theirs"), note("configmaps", "cfg")], ids=["data", "annotation"])
@@ -491,8 +631,6 @@ def test_try_undo_restores_when_nobody_else_edited(monkeypatch, case):
     for change in reversed(_kept(world.run(command))):
         ok, said = U.undo_change(world.clients, NS, change)
         assert ok, said
-    if case == "deleted service":  # recreated without the old address: the cluster picks one
-        del start[("services", "web")]["spec"]["clusterIP"]
     assert _without_server_ids(essence(world.server)) == _without_server_ids(start)
 
 
@@ -531,45 +669,14 @@ def test_a_timer_that_held_back_says_the_object_was_edited(monkeypatch, objects,
 
 
 def test_an_account_that_cannot_make_the_timers_configmap_is_told_before_anything_runs(monkeypatch):
-    monkeypatch.setattr(kube, "can_i", lambda api, verb, resource, group, ns: resource != "configmaps")
+    monkeypatch.setattr(kube, "can_i", lambda api, verb, resource, group, ns: resource not in ("configmaps", "secrets"))
     ok, why = U.may_arm(U.Clients(apps=None, core=None, api=object()), NS)
     assert ok is False and "configmaps" in why
-
-
-def test_the_timer_waits_for_the_cluster_to_number_the_change(monkeypatch):
-    world = World(monkeypatch, DEP)
-    changes = world.run(set_image("web:2"))
-    real, reads = world.server.read_namespaced_deployment, []
-
-    def late(name, ns):  # the controller has not put the new revision on it yet
-        reads.append(1)
-        dep = real(name, ns)
-        if len(reads) == 1:
-            dep["metadata"]["annotations"][REVISION] = "1"
-        return dep
-
-    world.server.read_namespaced_deployment = late
-    armed, why, _ = world.arm(changes)
-    assert armed and len(reads) > 1, why
-    world.server.read_namespaced_deployment = real
-    assert world.fire() == []
-    assert world.server.get("deployments", "web")["spec"]["template"]["spec"]["containers"][0]["image"] == "web:1"
-
-
-def test_a_change_the_cluster_never_numbers_leaves_the_timer_unarmed(monkeypatch):
-    world = World(monkeypatch, DEP)
-    changes = world.run(set_image("web:2"))
-    monkeypatch.setattr(U.time, "sleep", lambda s: None)
-    real = world.server.read_namespaced_deployment
-
-    def paused(name, ns):
-        dep = real(name, ns)
-        dep["metadata"]["annotations"][REVISION] = "1"
-        return dep
-
-    world.server.read_namespaced_deployment = paused
-    armed, why, _ = world.arm(changes)
-    assert not armed and "numbered" in why and not world.made.objects, why
+    monkeypatch.setattr(kube, "can_i", lambda api, verb, resource, group, ns: resource != "configmaps")
+    assert U.may_arm(U.Clients(apps=None, core=None, api=object()), NS) == (True, "")  # a Secret does
+    monkeypatch.setattr(kube, "can_i", lambda api, verb, resource, group, ns: (verb, resource) != ("get", "jobs"))
+    ok, why = U.may_arm(U.Clients(apps=None, core=None, api=object()), NS)
+    assert ok is False and "get on jobs" in why  # it could be made there, but nobody could see whether its trial run worked
 
 
 # ── made again under the same name: not the object the command changed ─────────

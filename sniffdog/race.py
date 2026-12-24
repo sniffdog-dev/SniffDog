@@ -63,7 +63,7 @@ class Race:
         self._file = os.path.join(_folder(), f"{sid}.json")
         action = next((a for a in contract.get("actions") or [] if a.get("kind") != "notify"), {})
         claim = (contract.get("expectations") or [{}])[0] or {}
-        self._now, self._arms, self._row = now, {}, {}
+        self._now, self._arms, self._row, self._pods = now, {}, {}, {}
         self.data = {"id": sid, "cid": contract.get("id") or sid, "workload": f"{action.get('namespace')}/{action.get('target')}", "what": C.change_words(contract),
                      "metric": claim.get("metric") or "", "wants": "up" if claim.get("comparator") in ("rise_pct", "gt", "ge") else "down",
                      "at_least": claim.get("value"), "within": claim.get("within_seconds"), "started": now(), "phase": "starting",
@@ -81,7 +81,13 @@ class Race:
             arms = meta.get("arms") or {}
             self._arms = {(arms.get(role) or {}).get("entity"): side for role, side in (("treatment", "fix"), ("control", "same"))}
             self.data["phase"] = "copies are starting"
+        elif kind == "part_started":  # some of the workload's own pods take the change, where a copy would do harm
+            self.data.update(phase="pods are starting", part=True)
         elif kind == "canary_ready":
+            for role, side in (("treatment", "fix"), ("control", "same")) if self.data.get("part") else ():
+                arm = (meta.get("arms") or {}).get(role) or {}
+                self._arms[arm.get("entity")] = side
+                self._pods[side] = arm.get("pods") or 1
             self.data.update(phase="running", ready=self._now())
         elif kind == "canary_verdict":
             self.data["phase"] = "deciding"
@@ -93,6 +99,10 @@ class Race:
         side = self._arms.get(entity)
         if side is None or value is None:
             return
+        if self._pods.get(side, 1) > 1:  # the two groups need not be of one size: what adds up is shown per pod
+            from backend.harness.part_loop import SUMS
+
+            value = value / self._pods[side] if metric in SUMS else value
         if metric != self.data["metric"]:
             self.data["watched"].setdefault(metric, {})[side] = round(float(value), 3)
             return
@@ -157,9 +167,11 @@ def standing(race: dict) -> str:
     points = race.get("points") or []
     what = str(race.get("metric") or "").replace("_", " ")
     if race.get("phase") in ("starting", "copies are starting"):
-        return "the two copies are starting"
+        return "the copies are starting"
+    if race.get("phase") == "pods are starting":
+        return "some of its pods restart, one after the other"
     if not points:
-        return "the copies are up and warming up"
+        return f"the {'pods' if race.get('part') else 'copies'} are up and warming up"
     last = points[-1]
     unit = "%" if race.get("metric") == "error_rate" else " ms" if str(race.get("metric")).endswith("latency") else ""
     return f"{what}: {last['fix']:.3g}{unit} with the fix, {last['same']:.3g}{unit} without (reading {len(points)})"

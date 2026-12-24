@@ -51,12 +51,13 @@ def check_model(deep: bool = True) -> Check:
         return Check("model", False, f"{spec} has no API key.",
                      f"Run `sniffdog setup --provider {provider}` (or set {llm.PROVIDERS[provider].env}).")
     where = f"key in {store.where(provider) or 'the key store'}"
+    whose = f" · {llm.borrowed(spec)}" if llm.borrowed(spec) else ""
     if not deep:
-        return Check("model", True, f"{spec}{extra} · key found", more=where)
+        return Check("model", True, f"{spec}{extra} · key found{whose}", more=where)
     result = llm.check_key(provider, key, model=model)
     if result.ok:
-        return Check("model", True, f"{spec}{extra} · answered", more=where)
-    return Check("model", False, f"{spec}: {result.status.replace('_', ' ')} ({result.detail})", result.advice)
+        return Check("model", True, f"{spec}{extra} · answered{whose}", more=where)
+    return Check("model", False, f"{spec}: {result.status.replace('_', ' ')} ({result.detail}){whose}", result.advice)
 
 
 def check_tool_calls(deep: bool = True) -> Check:
@@ -89,6 +90,9 @@ def check_tool_calls(deep: bool = True) -> Check:
         f"measured on {spec}.",
         "Its reported token counts look off, so the cost Sniffdog shows may be wrong."
         if report.get("usage_honest") is False else ""]))
+    if deep and (n := llm.room(spec)) is not None and n < llm.LEAST_ROOM:  # what it got wrong may be what it never saw
+        return Check("tool calls", False, f"the model reads only {n:,} tokens at once, and Sniffdog's instructions alone are about 6,000",
+                     llm.MORE_ROOM, more=more)
     ok = report["ok"] == report["of"] and (live is None or live >= toolcheck.UNRELIABLE)
     if report["of"] and report["ok"] == 0:  # not one call worked: the agent can't investigate at all
         why = " ".join(str(r.get("why", "")) for r in report.get("results", []))
@@ -123,50 +127,88 @@ def check_cluster():
 
 
 def check_access(api) -> Check:
-    """Can this identity do what Sniffdog needs: read to investigate, create deployments to test on a copy."""
-    from backend.harness import kube
+    """Can this identity do what Sniffdog needs: read to investigate, create deployments to test on a copy. In the whole
+    cluster, or in the namespace of its context: many accounts have just one."""
+    from backend.harness import kube, rights
+    from backend.harness.undo import default_namespace
 
+    where, namespace = "", ""
     read = kube.can_i(api, "list", "pods")
-    create = kube.can_i(api, "create", "deployments", group="apps")
-    if read is None and create is None:
+    if read is None:
         return Check("access", None, "could not ask the cluster what this account may do")
     if read is False:
-        return Check("access", False, "This account can't read pods.",
-                     "Ask for read access to pods, deployments and events (`kubectl auth can-i list pods`).")
-    if create is False:
-        return Check("access", None, "can investigate, but can't create the copies a fix is tested on",
-                     "To prove fixes, this account needs to create and delete deployments in the workload's "
-                     "namespace.")
-    return Check("access", True, "can read pods and events · can create the copies a fix is tested on")
+        namespace = default_namespace()
+        read = kube.can_i(api, "list", "pods", namespace=namespace)
+        where = f" in {namespace}"
+    if read is False:
+        return Check("access", False, f"This account can't read pods, neither in the whole cluster nor in {namespace}.",
+                     "Ask for the built-in role `view`. If you have it in another namespace, make that the one of your context: "
+                     "`kubectl config set-context --current --namespace=<name>`.")
+    lacks = rights.missing(api, namespace, rights.ON_A_COPY)
+    if lacks and not namespace:  # not in every namespace: then perhaps in the one it works in
+        namespace = default_namespace()
+        lacks = rights.missing(api, namespace, rights.ON_A_COPY)
+    if lacks:
+        return Check("access", None, f"can investigate{where}, but can't test a fix on a copy in {namespace}: it lacks {rights.words(lacks)}",
+                     f"To test fixes, ask for these rights in the workload's namespace: {rights.HOW_TO_GET_THEM}")
+    return Check("access", True, f"can read pods and events{where} · can test a fix on a copy" + (f" in {namespace}" if namespace else ""))
+
+
+def _who_counts(http) -> list[str] | None:
+    """Whose way of counting an app's requests is found in this store; None when it does not list its names."""
+    from backend.harness.families import who_counts
+
+    try:
+        return who_counts([n for n in http.get("/api/v1/label/__name__/values").json()["data"] if isinstance(n, str)])
+    except Exception:  # noqa: BLE001 - one sentence less, and nothing else
+        return None
 
 
 def check_metrics(api) -> Check:
-    from backend.harness.prometheus import find_prometheus
+    from backend.harness import prometheus, stores
+    from backend.harness.prometheus import find_prometheus, trouble, why_none
 
     found = find_prometheus(api)
     if found is None:
-        return Check("metrics", False, "No Prometheus found in the cluster, so a fix can't be measured yet.",
-                     "Install one (for example the kube-prometheus-stack Helm chart), or set "
-                     "SNIFFDOG_PROMETHEUS_URL to yours.")
-    have = {}
+        return Check("metrics", False, *why_none())
+    if said := trouble(found):
+        return Check("metrics", False, *said)
+    have, refused = {}, ""
     try:
         with found.client(timeout=8) as http:
-            for name, query in (("container", "count(container_memory_working_set_bytes)"),
-                                ("kube-state", "count(kube_pod_container_resource_limits)"),
-                                ("http", "count(http_requests_total)")):
+            for name, query in (("container", 'count(container_memory_working_set_bytes{pod!=""})'),
+                                ("any container", "count(container_memory_working_set_bytes)"),
+                                ("kube-state", "count(kube_pod_container_resource_limits)")):
                 body = http.get("/api/v1/query", params={"query": query}).json()
                 have[name] = bool((body.get("data") or {}).get("result"))
+                refused = refused or (str(body.get("error") or "no reason given") if body.get("status") != "success" else "")
+            counted = _who_counts(http)
     except Exception as exc:  # noqa: BLE001
-        return Check("metrics", False, f"Prometheus at {found.label} did not answer ({type(exc).__name__}).",
+        return Check("metrics", False, f"{found.words} did not answer ({type(exc).__name__}).",
                      "Check the URL (SNIFFDOG_PROMETHEUS_URL) or that the service is running.")
+    if refused:
+        return Check("metrics", False, f"{found.words} refuses what Sniffdog asks: {refused[:160]}",
+                     "Its own log says more. Until it answers, fixes can't be measured.")
+    if have["any container"] and not have["container"]:
+        return Check("metrics", None, f"{found.words}, but its container metrics don't say which pod they are from "
+                     "(they have no label `pod`)", "Give Sniffdog queries that fit your labels: "
+                     "https://sniffdog.dev/docs/verification#own-queries")
     missing = [what for key, what in (("container", "container metrics (cAdvisor)"),
                                       ("kube-state", "kube-state-metrics")) if not have.get(key)]
+    if missing and found.service and found.service.kind in ("Mimir", "Cortex"):
+        return Check("metrics", None, f"{found.words}, but it has no {' or '.join(missing)}",
+                     "If yours are kept under a tenant's name, set SNIFFDOG_PROMETHEUS_HEADERS=X-Scope-OrgID=<tenant>.")
     if missing:
-        return Check("metrics", None, f"Prometheus at {found.label}, but it has no {' or '.join(missing)}",
+        return Check("metrics", None, f"{found.words}, but it has no {' or '.join(missing)}",
                      "Memory, CPU and restart claims need those; the kube-prometheus-stack chart ships both.")
-    return Check("metrics", True, f"Prometheus at {found.label}",
-                 more="" if have.get("http") else "No http_requests_total here, so claims about error rate and latency "
-                                                  "need your own queries.")
+    more = [] if counted or counted is None else ["No app here counts its requests under a name Sniffdog knows, so errors and latency can't be "
+                                                  "measured yet: https://sniffdog.dev/docs/verification#app-metrics"]
+    if stores.in_the_open(found.url) and (stores.login_header(found.url) or "Authorization" in found.headers):
+        more.insert(0, "The login for it goes over plain http, so others can read it on the way.")
+    if found.service is not None and (other := prometheus.recall().get("other")):
+        more.insert(0, f"{other} looks just as right: `sniffdog connect` chooses between them.")
+    apps = f" · requests counted by {', '.join(counted[:4])}{f' and {len(counted) - 4} more' if len(counted) > 4 else ''}" if counted else ""
+    return Check("metrics", True, f"{found.words}{apps}", more=" ".join(more))
 
 
 def _beside_sniffdog(name: str) -> bool:
@@ -263,30 +305,26 @@ def check_forecaster() -> Check:
 
 def check_undo_timer(api) -> Check:
     """Can `sniffdog try` arm its undo in the cluster (so it fires even when the laptop closes)?"""
-    from backend.harness import kube
-
+    from backend.harness import kube, rights
     from backend.harness.undo import default_namespace
 
     ns = default_namespace()
-    needed = [("cronjobs", "batch"), ("roles", "rbac.authorization.k8s.io"),
-              ("rolebindings", "rbac.authorization.k8s.io"), ("serviceaccounts", "")]
-    answers = {res: kube.can_i(api, "create", res, group, ns) for res, group in needed}
-    if all(v is True for v in answers.values()):
-        return Check("undo timer", True, "runs in the cluster, so it fires even if this terminal closes",
-                     more=f"checked in namespace {ns}")
-    missing = [r for r, v in answers.items() if v is False]
-    if missing:
-        return Check("undo timer", None, f"in the terminal only in {ns}: this account may not create "
-                                         f"{', '.join(missing)}",
+    if kube.can_i(api, "create", "cronjobs", "batch", ns) is None:
+        return Check("undo timer", None, "could not ask the cluster whether the timer can be armed there")
+    if lacks := rights.missing_for_undo(api, ns):
+        return Check("undo timer", None, f"in the terminal only in {ns}: this account lacks {rights.words(lacks)}",
                      "That is enough to use `sniffdog try`; the undo then fires only while its terminal stays open.")
-    return Check("undo timer", None, "could not ask the cluster whether the timer can be armed there")
+    return Check("undo timer", True, "runs in the cluster, so it fires even if this terminal closes",
+                 more=f"checked in namespace {ns}")
 
 
 def check_sandbox(api) -> Check:
     """Can `sniffdog sandbox` run here: the vcluster CLI, and a network plugin that enforces its walls?"""
     from backend.harness import kube
 
-    if not shutil.which("vcluster"):
+    from backend.harness import programs
+
+    if not programs.find("vcluster"):
         return Check("sandbox", None, "not set up: the vcluster CLI is not installed",
                      "Install it (open source) from https://www.vcluster.com/docs/vcluster/ to give agents a walled "
                      "copy of a workload to experiment on.", optional=True)
@@ -310,10 +348,10 @@ def check_slack() -> Check:
         return Check("slack", None, "not connected",
                      "Run `sniffdog setup --slack` for the brief and every change in a channel, with Keep / Undo / "
                      "Approve buttons.", optional=True)
-    s = slack.settings()
-    who = f"Keep and Approve by {len(s['approvers'])} named people. " if s.get("approvers") else ""
-    return Check("slack", True, f"posting in {s.get('channel')}",
-                 more=f"{who}The buttons work while `sniffdog brief --live` runs.")
+    from .slack_setup import health
+
+    ok, said, fix = health()
+    return Check("slack", ok, said, fix, more="" if fix else "The buttons work while `sniffdog brief --live` runs.")
 
 
 def check_blackbox() -> Check:
@@ -366,9 +404,17 @@ def environment_text(checks: list[Check]) -> str:
     return "\n".join(lines)
 
 
+def check_home() -> list[Check]:
+    """Whether Sniffdog can keep its records. Said only when it can't: then nearly everything fails, and each thing in its own way."""
+    from .unexpected import home_trouble
+
+    said, _, fix = home_trouble().partition(". ")
+    return [Check("records", False, f"{said}.", fix)] if said else []
+
+
 def run_all(deep: bool = True, plugin: bool = False) -> list[Check]:
     """Everything the CLI needs; or, for the Claude Code plugin, the guard instead of a model key."""
-    checks = [check_guard()] if plugin else [check_model(deep), check_tool_calls(deep), check_local_model()]
+    checks = check_home() + ([check_guard()] if plugin else [check_model(deep), check_tool_calls(deep), check_local_model()])
     cluster, _, api = check_cluster()
     checks.append(cluster)
     if api is not None:  # without a cluster there is nothing to say about access or metrics yet

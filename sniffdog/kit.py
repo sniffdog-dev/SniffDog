@@ -45,6 +45,18 @@ def _real_kube(context: Optional[str] = None) -> Kube:
                 client.DiscoveryV1Api(api))
 
 
+def executor(k: Kube):
+    """What reads a workload the way a test of a fix does, on these clients."""
+    from backend.harness.executors import K8sDeploymentExecutor
+
+    more = {}
+    if k.api is not None:
+        from kubernetes import client
+
+        more = {"policy_v1": client.PolicyV1Api(k.api), "autoscaling_v2": client.AutoscalingV2Api(k.api), "api": k.api}
+    return K8sDeploymentExecutor(k.apps, k.core, k.net, k.discovery, k.batch, rbac_v1=k.rbac, **more)
+
+
 KUBE_FACTORY: Callable[[Optional[str]], Kube] = _real_kube
 _KUBES: dict[str, Kube] = {}
 
@@ -66,6 +78,10 @@ def kube(context: Optional[str] = None, *, quiet: bool = False) -> Kube:
 
 
 def forget() -> None:
+    """Connect again from the start: another cluster was chosen, or the person has logged in."""
+    from backend.harness import login
+
+    login.forget()
     _KUBES.clear()
     _METRICS.clear()
 
@@ -144,16 +160,49 @@ class Metrics:
         self._source = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
-    def read(self, entity: str, metric: str) -> float | None:
-        """A named metric (p99_latency, error_rate, memory_usage...) for `k8s/<ns>/<deployment>`; None = no data."""
+    def _ask(self, question: Callable[[Any], Any], seconds: float = 8) -> Any:
+        """The answer of the metrics source, or None: a missing reading is no reading, and not known is an answer too."""
         if self._source is None:
             self._source, self._loop = self.endpoint.source(), asyncio.new_event_loop()
         try:
-            return self._loop.run_until_complete(asyncio.wait_for(self._source.read(entity, metric), 8))
-        except Exception:  # noqa: BLE001 - a missing reading is no reading
+            return self._loop.run_until_complete(asyncio.wait_for(question(self._source), seconds))
+        except Exception:  # noqa: BLE001
             return None
 
+    def read(self, entity: str, metric: str) -> float | None:
+        """A named metric (p99_latency, error_rate, memory_usage...) for `k8s/<ns>/<deployment>`; None = no data."""
+        return self._ask(lambda source: source.read(entity, metric), 12)  # the first one also finds out how the app counts
+
     __call__ = read  # the measuring loops take a read(entity, metric) function
+
+    def query_for(self, entity: str, metric: str) -> str | None:
+        """The query behind a named metric of this workload, to draw it over time."""
+        return self._ask(lambda source: source.query(entity, metric), 12)
+
+    def read_from(self, entity: str, metrics) -> dict[str, dict]:
+        """{metric: {"from": "istio_requests_total", ...}} for the metrics whose names depend on the app."""
+        found = self._ask(lambda source: source.reading(entity, metrics), 12) or {}
+        return {m: found[m] for m in metrics if m in found}
+
+    def read_alike(self, entity: str, copies: list[str]) -> None:
+        """Copies of a workload are read the way the workload is, also when no way was found for it: then there is no number."""
+        found = self._ask(lambda source: source.reading(entity, source._queries), 12)
+        if self._source is not None:
+            self._source.read_alike([entity, *copies], found or {})
+
+    def read_freely(self, entity: str, copies: list[str]) -> None:
+        """The test of these copies is over."""
+        if self._source is not None:
+            self._source.read_alike([entity, *copies], None)
+
+    def lacks(self, entity: str, metric: str) -> tuple[str, str] | None:
+        """(why this metric has no data for this workload, the one next step), or None."""
+        return self._ask(lambda source: source.lacks(entity, metric), 12)
+
+    def known_spread(self, entity: str, metric: str, window: float) -> dict | None:
+        """How much a workload's own pods differ on a metric (backend/harness/spread.py); None = can't be learned."""
+        found = self._ask(lambda source: source.known_spread(entity, metric, window=min(window, 900.0)), 30)
+        return found.to_dict() if found else None
 
     def query(self, promql: str, at: float | None = None) -> list[dict]:
         try:

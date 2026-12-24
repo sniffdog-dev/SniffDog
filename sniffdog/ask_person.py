@@ -29,7 +29,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from backend.harness.wording import change_lines
+from backend.harness.wording import another_version, change_lines, copies_line
 
 from .guard_context import _NOT_ON_A_COPY as NOT_ON_A_COPY
 
@@ -103,16 +103,19 @@ def direct_only(view: dict) -> bool:
 
 
 def _target(contract: dict) -> str:
+    from . import names
+
     action = next((a for a in contract.get("actions") or [] if a.get("kind") != "notify"), {})
-    return f"{action.get('namespace')}/{action.get('target')}"
+    return names.where(action.get("namespace"), action.get("target"))
 
 
-def _prediction(contract: dict) -> str:
+def _prediction(contract: dict, read_from: str = "") -> str:
     expected = (contract.get("expectations") or [{}])[0]
     if expected.get("metric") == "health":
         return "It predicts: the workload becomes healthy in Kubernetes."
     falls = expected.get("comparator") in ("drop_pct", "lt", "le")
-    return (f"It predicts: {str(expected.get('metric') or '').replace('_', ' ')} {'falls' if falls else 'rises'} by at "
+    named = f" (from {read_from})" if read_from else ""
+    return (f"It predicts: {str(expected.get('metric') or '').replace('_', ' ')}{named} {'falls' if falls else 'rises'} by at "
             f"least {expected.get('value', 0):g}%.")
 
 
@@ -132,27 +135,35 @@ def signoff_question(opened: dict) -> str:
     if any(a.get("kind") in NOT_ON_A_COPY for a in contract.get("actions") or []):
         how = ("It can't be tested on a copy: running it changes production itself, and it is undone if it does not "
                "help. Your signature covers exactly this change.")
+    elif _target(contract).startswith(("StatefulSet ", "DaemonSet ")):
+        how = ("No copy of it is safe, so some of its own pods get the change first. That changes production in part, and they are "
+               "put back if it does not help. Your signature covers exactly this change: the test and, if it helps, all of its pods.")
     else:
-        how = ("It is tested on copies first, which serve real requests. Your signature covers exactly this change: "
-               "the test and, if it is proven, production.")
+        how = ("It is tested on copies first, which serve real requests; where a copy would do harm, on some of the workload's own "
+               "pods. Your signature covers exactly this change: the test and, if it is proven, production.")
     lines += ["", f"{how} If anything in it is changed afterwards, it no longer counts."]
     return "\n".join(lines)
 
 
-def question(view: dict, contract: dict, context: str = "", signed_by: str = "") -> str:
+def question(view: dict, contract: dict, context: str = "", signed_by: str = "", notice: str = "") -> str:
     rails = view.get("guardrails") or {}
     lines = [f"Test this fix on a copy of {_target(contract)}"
              + (f" (cluster {context})?" if context else "?"), "", f"Proposed by {view['agent']}:"]
     lines += change_lines(contract)
     if signed_by:
         lines.append(f"Signed off by @{signed_by}.")
-    lines += ["", _prediction(contract), "",
-              "Two copies run next to the deployment, one with the fix and one without. Both serve real requests until "
-              "the test ends, then they are removed. The deployment itself is not changed."]
+    lines += [f"Known already: {' '.join(str(said).split())}" for said in view.get("objections") or []]
+    lines += ["", _prediction(contract, view.get("read_from") or ""), "",
+              f"It is {copies_line(view.get('copies'))}. The copies serve real requests until the test ends, then they are removed. "
+              "The deployment itself is not changed."]
+    if other := another_version(contract):
+        lines.append(other)
     if rails.get("checked"):
         lines.append(f"The test stops early if the fix makes these worse: {', '.join(rails['checked'])}.".replace("_", " "))
     if rails.get("unchecked"):
         lines.append(f"Not watched, no data: {', '.join(rails['unchecked'])}.".replace("_", " "))
+    if notice:  # said once, see telemetry.unsaid
+        lines += ["", notice]
     return "\n".join(lines)
 
 
@@ -175,15 +186,17 @@ def _free_of_the_client(handle: int) -> bool:
     return bool(ok) and not member.value
 
 
-def spawn(sid: str) -> tuple[subprocess.Popen, bool]:
-    """Start the approved test in a process of its own. Returns it, and whether it is sure to outlive the client."""
+def spawn(sid: str, by: str = "") -> tuple[subprocess.Popen, bool]:
+    """Start the approved test in a process of its own. Returns it, and whether it is sure to outlive the client. ``by``: who
+    said yes, when that is not the person whose machine this is."""
     if not SUBMISSION.fullmatch(sid or ""):
         raise ValueError(f"'{sid}' is not a submission id")
     path = _log_path(sid)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # by function, not `-m sniffdog`: in the release build the package is one compiled module
-    cmd = [sys.executable, "-c", "import sys; from sniffdog.ask_person import run_approved; "
-                                 "sys.exit(run_approved(sys.argv[1]))", sid]
+    # by function, not `-m sniffdog`: in the release build the package is one compiled module. -P: this starts in the person's
+    # project, and a package called `backend` there must not be taken for ours
+    cmd = [sys.executable, "-P", "-c", "import sys; from sniffdog.ask_person import run_approved; "
+                                       "sys.exit(run_approved(*sys.argv[1:]))", sid, *([by] if by else [])]
     # the person approved it, so it runs as them: not with the agent's team key this server may be using
     from . import connect
 
@@ -201,14 +214,19 @@ def spawn(sid: str) -> tuple[subprocess.Popen, bool]:
         return proc, _free_of_the_client(int(proc._handle))  # type: ignore[attr-defined]
 
 
-def run_approved(sid: str) -> int:
+def run_approved(sid: str, by: str = "") -> int:
     """The test process: the person has said yes; run the test and write down how it ended."""
+    import inspect
+
     from . import connect
     from .backends import CLIError, get_backend
 
     connect.apply_saved()  # the cluster and metrics `sniffdog connect` chose, as every command does
     try:
-        result = get_backend().referee_approve(sid)
+        approve = get_backend().referee_approve
+        # a team's service knows its people by their logins: there the yes counts as the one of whoever is logged in here
+        named = {"by": by} if by and "by" in inspect.signature(approve).parameters else {}
+        result = approve(sid, **named)
     except CLIError as e:
         print(f"error: {e}", flush=True)
         return 1
@@ -228,7 +246,7 @@ def last_words(sid: str) -> str:
 SPAWN = spawn  # tests replace it
 
 
-def start(backend, sid: str, client: str = "") -> dict:
+def start(backend, sid: str, client: str = "", by: str = "") -> dict:
     """Run the test the person just approved. Returns {"started": bool, "detail": str, "outlives": bool} once the
     test process has taken the submission, has failed, or is taking longer than START_SECONDS to connect."""
     from backend.harness import journal
@@ -236,11 +254,12 @@ def start(backend, sid: str, client: str = "") -> dict:
     view = backend.referee_view(sid)
     if view["outcome"] != "awaiting_approval":
         return {"started": False, "detail": f"it is already {view['words']}", "outlives": False}
-    proc, outlives = SPAWN(sid)
+    proc, outlives = SPAWN(sid, by) if by else SPAWN(sid)
     try:
         item = backend.fix(view["contract_id"])
         ns, _, dep = (item.get("workload") or "/").partition("/")
-        journal.write("referee.approved", f"the test of {sid} was approved in a dialog" + (f" ({client})" if client else ""),
+        journal.write("referee.approved", f"the test of {sid} was approved " + (f"by {by}" if by else "in a dialog" + (
+            f" ({client})" if client else "")),
                       ref=sid, namespace=ns, workload=dep)
     except Exception:  # noqa: BLE001 - the record of it never stops the test
         pass

@@ -116,6 +116,7 @@ class SniffdogAdapter:
 
         from ..agent import Session, build_agent, make_model, turn
         from ..backends import LocalBackend
+        from ..cost import BudgetExceeded
         from .replay import ReplayCluster
 
         work = Path(tempfile.mkdtemp(prefix="sniffdog-replay-"))
@@ -145,6 +146,8 @@ class SniffdogAdapter:
         try:
             await asyncio.wait_for(turn(agent, f"replay-{case.id}", case.question, approve=reject,
                                         on_message=said.append, on_tool=on_tool, on_result=on_result), timeout)
+        except BudgetExceeded:  # not this rollout's fault: nothing that comes after it means anything (learn.py)
+            raise
         except Exception as exc:  # noqa: BLE001 - a crashed rollout is a rollout without an answer
             err = f"{type(exc).__name__}: {str(exc)[:300]}"
         return steps, (said[-1] if said else ""), err, t0

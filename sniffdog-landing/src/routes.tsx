@@ -4,7 +4,7 @@ import { Bloodhound } from './pages/Bloodhound';
 import { Features } from './pages/Features';
 import { ClaudeCodeK8s, GuidesHome, VerifyFix, WhatIsAiSre } from './pages/Guides';
 import { Home } from './pages/Home';
-import { AgentsDoc, ClaudeCodeDoc, CliDoc, DocsHome, InstallDoc, McpDoc, MemoryDoc, VerificationDoc } from './pages/Docs';
+import { AgentsDoc, ClaudeCodeDoc, CliDoc, DocsHome, InstallDoc, McpDoc, MemoryDoc, TroubleshootingDoc, VerificationDoc } from './pages/Docs';
 import { NotFound } from './pages/NotFound';
 import { CrashLoopBackOff, ImagePullBackOff, KubernetesRollback, OomKilled, PodPending, ReadinessProbe } from './pages/Troubleshooting';
 import { OutageLog } from './pages/OutageLog';
@@ -38,63 +38,70 @@ export const ROUTES: Route[] = [
     render: () => <Home />,
   },
   {
-    updated: '2026-12-22',
+    updated: '2026-12-23',
     path: '/docs', kind: 'doc', crumb: 'Docs',
     title: 'Sniffdog docs: install, integrations and CLI reference',
     description: 'Get started with Sniffdog: install it, connect Claude Code, Cursor and other AI agents, and see how it tests a Kubernetes fix before you ship it.',
     render: (p) => <DocsHome path={p} />,
   },
   {
-    updated: '2026-12-18',
+    updated: '2026-12-23',
     path: '/docs/install', kind: 'doc', crumb: 'Install and first run',
     title: 'Install Sniffdog on macOS, Linux and Windows',
     description: 'Get started free: install the Sniffdog CLI with one command, connect a model API key and run your first Kubernetes investigation in about five minutes.',
     render: (p) => <InstallDoc path={p} />,
   },
   {
-    updated: '2026-12-18',
+    updated: '2026-12-23',
     path: '/docs/claude-code', kind: 'doc', crumb: 'Claude Code',
     title: 'Claude Code plugin: ship Kubernetes fixes with proof',
-    description: 'The Sniffdog plugin for Claude Code tests Claude’s Kubernetes fixes on a copy of your workload and flags kubectl and Helm write commands run from Claude’s shell.',
+    description: 'The Sniffdog plugin for Claude Code tests Claude’s Kubernetes fixes on a copy of your workload and stops changes to a live cluster that were not tested.',
     render: (p) => <ClaudeCodeDoc path={p} />,
   },
   {
-    updated: '2026-12-22',
+    updated: '2026-12-23',
     path: '/docs/mcp', kind: 'doc', crumb: 'Cursor, VS Code, Codex and more',
     title: 'Kubernetes MCP server for Cursor, VS Code, Codex, Gemini CLI and more',
     description: 'Add Sniffdog as an MCP server in Cursor, VS Code, Windsurf, OpenAI Codex, Gemini CLI, Cline or Zed. Your agent finds the cause, submits a fix for testing and reads the verdict.',
     render: (p) => <McpDoc path={p} />,
   },
   {
-    updated: '2026-12-22',
+    updated: '2026-12-23',
     path: '/docs/agents', kind: 'doc', crumb: 'For AI agents',
     title: 'Sniffdog for AI agents: find and test Kubernetes fixes',
     description: 'How an AI agent uses Sniffdog: which tool to call first, how to submit a Kubernetes fix, what each verdict means, and what only a person may do.',
     render: (p) => <AgentsDoc path={p} />,
   },
   {
-    updated: '2026-12-18',
+    updated: '2026-12-23',
     path: '/docs/verification', kind: 'doc', crumb: 'How verification works',
     title: 'How Sniffdog verifies a Kubernetes fix',
     description: 'Sniffdog tests each Kubernetes fix on a copy of the workload next to an unchanged copy under the same traffic, and gives you a verdict before the original is changed.',
     render: (p) => <VerificationDoc path={p} />,
   },
   {
-    updated: '2026-12-18',
+    updated: '2026-12-23',
     path: '/docs/memory', kind: 'doc', crumb: 'Memory',
     title: 'Memory: fix history and notes that shorten the next incident',
     description: 'Sniffdog remembers every fix and its verdict, and keeps notes about your systems per cluster. Stored on your machine, with secrets redacted.',
     render: (p) => <MemoryDoc path={p} />,
   },
   {
-    updated: '2026-12-05',
+    updated: '2026-12-23',
     path: '/docs/cli', kind: 'doc', crumb: 'CLI reference',
     title: 'Sniffdog CLI reference: commands and environment variables',
     description: 'Every Sniffdog command, from the on-call agent and fix tracking to agent verification and teams, plus the environment variables the CLI reads.',
     render: (p) => <CliDoc path={p} />,
   },
   {
-    updated: '2026-12-18',
+    updated: '2026-12-23',
+    path: '/docs/troubleshooting', kind: 'doc', crumb: 'Troubleshooting',
+    title: 'Sniffdog troubleshooting: Prometheus, cluster, permissions',
+    description: 'What to do when Sniffdog can’t find Prometheus, can’t reach the cluster, blocks a fix or couldn’t tell, and when your editor doesn’t show its tools.',
+    render: (p) => <TroubleshootingDoc path={p} />,
+  },
+  {
+    updated: '2026-12-23',
     path: '/features', kind: 'page',
     title: 'Sniffdog features: find the cause, prove the fix, ship with confidence',
     description: 'Everything in Sniffdog: Kubernetes incident investigation, fix verification on a copy of your workload, fix tracking with tamper-evident receipts, memory, GitOps, and proof for AI-agent fixes.',
@@ -116,21 +123,21 @@ export const ROUTES: Route[] = [
     render: () => <Bloodhound />,
   },
   {
-    updated: '2026-12-18',
+    updated: '2026-12-22',
     path: '/vision', kind: 'page',
     title: 'Sniffdog vision and roadmap',
     description: 'Where Sniffdog is going: what you can use today and what is coming next.',
     render: () => <Vision />,
   },
   {
-    updated: '2026-12-19',
+    updated: '2026-12-22',
     path: '/outages', kind: 'page',
     title: 'Kubernetes outage tests | Sniffdog',
     description: 'Five public Kubernetes outages rebuilt on test clusters, with what Sniffdog found. Misses included.',
     render: () => <Outages />,
   },
   {
-    updated: '2026-12-19',
+    updated: '2026-12-22',
     path: '/outages/log', kind: 'page',
     title: 'Outage test history | Sniffdog',
     description: 'Test history for the rebuilt Kubernetes outages, including misses.',
@@ -151,14 +158,14 @@ export const ROUTES: Route[] = [
     render: (p) => <WhatIsAiSre path={p} />,
   },
   {
-    updated: '2026-12-18',
+    updated: '2026-12-23',
     path: '/guides/verify-kubernetes-fix', kind: 'guide', crumb: 'Verify a Kubernetes fix',
     title: 'How to verify that a Kubernetes fix actually worked',
     description: 'Why before-and-after metrics mislead, and how to test a Kubernetes fix against an unchanged copy with Prometheus, dry runs and guardrails.',
     render: (p) => <VerifyFix path={p} />,
   },
   {
-    updated: '2026-12-05',
+    updated: '2026-12-23',
     path: '/guides/claude-code-kubernetes', kind: 'guide', crumb: 'Claude Code and Kubernetes',
     title: 'Claude Code and Kubernetes: safe kubectl, plugin and MCP use',
     description: 'Give Claude Code read-only cluster access, guard kubectl and Helm changes with a hook, dry-run every change and test fixes on a copy.',
@@ -186,7 +193,7 @@ export const ROUTES: Route[] = [
     render: (p) => <CrashLoopBackOff path={p} />,
   },
   {
-    updated: '2026-12-22',
+    updated: '2026-12-23',
     path: '/guides/imagepullbackoff', kind: 'guide', crumb: 'ImagePullBackOff',
     title: 'ImagePullBackOff in Kubernetes: causes and fixes',
     description: 'What ImagePullBackOff and ErrImagePull mean, how to read the pull error, and how to fix a wrong tag, a missing pull secret, a rate limit or a registry the node cannot reach.',
@@ -207,17 +214,17 @@ export const ROUTES: Route[] = [
     render: (p) => <ReadinessProbe path={p} />,
   },
   {
-    updated: '2026-12-18',
+    updated: '2026-12-23',
     path: '/pricing', kind: 'page',
     title: 'Sniffdog pricing: free to start, Team plan $199 a month',
     description: 'Sniffdog is free and open source under Apache-2.0. The Team plan is $199 a month for 10 people, with a 14-day free trial and no card required.',
     render: () => <Pricing />,
   },
   {
-    updated: '2026-12-13',
+    updated: '2026-12-23',
     path: '/privacy', kind: 'page',
     title: 'Privacy Policy | Sniffdog',
-    description: 'What Sniffdog collects, what it never collects, and how to turn off usage statistics or delete your data. The free product sends us no cluster data, logs, prompts or code; the Team plan stores your team’s fix records.',
+    description: 'What Sniffdog collects, what it never collects, and how to turn off usage statistics or delete your data. The free product sends us no names, logs, prompts or code; the Team plan stores your team’s fix records.',
     render: () => <Privacy />,
   },
   {
@@ -228,21 +235,21 @@ export const ROUTES: Route[] = [
     render: () => <Terms />,
   },
   {
-    updated: '2026-12-05',
+    updated: '2026-12-23',
     path: '/refunds', kind: 'page',
     title: 'Refund policy | Sniffdog',
     description: 'Team plan refunds: a free 14-day trial without a card, then a full refund within 14 days of your first payment, no questions.',
     render: () => <Refunds />,
   },
   {
-    updated: '2026-12-22',
+    updated: '2026-12-23',
     path: '/support', kind: 'page',
     title: 'Support | Sniffdog',
     description: 'Get help with Sniffdog: something that does not work, your plan, card and invoices, cancelling, logins, your data, and reporting a security problem.',
     render: () => <Support />,
   },
   {
-    updated: '2026-12-22',
+    updated: '2026-12-23',
     path: '/status', kind: 'page',
     title: 'Status | Sniffdog',
     description: 'Whether the hosted Sniffdog Team service is working right now, checked every 5 minutes.',

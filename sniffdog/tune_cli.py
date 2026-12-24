@@ -25,7 +25,7 @@ from rich.text import Text
 
 
 
-from . import kit, suggest
+from . import files, kit, suggest
 from .later import Later
 
 T = Later("backend.harness.tune")
@@ -146,7 +146,6 @@ def _store_dir() -> Path:
 
 def _save(plan: T.Plan, result: T.Result, tuner: T.Tuner) -> Path:
     d = _store_dir()
-    d.mkdir(parents=True, exist_ok=True)
     path = d / f"tune_{plan.tune_id}.json"
     rec = {"id": plan.tune_id, "at": time.time(), "namespace": plan.namespace, "deployment": plan.deployment,
            "container": plan.container, "goal": plan.goal, "direction": plan.direction, "guards": plan.guards,
@@ -154,7 +153,7 @@ def _save(plan: T.Plan, result: T.Result, tuner: T.Tuner) -> Path:
            "arms": [{"setting": a.setting.label if a.setting else "unchanged", "state": a.state, "reason": a.reason,
                      "judged": a.judged, "restarts": a.restarts} for a in plan.arms],
            "result": result.to_dict(), "seconds": tuner.cfg.seconds}
-    path.write_text(json.dumps(rec, indent=1, default=str), encoding="utf-8")
+    files.write(path, json.dumps(rec, indent=1, default=str))
     return path
 
 
@@ -271,12 +270,14 @@ def tune(
         have = T.available_metrics(read, ns, name, list(dict.fromkeys(
             ([goal_metric] if goal_metric != "smallest" else []) + plan.guards))) if read else []
     if read is None:
-        _fail("tuning needs per-workload metrics, and no Prometheus was found. Install one in the cluster (for "
-              "example kube-prometheus-stack) or set SNIFFDOG_PROMETHEUS_URL.")
+        from backend.harness.prometheus import why_none
+
+        _fail("tuning needs per-workload metrics. " + escape(" ".join(why_none())))
     if goal_metric != "smallest" and goal_metric not in have:
+        why = read.lacks(T.k8s_entity_id(ns, name), goal_metric) if hasattr(read, "lacks") else None
         _fail(f"Prometheus{' at ' + escape(label) if label else ''} has no {escape(goal_metric)} for {escape(ns)}/"
-              f"{escape(name)}, so there is nothing to judge on. Check that the workload exposes it (e.g. "
-              "http_request_duration_seconds for p99 latency), or pick another --goal.")
+              f"{escape(name)}, so there is nothing to judge on. " + (f"Why: {escape(why[0])}. {escape(why[1])}, or" if why else
+              "Check that the workload exposes it, or") + " pick another --goal.")
     dropped = [g for g in plan.guards if g not in have]
     plan.guards = [g for g in plan.guards if g in have]
     if goal_metric == "smallest" and not plan.guards:
@@ -287,8 +288,11 @@ def tune(
         if plan.floor_mi:
             console.print(f"  [muted]It was killed for memory suddenly in the last days: nothing under {plan.floor_mi:g}Mi will be "
                           "called safe.[/]")
+    if goal_metric != "smallest" and hasattr(read, "known_spread"):
+        with console.status("[muted]looking at how much its own pods differ…[/]", spinner="dots"):
+            plan.spread = read.known_spread(T.k8s_entity_id(ns, name), goal_metric, seconds)
     cfg = T.Config(seconds=seconds, margin=margin / 100, min_effect=min_effect / 100)
-    tuner = T.Tuner(plan, clients.apps, clients.core, read, cfg, clock=CLOCK, sleep=SLEEP)
+    tuner = T.Tuner(plan, clients.apps, clients.core, read, cfg, clock=CLOCK, sleep=SLEEP, batch=clients.batch)
     rejected = tuner.dry_run(dep)
     if rejected:
         console.print("[red]The cluster would not accept the copies[/] (server-side dry run):")
@@ -306,8 +310,10 @@ def tune(
     console.print(f"\n  [bold]{escape(ns)}/{escape(name)}[/]  [muted]{escape(now_words)}[/]")
     console.print(f"  {len(settings) + 1} copies take live traffic next to it: one unchanged, one per setting, "
                   f"each getting about {plan.traffic_share():.0%} of requests, for {seconds // 60} minutes.")
+    names = read.read_from(T.k8s_entity_id(ns, name), [goal_metric]) if hasattr(read, "read_from") else {}
     judged = "the smallest size that does not hurt " + ", ".join(g.replace("_", " ") for g in plan.guards) \
-        if goal_metric == "smallest" else f"{goal_metric.replace('_', ' ')} ({direction} is better)"
+        if goal_metric == "smallest" else f"{goal_metric.replace('_', ' ')} ({direction} is better" + (
+            f", from {names[goal_metric]['from']})" if goal_metric in names else ")")
     console.print(f"  judged on {escape(judged)}; guards: "
                   f"{escape(', '.join(g.replace('_', ' ') for g in plan.guards) or 'none')}, plus restarts and OOM "
                   "kills" + (f" [muted](no data for {escape(', '.join(dropped))})[/]" if dropped else ""))
@@ -335,6 +341,7 @@ def tune(
             tuner.on_tick = lambda _t: live.update(view)
             result = tuner.run(dep)
             outcome = result.outcome if result.outcome != "failed" else "cant_tell"
+            tuner.hand_back()
     except KeyboardInterrupt:
         console.print("  [change]stopped[/]: removing the copies…")
     finally:
@@ -386,6 +393,8 @@ def final_card(plan: T.Plan, r: T.Result, tuner: T.Tuner) -> Panel:
     body += [Text(""), rows]
     if r.noise_warning:
         body += [Text(""), Text("⚠ " + r.noise_warning, style="change")]
+    if r.prove:
+        body += [Text(""), Text(r.prove, style="change")]
     if r.rollout:
         body += [Text(""), Text("Roll it out with an undo timer:", style="muted"), Text("  " + r.rollout, style="accent")]
     if r.limits:

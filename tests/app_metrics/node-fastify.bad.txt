@@ -1,0 +1,30 @@
+# fastify-metrics 14.0
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{le="0.005",method="GET",route="/pay",status_code="200"} 20
+http_request_duration_seconds_bucket{le="0.01",method="GET",route="/pay",status_code="200"} 37
+http_request_duration_seconds_bucket{le="0.025",method="GET",route="/pay",status_code="200"} 304
+http_request_duration_seconds_bucket{le="0.05",method="GET",route="/pay",status_code="200"} 304
+http_request_duration_seconds_bucket{le="0.1",method="GET",route="/pay",status_code="200"} 304
+http_request_duration_seconds_bucket{le="0.25",method="GET",route="/pay",status_code="200"} 304
+http_request_duration_seconds_bucket{le="0.5",method="GET",route="/pay",status_code="200"} 320
+http_request_duration_seconds_bucket{le="1",method="GET",route="/pay",status_code="200"} 320
+http_request_duration_seconds_bucket{le="2.5",method="GET",route="/pay",status_code="200"} 320
+http_request_duration_seconds_bucket{le="5",method="GET",route="/pay",status_code="200"} 320
+http_request_duration_seconds_bucket{le="10",method="GET",route="/pay",status_code="200"} 320
+http_request_duration_seconds_bucket{le="+Inf",method="GET",route="/pay",status_code="200"} 320
+http_request_duration_seconds_sum{method="GET",route="/pay",status_code="200"} 10.3859
+http_request_duration_seconds_count{method="GET",route="/pay",status_code="200"} 320
+http_request_duration_seconds_bucket{le="0.005",method="GET",route="/pay",status_code="500"} 3
+http_request_duration_seconds_bucket{le="0.01",method="GET",route="/pay",status_code="500"} 10
+http_request_duration_seconds_bucket{le="0.025",method="GET",route="/pay",status_code="500"} 75
+http_request_duration_seconds_bucket{le="0.05",method="GET",route="/pay",status_code="500"} 76
+http_request_duration_seconds_bucket{le="0.1",method="GET",route="/pay",status_code="500"} 76
+http_request_duration_seconds_bucket{le="0.25",method="GET",route="/pay",status_code="500"} 76
+http_request_duration_seconds_bucket{le="0.5",method="GET",route="/pay",status_code="500"} 80
+http_request_duration_seconds_bucket{le="1",method="GET",route="/pay",status_code="500"} 80
+http_request_duration_seconds_bucket{le="2.5",method="GET",route="/pay",status_code="500"} 80
+http_request_duration_seconds_bucket{le="5",method="GET",route="/pay",status_code="500"} 80
+http_request_duration_seconds_bucket{le="10",method="GET",route="/pay",status_code="500"} 80
+http_request_duration_seconds_bucket{le="+Inf",method="GET",route="/pay",status_code="500"} 80
+http_request_duration_seconds_sum{method="GET",route="/pay",status_code="500"} 2.62364
+http_request_duration_seconds_count{method="GET",route="/pay",status_code="500"} 80

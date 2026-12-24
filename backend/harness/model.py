@@ -26,15 +26,14 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import httpx
-from langchain_core.exceptions import OutputParserException
-from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_core.output_parsers import PydanticOutputParser
 
 from .contract import ModelProposal, ModelProposalSet, model_output_schema
+
+if TYPE_CHECKING:  # a second of imports: paid by whoever asks a model, not by everyone who reads a log line
+    from langchain_core.language_models.chat_models import BaseChatModel
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +205,8 @@ class LangChainModel:
     """Fix-contract proposals from any LangChain chat model that honours ``response_format``."""
 
     def __init__(self, chat_model: BaseChatModel, name: str, *, max_repairs: int = 1) -> None:
+        from langchain_core.output_parsers import PydanticOutputParser
+
         self.name = name
         self._max_repairs = max_repairs
         schema = {
@@ -217,6 +218,9 @@ class LangChainModel:
         )
 
     async def propose(self, req: ModelRequest) -> list[ModelProposal]:
+        from langchain_core.exceptions import OutputParserException
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
         messages = [
             SystemMessage(content=SYSTEM_PROMPT),
             HumanMessage(content=build_user_message(req)),

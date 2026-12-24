@@ -199,3 +199,34 @@ def test_ask_with_json_shows_its_progress_on_stderr_and_keeps_stdout_for_the_jso
     assert out.out == "" and "›" in out.err and "shop" in out.err
     _progress(False)("k8s_get", {"kind": "pods", "namespace": "shop"})
     assert "›" in capsys.readouterr().out
+
+
+def test_a_fix_whose_test_could_not_tell_is_tested_again_on_more_copies(env, monkeypatch):
+    """"Test it again on 3 copies a side" was a dead end for a fix of Sniffdog's own agent: only another agent's could be repeated."""
+    import asyncio
+
+    import sniffdog.backends as b
+    from backend.harness import Evidence, Outcome
+
+    assert cli("review", "fc_open01", "--approve", "--yes", "--copies", "3").exit_code == 1  # nothing was tested yet
+    backend = b.LocalBackend()
+    backend.memory.record_outcome("fc_open01", Outcome.INCONCLUSIVE, Evidence.CAUSAL, {"detail": "it looked 12% better. Test it again on 3 copies a side to settle it"})
+    ran = []
+
+    def reviewed(self, cid, **kw):
+        ran.append(cid)
+        return {"outcome": "inconclusive", "evidence": "causal", "detail": "it looked 12% better. Test it again on 3 copies a side to settle it"}
+
+    monkeypatch.setattr(b.LocalBackend, "review", reviewed)
+    monkeypatch.setattr(b, "on_its_cluster", lambda *a: None)
+    out = cli("review", "fc_open01", "--approve", "--yes", "--copies", "3")
+    [new] = ran
+    said = " ".join(out.output.split())
+    assert out.exit_code == 0 and new != "fc_open01" and f"the same fix once more, as {new}, on 3 copies a side" in said, out.output
+    assert f"sniffdog review {new} --approve --copies 3" in said, said
+    old, again = backend.memory.get_attempt("fc_open01"), backend.memory.get_attempt(new)
+    assert again.status == "proposed" and old.outcome is Outcome.INCONCLUSIVE, "the first result stays as it was"
+    assert again.contract.actions == old.contract.actions and again.contract.expectations == old.contract.expectations
+    plan = asyncio.run(backend.harness().plan_copies(again.contract))
+    assert plan["copies"] == 3
+    assert cli("review", "--approve", "--copies", "3").exit_code == 2 and cli("review", new, "--reject", "--reason", "x", "--copies", "3").exit_code == 2

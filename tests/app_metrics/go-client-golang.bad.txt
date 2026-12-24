@@ -1,0 +1,33 @@
+# client_golang 1.25, the example of promhttp
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{code="200",method="get",le="0.005"} 81
+http_request_duration_seconds_bucket{code="200",method="get",le="0.01"} 230
+http_request_duration_seconds_bucket{code="200",method="get",le="0.025"} 304
+http_request_duration_seconds_bucket{code="200",method="get",le="0.05"} 304
+http_request_duration_seconds_bucket{code="200",method="get",le="0.1"} 304
+http_request_duration_seconds_bucket{code="200",method="get",le="0.25"} 304
+http_request_duration_seconds_bucket{code="200",method="get",le="0.5"} 320
+http_request_duration_seconds_bucket{code="200",method="get",le="1"} 320
+http_request_duration_seconds_bucket{code="200",method="get",le="2.5"} 320
+http_request_duration_seconds_bucket{code="200",method="get",le="5"} 320
+http_request_duration_seconds_bucket{code="200",method="get",le="10"} 320
+http_request_duration_seconds_bucket{code="200",method="get",le="+Inf"} 320
+http_request_duration_seconds_sum{code="200",method="get"} 8.60474
+http_request_duration_seconds_count{code="200",method="get"} 320
+http_request_duration_seconds_bucket{code="500",method="get",le="0.005"} 21
+http_request_duration_seconds_bucket{code="500",method="get",le="0.01"} 57
+http_request_duration_seconds_bucket{code="500",method="get",le="0.025"} 76
+http_request_duration_seconds_bucket{code="500",method="get",le="0.05"} 76
+http_request_duration_seconds_bucket{code="500",method="get",le="0.1"} 76
+http_request_duration_seconds_bucket{code="500",method="get",le="0.25"} 76
+http_request_duration_seconds_bucket{code="500",method="get",le="0.5"} 80
+http_request_duration_seconds_bucket{code="500",method="get",le="1"} 80
+http_request_duration_seconds_bucket{code="500",method="get",le="2.5"} 80
+http_request_duration_seconds_bucket{code="500",method="get",le="5"} 80
+http_request_duration_seconds_bucket{code="500",method="get",le="10"} 80
+http_request_duration_seconds_bucket{code="500",method="get",le="+Inf"} 80
+http_request_duration_seconds_sum{code="500",method="get"} 2.14689
+http_request_duration_seconds_count{code="500",method="get"} 80
+# TYPE http_requests_total counter
+http_requests_total{code="200",method="get"} 320
+http_requests_total{code="500",method="get"} 80

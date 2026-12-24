@@ -36,9 +36,13 @@ from typing import Callable
 
 from .causal import CONFIRMED, HARM, REFUTED, CausalConfig, add_pair, clone_blockers, judge, new_series
 from .contract import Comparator
-from .executors import _api_dict, parse_quantity
+from .copies import HAND_BACK, other_clothes, pod_of, refused, room, undressed, why_not_started
+from .executors import _api_dict, owned_by_timer, parse_quantity, timer_body, timer_name
+from .masking import error_words
 from .prometheus import k8s_entity_id
+from .spread import LONE, PRIOR_DF, Spread, half_width, unknown
 
+LATE_CLEANUP = 900.0  # seconds after the longest possible run in which this machine still gets to clean up itself
 TUNE_LABEL = "sniffdog.io/tune"
 ARM_LABEL = "sniffdog.io/tune-arm"
 MANAGED = {"app.kubernetes.io/managed-by": "sniffdog"}
@@ -201,6 +205,7 @@ def arm_bodies(dep: dict, tune_id: str, settings: list[Setting], container: str)
         spec["replicas"] = 1
         spec.pop("paused", None)
         spec.pop("revisionHistoryLimit", None)
+        undressed(spec["template"]["spec"])
         if setting is not None:
             apply_setting(spec["template"]["spec"], container, setting)
         name = arm_name(meta.get("name", ""), tune_id, slug)
@@ -282,6 +287,7 @@ class Plan:
     arms: list[Arm] = field(default_factory=list)
     floor_mi: float | None = None  # memory: sudden kills in the last days ask for at least this much (sniffdog/backtest.py)
     current_request: str | None = None  # memory/cpu: what is reserved now (the saving is counted against it)
+    spread: dict | None = None  # how much this workload's own pods differ on the goal (spread.Spread as a dict)
 
     def alpha(self) -> float:
         """5% split evenly across every judgement made: each setting, on the goal and on each guard."""
@@ -297,8 +303,9 @@ class Tuner:
 
     def __init__(self, plan: Plan, apps, core, read: Callable[[str, str], float | None], cfg: Config | None = None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
-                 on_tick: Callable[["Tuner"], None] | None = None) -> None:
-        self.plan, self.apps, self.core, self.read = plan, apps, core, read
+                 on_tick: Callable[["Tuner"], None] | None = None, batch=None) -> None:
+        self.plan, self.apps, self.core, self.read, self.batch = plan, apps, core, read, batch
+        self.timer, self.stood = "", 0
         self.cfg = cfg or Config()
         self.clock, self.sleep = clock, sleep
         self.on_tick = on_tick or (lambda t: None)
@@ -322,16 +329,64 @@ class Tuner:
         for arm in self.plan.arms:
             for m in self._metrics():
                 arm.series[m] = new_series()
+        src = _api_dict(dep)
+        self.stood = (src.get("status") or {}).get("availableReplicas") or 0
+        timer = self._start_timer(bodies)
         for _, _, body in bodies:  # together, so every copy is the same age
-            self.apps.create_namespaced_deployment(self.plan.namespace, body)
+            if timer:
+                body["metadata"]["ownerReferences"] = owned_by_timer(timer)
+            self._offer(body, src)
+
+    def _offer(self, body: dict, original: dict, **how):
+        """Create a copy. Where the rules of the cluster turn it down, once more with what its original wears."""
+        try:
+            return self.apps.create_namespaced_deployment(self.plan.namespace, body, **how)
+        except Exception as exc:
+            other = other_clothes(exc, body, original)
+            if other is None:
+                raise
+        return self.apps.create_namespaced_deployment(self.plan.namespace, other, **how)
+
+    def _start_timer(self, bodies: list) -> dict | None:
+        """A clock in the cluster that removes the copies when this machine can't (executors.timer_body)."""
+        if self.batch is None:
+            return None
+        _, first, body = bodies[0]
+        lifetime = self.cfg.ready_timeout_seconds + self.cfg.warmup_seconds + self.cfg.seconds + LATE_CLEANUP
+        try:
+            made = _api_dict(self.batch.create_namespaced_job(self.plan.namespace, timer_body(
+                timer_name(first), self.plan.namespace, {TUNE_LABEL: self.plan.tune_id, **MANAGED}, self.plan.deployment,
+                body["spec"]["template"]["spec"], lifetime)))
+            self.timer = made["metadata"]["name"]
+            return {"name": self.timer, "uid": made["metadata"]["uid"]}
+        except Exception:  # noqa: BLE001 - not allowed here: this machine removes the copies, as it always did
+            return None
 
     def dry_run(self, dep: dict) -> list[str]:
-        problems = []
-        for _, name, body in arm_bodies(dep, self.plan.tune_id, self.plan.settings, self.plan.container):
+        """What the cluster says to these copies and to their pods, before any is made."""
+        problems, pods, src = [], [], _api_dict(dep)
+        by_slug = {s.slug: s.label for s in self.plan.settings}
+        for slug, name, body in arm_bodies(dep, self.plan.tune_id, self.plan.settings, self.plan.container):
+            who = by_slug.get(slug) or "an unchanged copy"
             try:
-                self.apps.create_namespaced_deployment(self.plan.namespace, body, dry_run="All")
+                pod = pod_of(_api_dict(self._offer(body, src, dry_run="All") or body))
             except Exception as exc:  # noqa: BLE001
-                problems.append(f"{name}: {str(getattr(exc, 'reason', '') or exc).splitlines()[0][:200]}")
+                problems.append(f"{who}: {refused(exc) or error_words(exc)}")
+                continue
+            try:
+                pod = _api_dict(self.core.create_namespaced_pod(self.plan.namespace, pod, dry_run="All") or pod)
+            except Exception as exc:  # noqa: BLE001 - who may not make pods learns it from the copies
+                if said := refused(exc):
+                    problems.append(f"{who}: {said}")
+            pods.append(pod)
+        if not problems:
+            try:
+                fits, narrow = room(_api_dict(self.core.list_namespaced_resource_quota(self.plan.namespace)).get("items") or [],
+                                    [*pods[1:], pods[0]])  # the last one is the unchanged one
+            except Exception:  # noqa: BLE001 - then the copies that don't fit say so
+                fits, narrow = None, ""
+            if fits == 0:
+                problems.append(f"there is no room for {len(pods)} copies: {narrow.replace('a copy with the change and one without', 'they')}")
         return problems
 
     def remove(self, arm: Arm) -> str:
@@ -345,8 +400,35 @@ class Tuner:
         arm.removed = True
         return f"removed {arm.name}"
 
+    def _short(self) -> bool:
+        """Whether the workload itself has fewer ready pods than when the copies came: an autoscaler counts them as its own."""
+        try:
+            dep = _api_dict(self.apps.read_namespaced_deployment(self.plan.deployment, self.plan.namespace))
+            return ((dep.get("status") or {}).get("availableReplicas") or 0) < self.stood
+        except Exception:  # noqa: BLE001 - then the copies go at once
+            return False
+
+    def hand_back(self) -> None:
+        """At the end of a run: where the workload has fewer pods than before, the unchanged copy stays until they are back, for two
+        minutes at most. ``cleanup`` takes it away."""
+        if not self._short():
+            return
+        for arm in self._setting_arms():
+            self.remove(arm)
+        until = self.clock() + HAND_BACK
+        self.phase = f"{self.plan.deployment} has fewer pods than before: one unchanged copy stays until they are back"
+        while self.clock() < until and self._short():
+            self.on_tick(self)
+            self.sleep(self.cfg.poll_interval)
+
     def cleanup(self) -> list[str]:
-        return [x for x in (self.remove(a) for a in self.plan.arms) if x]
+        out = [x for x in (self.remove(a) for a in self.plan.arms) if x]
+        if self.timer and not any(x.startswith("could not") for x in out):  # else it is what still removes that copy
+            try:
+                self.batch.delete_namespaced_job(self.timer, self.plan.namespace, propagation_policy="Background")
+            except Exception:  # noqa: BLE001 - it deletes itself when its time is up
+                pass
+        return out
 
     # readings
     def _metrics(self) -> list[str]:
@@ -374,6 +456,16 @@ class Tuner:
                     waiting = w["reason"] + (f" ({w['message'][:120]})" if w.get("message") else "")
         return ready, restarts, oom, waiting
 
+    def _why(self, arm: Arm) -> str:
+        """What keeps a copy from being ready, as far as Kubernetes says."""
+        try:
+            dep = _api_dict(self.apps.read_namespaced_deployment(arm.name, self.plan.namespace))
+            events = _api_dict(self.core.list_namespaced_event(self.plan.namespace)).get("items") or []
+        except Exception:  # noqa: BLE001
+            return ""
+        found = why_not_started(dep, self._pods(arm), events)
+        return found.words if found else ""
+
     def _stop(self, arm: Arm, state: str, reason: str) -> None:
         arm.state, arm.reason = state, reason
         self.remove(arm)
@@ -383,6 +475,8 @@ class Tuner:
         self.started = self.clock()
         self.create(dep)
         try:
+            if alike := getattr(self.read, "read_alike", None):
+                alike(k8s_entity_id(self.plan.namespace, self.plan.deployment), [a.entity for a in self.plan.arms])
             self._wait_ready()
             if self.unchanged is not None and not self.unchanged.ready:
                 return self.result()
@@ -400,6 +494,8 @@ class Tuner:
             self._finish_states()
             return self.result()
         finally:
+            if done := getattr(self.read, "read_freely", None):
+                done(k8s_entity_id(self.plan.namespace, self.plan.deployment), [a.entity for a in self.plan.arms])
             self.phase = "removing copies"
             self.on_tick(self)
 
@@ -433,7 +529,8 @@ class Tuner:
                 return
             if self.clock() >= deadline:
                 for arm in pending:
-                    why = f"never became ready{': ' + arm.reason if arm.reason else ''}"
+                    because = self._why(arm) or arm.reason
+                    why = f"never became ready{': ' + because if because else ''}"
                     if arm is self.unchanged:
                         arm.state, arm.reason = HURT, why
                     else:
@@ -528,9 +625,20 @@ class Result:
     indistinguishable: list[str] = field(default_factory=list)
     noise_warning: str = ""
     limits: list[str] = field(default_factory=list)
+    proven: bool | None = None  # a winner: whether its lead is more than this workload's pods differ by themselves
+    prove: str = ""  # what would prove a winner that one copy could not
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def lead_needed(plan: Plan, judged: dict) -> float:
+    """The lead, relative to the unchanged copy, that one copy a setting needs before pods that merely differ by
+    themselves stop being an explanation."""
+    known = Spread.from_dict(plan.spread) or unknown(plan.goal)
+    c = abs(judged.get("control_level") or 0.0) or 1e-9
+    t = abs(judged.get("treatment_level") or 0.0)
+    return half_width(LONE * known.cv, min(known.df, PRIOR_DF), t, c, 1, 1, plan.alpha()) / c
 
 
 def _pct(x: float | None) -> str:
@@ -585,11 +693,17 @@ def decide(plan: Plan, cfg: Config, tuner: Tuner) -> Result:
         bj = best.judged[plan.goal]
         indist = [a.setting.label for a in group]
     word = "lower" if plan.direction == "down" else "higher"
-    sentence = (f"Winner: {best.setting.label}: {goal} {_pct(bj['effect'])} {word} than now "
+    needed = lead_needed(plan, bj)
+    proven = bj["effect"] > needed
+    sentence = (f"{'Winner' if proven else 'Looks best'}: {best.setting.label}: {goal} {_pct(bj['effect'])} {word} than now "
                 f"(95% interval {_pct(bj['lower'])} to {_pct(bj['upper'])})")
     guards = [g for g in plan.guards if g in best.judged]
     sentence += ("; " + ", ".join(g.replace("_", " ") for g in guards) + " not hurt." if guards else ".")
-    return Result("winner", best.slug, sentence, details, rollout_command(plan, best.setting),
+    prove = ""
+    if not proven:
+        prove = (f"One copy per setting can't prove a lead under about {needed:.0%} here: this workload's own pods differ "
+                 "that much. Ask for this value to be tested on its own, which uses as many copies as it takes.")
+    return Result("winner", best.slug, sentence, details, rollout_command(plan, best.setting), proven=proven, prove=prove,
                   indistinguishable=indist, noise_warning=noise, limits=limits(plan, cfg))
 
 

@@ -367,6 +367,139 @@ def test_an_approved_change_is_tested_on_live_traffic_and_the_verdict_comes_back
     assert "Proven: memory use fell" in said[-1]
 
 
+def _tests_on(copies):
+    """A small model fills in everything a tool can take, here the number it has read on the card."""
+    def decide(messages):
+        res = tool_results(messages)
+        return _proposes_then_tests(messages) if "propose_change" not in res or "test_change" in res else call(
+            "test_change", submission_id="sub_0000000000a1", copies=copies)
+    return decide
+
+
+def test_a_first_test_runs_whatever_number_of_copies_a_model_writes_down(backend, monkeypatch):
+    """A person said yes twice, and nothing was tested: "Only a test that could not tell is repeated on more copies"."""
+    seen = _referee_stubs(backend, monkeypatch, approved={"words": "Proven", "sentence": "Proven: memory use fell"})
+    monkeypatch.setattr(backend, "referee_view", lambda sid: {"on_copy": True, "copies": {"copies": 3, "share": 0.3, "running": 3}})
+    monkeypatch.setattr(backend, "referee_again", lambda sid, n: pytest.fail("this is not a repeated test"))
+    asked = []
+
+    async def approve(req):
+        asked.append(req["description"])
+        return {"type": "approve"}
+
+    said, _ = run_agent(backend, _tests_on(2), approve)
+    assert seen["approved"] == ["sub_0000000000a1"] and "Proven: memory use fell" in said[-1]
+    assert "3 copies" in asked[0] and "2 copies" not in asked[0], asked[0]  # and the card says how many it really takes
+
+
+def test_a_test_that_could_not_tell_is_repeated_on_the_copies_that_were_shown(backend, monkeypatch):
+    seen = _referee_stubs(backend, monkeypatch, approved={"words": "Proven", "sentence": "Proven: memory use fell"})
+    views = {"sub_0000000000a1": {"on_copy": True, "outcome": "inconclusive", "copies": {"copies": 2, "running": 3}}, "sub_again": {"on_copy": True}}
+    monkeypatch.setattr(backend, "referee_view", views.get)
+    monkeypatch.setattr(backend, "referee_again", lambda sid, n: {"status": "awaiting_approval", "submission_id": "sub_again", "n": n})
+    asked = []
+
+    async def approve(req):
+        asked.append(req["description"])
+        return {"type": "approve"}
+
+    run_agent(backend, _tests_on(4), approve)
+    assert seen["approved"] == ["sub_again"] and "4 copies" in asked[0]
+
+
+def _ships_at_once(messages):
+    res = tool_results(messages)
+    return AIMessage(content="so: " + res["ship_change"]) if "ship_change" in res else call("ship_change", submission_id="sub_0000000000a1")
+
+
+def test_nobody_is_asked_to_ship_what_was_never_proven(backend, monkeypatch):
+    """A small model asked for it after a test that could not tell. The person said yes, and only then heard no."""
+    seen, why = _referee_stubs(backend, monkeypatch, approved={}), "sub_0000000000a1 is not proven (couldn't tell)"
+    monkeypatch.setattr(backend, "referee_not_to_ship", lambda sid: why)
+    monkeypatch.setattr(backend, "referee_promote", lambda sid: pytest.fail("it went into production"))
+    said, tools = run_agent(backend, _ships_at_once, None)  # with None, being asked at all is an error
+    assert tools == ["ship_change"] and why in said[-1] and seen["approved"] == []
+
+
+def test_what_is_proven_is_still_asked_for(backend, monkeypatch):
+    _referee_stubs(backend, monkeypatch, approved={})
+    monkeypatch.setattr(backend, "referee_not_to_ship", lambda sid: "")
+    monkeypatch.setattr(backend, "referee_promote", lambda sid: {"promotion": "applied"})
+    asked = []
+
+    async def approve(req):
+        asked.append(req["name"])
+        return {"type": "approve"}
+
+    said, _ = run_agent(backend, _ships_at_once, approve)
+    assert asked == ["ship_change"] and "applied" in said[-1]
+
+
+def test_a_call_that_was_not_asked_for_never_acts_even_when_it_would_be_right_a_moment_later(backend, monkeypatch):
+    """The library runs what needs no question. So what was in vain when it was looked at stays undone, whatever is true by then."""
+    seen, answers = _referee_stubs(backend, monkeypatch, approved={"words": "Proven"}), ["it is not proven", "", "", ""]
+    monkeypatch.setattr(backend, "referee_not_to_ship", lambda sid: answers.pop(0))
+    monkeypatch.setattr(backend, "referee_promote", lambda sid: pytest.fail("shipped without a yes"))
+    asked = []
+
+    def both(messages):
+        res = tool_results(messages)
+        return AIMessage(content=" | ".join(res.values())) if res else AIMessage(content="", tool_calls=[
+            {"name": "ship_change", "args": {"submission_id": "sub_0000000000b2"}, "id": "c1"},
+            {"name": "test_change", "args": {"submission_id": "sub_0000000000a1"}, "id": "c2"}])
+
+    async def approve(req):
+        asked.append(req["name"])
+        return {"type": "approve"}
+
+    said, _ = run_agent(backend, both, approve)
+    assert asked == ["test_change"] and seen["approved"] == ["sub_0000000000a1"] and "it is not proven" in said[-1]
+
+
+@pytest.mark.parametrize("status, asked", [("proposed", True), ("awaiting_approval", True), ("confirmed", False), ("inconclusive", False)])
+def test_a_planned_fix_is_run_once(status, asked):
+    from types import SimpleNamespace
+
+    from sniffdog.agent import worth_asking
+
+    s = Session(backend=SimpleNamespace(fix=lambda cid: {"status": status}), cluster=None)
+    req = SimpleNamespace(tool_call={"name": "run_canary", "args": {"contract_id": "fc_1"}, "id": "c1"})
+    assert worth_asking(s)(req) is asked and worth_asking(s)(req) is asked and (("run_canary", "fc_1") in s.in_vain) is not asked
+
+
+@pytest.mark.parametrize("view, args, asked", [
+    ({"outcome": "awaiting_approval"}, {}, True), ({"outcome": "confirmed", "sentence": "Proven: x."}, {}, False), ({"outcome": "inconclusive"}, {}, False),
+    ({"outcome": "inconclusive"}, {"copies": 4}, True), ({"outcome": "refuted"}, {"copies": 4}, False), ({"on_copy": True}, {}, True)])
+def test_a_test_is_asked_for_only_while_there_is_something_to_test(view, args, asked):
+    from types import SimpleNamespace
+
+    from sniffdog.agent import why_in_vain
+
+    b = SimpleNamespace(referee_view=lambda sid: view, referee_contract=lambda sid: CONTRACT, missing_rights=lambda c, on: "")
+    assert (why_in_vain(Session(backend=b, cluster=None), "test_change", {"submission_id": "sub_1", **args}) == "") is asked
+
+
+def test_who_may_not_start_a_test_is_told_so_without_a_question():
+    from types import SimpleNamespace
+
+    from sniffdog.agent import why_in_vain
+
+    b = SimpleNamespace(referee_view=lambda sid: {"outcome": "awaiting_approval"}, referee_contract=lambda sid: CONTRACT,
+                        missing_rights=lambda c, on: "you may not create deployments in shop")
+    why = why_in_vain(Session(backend=b, cluster=None), "test_change", {"submission_id": "sub_1"})
+    assert "you may not create deployments in shop" in why and "waits for someone who has them" in why
+
+
+def test_the_model_hears_that_a_proven_canary_is_in_production():
+    """It asked afterwards whether to apply it: "Shall I apply the memory limit fix to production?"."""
+    from sniffdog.agent import in_production_now
+
+    done = {"outcome": "confirmed", "timeline": [{"type": "promote"}, {"type": "apply"}]}
+    assert "nothing is left to approve" in in_production_now(done)["now"] and list(in_production_now(done))[0] == "now"
+    for other in ({"outcome": "refuted", "timeline": [{"type": "apply"}]}, {"outcome": "confirmed", "timeline": []}, {"error": "x"}, "text"):
+        assert in_production_now(other) == other
+
+
 def test_a_change_with_nothing_to_change_is_refused_before_anything_is_submitted(backend, monkeypatch):
     seen = _referee_stubs(backend, monkeypatch, approved={})
 
@@ -409,3 +542,14 @@ def test_a_long_reason_is_shortened_rather_than_failing_the_proposal(backend, mo
 
     run_agent(backend, decide, None)
     assert len(seen["submitted"][0][0]["incident"]["summary"]) <= 500
+
+
+def test_the_card_of_a_rollback_reads_like_sentences(backend, monkeypatch):
+    """Seen in a chat: "where shop/payments ·" with nothing behind the dot, and "is not changed The copies"."""
+    from sniffdog.agent import change_description
+
+    monkeypatch.setattr(backend, "referee_contract", lambda sid: {**CONTRACT, "actions": [{
+        "kind": "rollback_deployment", "namespace": "shop", "target": "payments", "params": {"to_revision": 1}}]})
+    monkeypatch.setattr(backend, "referee_view", lambda sid: {"on_copy": True, "copies": {"copies": 2, "running": 3, "share": 0.29}})
+    card = change_description(Session(backend=backend, cluster=None), "Test")({"args": {"submission_id": "sub_1"}}, None, None)
+    assert "  where:      shop/payments\n" in card and "is not changed.\n  The copies with the change run another version" in card, card

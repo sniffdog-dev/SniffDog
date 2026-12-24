@@ -279,7 +279,18 @@ def test_a_vanished_test_is_not_shown_forever(home):
 def test_the_pulse_answers_on_an_empty_machine(home, capsys):
     assert guard.ask(["pulse"]) == 0
     p = json.loads(capsys.readouterr().out)
-    assert p["race"] is None and p["again"] == 30
+    assert p["race"] is None and p["again"] == 60
+
+
+def test_the_pulse_is_quick_only_while_something_can_happen(home, monkeypatch):
+    now, row = 1_000_000.0, {"id": "sub_1", "namespace": "shop", "deployment": "web", "what": "image to web:2"}
+
+    def waits_since(seconds):
+        monkeypatch.setattr(presence.C, "submissions", lambda *a, **k: [{**row, "created_at": now - seconds}])
+        p = presence.pulse(now)
+        assert [w["id"] for w in p["waiting"]] == ["sub_1"]
+        return p["again"]
+    assert [waits_since(60), waits_since(86400)] == [12, 60]
 
 
 # ── sound ─────────────────────────────────────────────────────────────────────
@@ -339,7 +350,9 @@ def cluster(home, monkeypatch):
 
     class Prom:
         label = "prometheus"
-        endpoint = NS(source=lambda: NS(query_for=lambda entity, name: f"{name}{{{entity}}}"))
+
+        def query_for(self, entity, name):
+            return f"{name}{{{entity}}}"
 
         def _value(self, q, t):
             if "error_rate" in q:

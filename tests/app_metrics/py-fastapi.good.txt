@@ -1,0 +1,43 @@
+# prometheus-fastapi-instrumentator 8.1
+# TYPE http_requests_total counter
+http_requests_total{handler="none",method="GET",status="4xx"} 1
+http_requests_total{handler="/pay",method="GET",status="2xx"} 392
+http_requests_total{handler="/pay",method="GET",status="5xx"} 8
+# TYPE http_request_duration_highr_seconds histogram
+http_request_duration_highr_seconds_bucket{le="0.01"} 371
+http_request_duration_highr_seconds_bucket{le="0.025"} 381
+http_request_duration_highr_seconds_bucket{le="0.05"} 396
+http_request_duration_highr_seconds_bucket{le="0.075"} 401
+http_request_duration_highr_seconds_bucket{le="0.1"} 401
+http_request_duration_highr_seconds_bucket{le="0.25"} 401
+http_request_duration_highr_seconds_bucket{le="0.5"} 401
+http_request_duration_highr_seconds_bucket{le="0.75"} 401
+http_request_duration_highr_seconds_bucket{le="1.0"} 401
+http_request_duration_highr_seconds_bucket{le="1.5"} 401
+http_request_duration_highr_seconds_bucket{le="2.0"} 401
+http_request_duration_highr_seconds_bucket{le="2.5"} 401
+http_request_duration_highr_seconds_bucket{le="3.0"} 401
+http_request_duration_highr_seconds_bucket{le="3.5"} 401
+http_request_duration_highr_seconds_bucket{le="4.0"} 401
+http_request_duration_highr_seconds_bucket{le="4.5"} 401
+http_request_duration_highr_seconds_bucket{le="5.0"} 401
+http_request_duration_highr_seconds_bucket{le="7.5"} 401
+http_request_duration_highr_seconds_bucket{le="10.0"} 401
+http_request_duration_highr_seconds_bucket{le="30.0"} 401
+http_request_duration_highr_seconds_bucket{le="60.0"} 401
+http_request_duration_highr_seconds_bucket{le="+Inf"} 401
+http_request_duration_highr_seconds_count 401
+http_request_duration_highr_seconds_sum 2.96729
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{handler="none",le="0.1",method="GET"} 1
+http_request_duration_seconds_bucket{handler="none",le="0.5",method="GET"} 1
+http_request_duration_seconds_bucket{handler="none",le="1.0",method="GET"} 1
+http_request_duration_seconds_bucket{handler="none",le="+Inf",method="GET"} 1
+http_request_duration_seconds_count{handler="none",method="GET"} 1
+http_request_duration_seconds_sum{handler="none",method="GET"} 0.0006229
+http_request_duration_seconds_bucket{handler="/pay",le="0.1",method="GET"} 400
+http_request_duration_seconds_bucket{handler="/pay",le="0.5",method="GET"} 400
+http_request_duration_seconds_bucket{handler="/pay",le="1.0",method="GET"} 400
+http_request_duration_seconds_bucket{handler="/pay",le="+Inf",method="GET"} 400
+http_request_duration_seconds_count{handler="/pay",method="GET"} 400
+http_request_duration_seconds_sum{handler="/pay",method="GET"} 2.96667

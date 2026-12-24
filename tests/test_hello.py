@@ -33,7 +33,7 @@ def desk(monkeypatch, tmp_path):
     monkeypatch.setattr(connect, "_path", lambda: tmp_path / "connect.json")
     monkeypatch.setattr(telemetry, "event", lambda *a, **k: None)
     monkeypatch.setattr(telemetry, "identity", lambda: d.__dict__.setdefault("me", {}))
-    monkeypatch.setattr(telemetry, "_save", lambda data: d.__dict__.update(me=data))
+    monkeypatch.setattr(telemetry, "_add", lambda **more: d.__dict__.update(me={**d.__dict__.get("me", {}), **more}))
     monkeypatch.setattr(telemetry, "stats_enabled", lambda: True)
     monkeypatch.setattr(telemetry, "registered", lambda: False)
     monkeypatch.setattr(kit, "kube", lambda **k: SimpleNamespace(context="prod"))
@@ -153,6 +153,15 @@ def test_without_a_cluster_the_first_run_helps_to_connect_one(desk):
     out = desk.go(brief(), "q")
     assert desk.connected == 1 and "sniffdog connect" in out and desk.chats == []
     assert not connect.ran_before() or desk.asked == 0
+
+
+def test_after_logging_in_enter_looks_again(desk, monkeypatch):
+    """The cluster did not answer; the person logs in (or starts the VPN) in another window and comes back."""
+    desk.problem = ConnectionError("refused")
+    monkeypatch.setattr(kit, "forget", lambda: desk.__dict__.update(problem=None))  # by the second look it answers
+    monkeypatch.setattr(connect_cli, "run", lambda **k: [])
+    out = desk.go(brief([finding()]), "", "q")
+    assert "try again" in out and out.index("try again") < out.index("Cluster DNS is down")
 
 
 def test_home_is_one_key_away(desk):

@@ -40,15 +40,48 @@ case "$(uname -m)" in
   *) fail "unsupported processor: $(uname -m)" ;;
 esac
 
+# What the builds run on, said before anything is downloaded. A system that doesn't tell its version is not held up.
+older() { [ "$1" -lt "$2" ] 2>/dev/null; }
+if [ "$os" = "macosx" ]; then
+  mac=$(sw_vers -productVersion 2>/dev/null || true)
+  if older "${mac%%.*}" 13; then fail "Sniffdog needs macOS 13 or newer, and this is macOS $mac. Nothing was installed"; fi
+else
+  glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc 2\.\([0-9]*\).*/\1/p' || true)
+  if older "$glibc" 34; then
+    fail "Sniffdog needs glibc 2.34 or newer, and this Linux has 2.$glibc. It runs on Ubuntu 22.04, Debian 12, RHEL 9, Amazon Linux 2023 and newer. Nothing was installed"
+  elif [ -z "$glibc" ] && ldd --version 2>&1 | grep -qi musl; then
+    fail "Sniffdog doesn't run on Alpine or another Linux with musl. It needs one with glibc 2.34 or newer, such as Debian 12 or Ubuntu 22.04. Nothing was installed"
+  fi
+fi
+
 command -v curl >/dev/null 2>&1 || fail "curl is required"
 
 RELEASES="${SNIFFDOG_RELEASES_API:-https://api.github.com/repos/$REPO/releases}"  # override: tests only
 if [ "$VERSION" = "latest" ]; then
-  api="$RELEASES/latest"
+  api="$RELEASES/latest" which="the latest release"
 else
-  api="$RELEASES/tags/$VERSION"
+  api="$RELEASES/tags/$VERSION" which="release $VERSION"
 fi
-release=$(curl -fsSL "$api") || fail "couldn't read the release list from GitHub"
+# GitHub answers its API 60 times an hour for one address, and a whole office shares one. The pages of a release say the same:
+# which one is the latest, what belongs to it, and when it was put there.
+from_the_pages() {
+  site="${SNIFFDOG_RELEASES_SITE:-https://github.com/$REPO/releases}"  # override: tests only
+  tag="$VERSION"
+  if [ "$tag" = "latest" ]; then
+    tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$site/latest") || return 1
+    tag="${tag##*/}"
+  fi
+  case "$tag" in v[0-9]*) ;; *) return 1 ;; esac
+  names=$(curl -fsSL "$site/download/$tag/SHA256SUMS") || return 1
+  for name in $(printf '%s\n' "$names" | awk '{ print $2 }') SHA256SUMS SHA256SUMS.sig; do
+    printf '"browser_download_url": "%s/download/%s/%s"\n' "$site" "$tag" "$name"
+  done
+  curl -fsSLI "$site/download/$tag/SHA256SUMS" | tr -d '\r' | awk 'tolower($1) == "last-modified:" {
+    m = index("JanFebMarAprMayJunJulAugSepOctNovDec", $4)
+    printf "\"published_at\": \"%s-%02d-%02dT%sZ\"\n", $5, (m + 2) / 3, $3, $6 }' | tail -n 1
+}
+release=$(curl -fsSL "$api" 2>/dev/null) || release=$(from_the_pages 2>/dev/null) \
+  || fail "couldn't read $which from GitHub. Either there is none, or this machine can't reach github.com"
 
 # The wheel for this OS and processor, and the checksum file, from the release's assets.
 wheel_url=$(printf '%s' "$release" | grep -o '"browser_download_url": *"[^"]*"' | sed 's/.*"\(http[^"]*\)"/\1/' \
@@ -98,15 +131,32 @@ if ! command -v uv >/dev/null 2>&1; then
   command -v uv >/dev/null 2>&1 || fail "uv was installed but isn't on PATH; open a new terminal and run this again"
 fi
 
-say "Installing Sniffdog"
-uv tool install --quiet --force --python 3.11 "$wheel" >/dev/null || fail "uv couldn't install the wheel"
+say "Installing Sniffdog (a minute or two: it brings its own Python packages)"
+# The packages as they were on the day of the release, which are the ones it was tested with. Compiled now, so that the first
+# start is not the slow one.
+published=$(printf '%s' "$release" | grep -o '"published_at": *"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
+put() { uv tool install --quiet --force --python 3.11 --compile-bytecode "$@" "$wheel" >/dev/null; }
+if [ -z "$published" ] || ! put --exclude-newer "$published" 2>/dev/null; then
+  # a company's package mirror may not know the dates, and its proxy signs with a certificate that only this machine knows
+  UV_NATIVE_TLS=true UV_SYSTEM_CERTS=true
+  export UV_NATIVE_TLS UV_SYSTEM_CERTS
+  put || fail "uv couldn't install the wheel"
+fi
 
 bin=$(uv tool dir --bin)
 case ":$PATH:" in
   *":$bin:"*) ;;
-  *) uv tool update-shell >/dev/null 2>&1 || true
-     say "Added $bin to your PATH; open a new terminal to use it." ;;
+  *) if uv tool update-shell >/dev/null 2>&1; then
+       say "Added $bin to your PATH; open a new terminal to use it."
+     else
+       say "Put $bin into your PATH to start it by its name: export PATH=\"$bin:\$PATH\""
+     fi ;;
 esac
+# one from pip or pipx that comes first in the PATH would be started instead of this one
+first=$(command -v sniffdog 2>/dev/null || true)
+if [ -n "$first" ] && [ -x "$first" ] && ! [ "$first" -ef "$bin/sniffdog" ]; then
+  say "Careful: another Sniffdog comes first in your PATH, $first. Remove it (pip uninstall sniffdog, or pipx uninstall sniffdog), or that one is started."
+fi
 
 installed=$("$bin/sniffdog" --version 2>/dev/null | sed 's/^sniffdog //')
 # Sniffdog Team (the paid add-on) is per version: update it too when this machine had it or is logged in to a team
@@ -116,7 +166,9 @@ if [ -d "$home/addons" ] || [ -f "$home/credentials.json" ]; then
   "$bin/sniffdog" team install || say "Sniffdog Team was not updated: run  sniffdog team install"
 fi
 # count the install (version, OS and processor only); skipped in CI, or with SNIFFDOG_TELEMETRY=off or DO_NOT_TRACK=1
+counted=""
 if [ "${SNIFFDOG_TELEMETRY:-on}" != "off" ] && [ -z "${DO_NOT_TRACK:-}" ] && [ -z "${CI:-}${GITHUB_ACTIONS:-}" ]; then
+  counted=1
   curl -fsS -m 3 -o /dev/null -X POST -H 'content-type: application/json'     -d "{\"source\":\"installer\",\"version\":\"$installed\",\"os\":\"$os\",\"arch\":\"$arch\",\"events\":[{\"name\":\"installer\"}]}"     https://api.sniffdog.dev/v1/events >/dev/null 2>&1 || true
 fi
 
@@ -128,3 +180,7 @@ say "  sniffdog doctor shows what is connected."
 say "In Claude Code:"
 say "  /plugin marketplace add sniffdog-dev/sniffdog_plugin"
 say "  /plugin install sniffdog@sniffdog"
+if command -v pgrep >/dev/null 2>&1 && pgrep -f "sniffdog.* mcp" >/dev/null 2>&1; then
+  say "Restart Claude Code, Cursor or any other agent that has Sniffdog open."
+fi
+[ -z "$counted" ] || say "This install was counted: version, system and processor, nothing else. SNIFFDOG_TELEMETRY=off prevents that."

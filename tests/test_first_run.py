@@ -55,8 +55,8 @@ def test_a_cluster_that_does_not_answer_is_not_met_with_a_recording(con, monkeyp
     for step in ("choose_cluster", "choose_model", "choose_metrics", "choose_team"):
         monkeypatch.setattr(connect_cli, step, lambda *a: "")
     monkeypatch.setattr(hello, "look", lambda con: None)
-    hello.run(read=lambda text: pytest.fail("nothing to ask"))
-    assert "69.5%" not in con.said()
+    hello.run(read=lambda text: "q")
+    assert "69.5%" not in con.said() and "try again" in con.said()
 
 
 def test_nobody_at_the_keyboard_is_told_how_instead_of_being_waited_for(con, monkeypatch):

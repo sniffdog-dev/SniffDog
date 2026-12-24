@@ -32,11 +32,6 @@ RAW = {
     "execute_argocd": ("argocd", ("command",)), "execute_istioctl": ("istioctl", ("command",)),
 }
 SHELLS = {"bash": ("command", "cmd", "script"), "shell": ("command", "cmd", "script")}  # only on a Kubernetes server
-OTHER_CLI_WRITES = {
-    "argocd": {"sync", "delete", "create", "set", "unset", "rollback", "patch", "patch-resource", "delete-resource",
-               "terminate-op", "add", "rm", "edit", "run", "restart"},
-    "istioctl": {"install", "upgrade", "uninstall", "apply", "delete", "set", "remove"},
-}
 
 # tools that always change the cluster: what they do, in kubectl's word
 WRITES = {
@@ -78,6 +73,7 @@ NO_TIMER = {"sync_application", "create_application", "update_application", "del
 PASS = {"pods_exec", "exec_in_pod", "kubernetes_exec", "k8s_exec_command", "port_forward", "stop_port_forward",
         "cleanup", "set_kubeconfig_context", "kubectl_context", "kubectl_reconnect", "ping"}
 
+ABOUT_IT = {"report", "reports", "diagram", "summary", "ticket", "issue", "comment"}  # made about a cluster, not in it
 TOOL_WORDS = {"kubectl", "k8s", "kubernetes", "kube", "helm", "argocd", "flux", "pod", "pods", "deployment",
               "deployments", "namespace", "namespaces", "rollout", "manifest", "daemonset", "statefulset", "configmap",
               "hpa"}
@@ -208,18 +204,16 @@ def patch_proposal(kind, name, namespace, body) -> dict | None:
 
 def _raw(program: str, line: str) -> G.Hit | None:
     """A command line handed to a tool, judged like the same line in a shell."""
+    return G.classify(_whole(program, line))
+
+
+def _whole(program: str, line: str) -> str:
+    """The line with its program in front: such a tool takes ``get pods`` as well as ``kubectl get pods``."""
     line = line.strip()
-    if not line:
-        return None
-    tokens = G._tokens(line)
-    if program and (not tokens or G._program(tokens[0]) not in ({program} | (G.KUBE if program == "kubectl" else set()))):
-        line = f"{program} {line}"
-    if program in OTHER_CLI_WRITES:
-        words = [t for t in G._tokens(line)[1:] if not t.startswith("-")][:3]
-        if set(words) & OTHER_CLI_WRITES[program] and not G._dry_run(G._tokens(line)):
-            return G.Hit(line, timer=False)
-        return None
-    return G.classify(line)
+    words = G._words(line)
+    if program and words and G._program(words[0]) not in {program} | (G.KUBE if program == "kubectl" else set()):
+        return f"{program} {line}"
+    return line
 
 
 def _generic(args: dict) -> G.Hit | None:
@@ -227,7 +221,7 @@ def _generic(args: dict) -> G.Hit | None:
     tokens = ["kubectl"]
     for key in ("command", "subCommand", "resourceType", "name"):
         if isinstance(args.get(key), str) and args[key]:
-            tokens += G._tokens(args[key])
+            tokens += G._words(args[key])
     if isinstance(args.get("namespace"), str) and args["namespace"]:
         tokens += ["-n", args["namespace"]]
     extra = args.get("args")
@@ -240,7 +234,7 @@ def _generic(args: dict) -> G.Hit | None:
             tokens.append(flag if v is True else f"{flag}={v}")
     elif isinstance(flags, list):
         tokens += [str(f) for f in flags]
-    return G._classify_segment(tokens)
+    return G.classify_words(tokens)
 
 
 def _verb(tool: str, low: str, server: str, args: dict) -> str | None:
@@ -265,7 +259,7 @@ def _verb(tool: str, low: str, server: str, args: dict) -> str | None:
     if low in WRITES_ON_KUBE_SERVER:
         return WRITES_ON_KUBE_SERVER[low] if on_kube else None
     words = words_of(tool)
-    if not (on_kube or TOOL_WORDS & set(words)) or {"context", "kubeconfig"} & set(words):
+    if not (on_kube or TOOL_WORDS & set(words)) or ({"context", "kubeconfig"} | ABOUT_IT) & set(words):
         return None
     for w in words:  # the first word that says what it does decides: `get_resource_actions` reads
         if w in READ_VERBS:
@@ -290,6 +284,7 @@ def classify(tool_name: str, tool_input: dict | None) -> G.Hit | None:
             and G._live_sandbox("sbx-" + context.removeprefix("sniffdog-sandbox-")):
         return None  # the agent's own walled sandbox: only the virtual cluster changes
 
+    named = context if isinstance(context, str) and context else None
     hit: G.Hit | None = None
     if low in RAW or (low in SHELLS and kube_server(server)):
         program, where = RAW[low] if low in RAW else ("", SHELLS[low])
@@ -299,7 +294,9 @@ def classify(tool_name: str, tool_input: dict | None) -> G.Hit | None:
         hit = _generic(args)
     if hit is not None or low in RAW or low in SHELLS or low == "kubectl_generic":
         if hit is not None:
-            hit.tool, hit.namespace = f"{server}: {tool}", G._namespace_of(hit.segment)
+            hit.tool = f"{server}: {tool}"
+            for h in (hit, *hit.also):
+                h.context = h.context or named  # a server has a kubeconfig of its own: without a name nobody knows where it goes
         return hit
 
     verb = _verb(tool, low, server, args)
@@ -315,10 +312,12 @@ def classify(tool_name: str, tool_input: dict | None) -> G.Hit | None:
     target = "/".join(str(x) for x in (kind, name) if isinstance(x, str) and x)
     where = "" if not isinstance(namespace, str) else f" -n {namespace}"
     hit = G.Hit(f"{tool} {target}{where}".replace("  ", " ").strip(), tool=f"{server}: {tool}")
-    hit.namespace = namespace
+    hit.namespace, hit.context = namespace, named
     hit.timer = not (low in NO_TIMER or low in WRITES_ON_KUBE_SERVER and "resource" not in low
                      or (isinstance(kind, str) and kind.lower() in G.PODS | {"node", "nodes", "namespace", "namespaces"}))
-    if verb == "patch":
+    if G.PERSONAL_NOTE in json.dumps(args, default=str):
+        hit.kind = "approval"
+    elif verb == "patch":
         hit.proposal = patch_proposal(kind, name, namespace, body)
     return hit
 
@@ -336,8 +335,7 @@ def read_target(tool_name: str, tool_input: dict | None) -> tuple[str | None, st
         line = next((ln for ln in (_line(args.get(k)) for k in where) if ln), None)
         if not line or program != "kubectl":
             return None
-        tokens = G._tokens(line)
-        return G.read_target(line if tokens and G._program(tokens[0]) in G.KUBE else f"kubectl {line}")
+        return G.read_target(_whole(program, line))
     if not (kube_server(server) or TOOL_WORDS & set(words_of(tool))):
         return None
     name, kind = _first(args, NAME_ARGS), _first(args, KIND_ARGS)

@@ -12,7 +12,10 @@ $ARGUMENTS
 
 1. Call `what_died` (add the namespace if you were given one). It already has the cause, what changed before it, the
    last log line and whether it happened before. Nothing died? Say so, then look at `heading_for_trouble`.
-2. Call `what_changed` for the hours before the first failure. A change shortly before it is the first suspect.
+   Pods that stay Pending, names that don't resolve, traffic that doesn't arrive, or several workloads failing at once:
+   call `check_cluster` too. What it lists as `not_checked` is not fine, only unknown.
+2. Call `what_changed` for the hours before the first failure. A change shortly before it is the first suspect. Was it a
+   rollout? `was_it_me` answers that from the metrics.
 3. For the workload that matters most, call `check_workload`: settings, metrics now and an hour ago, and what was
    already tried on it.
 4. Only if the cause is still open, read logs, events and the previous container's output with `kubectl`, or hand that
@@ -22,7 +25,7 @@ Then tell the person:
 - **What is wrong**, in one sentence, worst first.
 - **Why you think so**: the evidence, quoted (a log line, a number, a change and its time).
 - **What you are not sure of**, and what would settle it.
-- **What to do next.** If it is a change to a Deployment's image, env or resources, offer `/sniffdog:prove-fix`.
+- **What to do next.** If a change to the workload or a rollback would fix it, offer `/sniffdog:prove-fix`.
 
 A cause you could not back with evidence is a guess: call it one. If a tool says there is no cluster or no metrics, pass
 on its sentence; it says what to fix.

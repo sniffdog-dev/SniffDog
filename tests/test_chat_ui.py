@@ -207,7 +207,7 @@ def test_the_chat_loop_handles_slash_commands_and_exits_cleanly(tmp_path, monkey
     monkeypatch.setenv("SNIFFDOG_AGENT_MODEL", "ollama:test")  # a local model: no key needed
     from types import SimpleNamespace
 
-    monkeypatch.setattr(agent, "model_chain", lambda spec=None: SimpleNamespace(
+    monkeypatch.setattr(agent, "model_chain", lambda spec=None, **kw: SimpleNamespace(
         primary=object(), primary_spec="groq:x", fallbacks=[], skipped=[], specs=["groq:x"]))
     monkeypatch.setattr(agent, "build_agent", lambda *a, **k: object())
     mem = FixMemory(db)
@@ -238,6 +238,31 @@ def test_canary_phases_print_live_in_the_chat():
     ui.canary_event({"type": "not_a_phase", "content": "ignored"})
     out = buf.getvalue()
     assert "canary arms created" in out and "judged" in out and "ignored" not in out
+
+
+def test_a_shipped_fix_is_live_and_watched_not_still_being_applied():
+    ui, console = ui_and_console()
+    ui.turn_started()
+    ui._changing = "ship_change"
+    assert ui.activity() == "applying it"
+    ui.canary_event({"type": "watching", "content": "it runs with the change; watched for 10 minutes"})
+    assert ui.activity() == "it is live; watching whether it holds" and "watched for 10 minutes" in console.export_text()
+    ui.canary_event({"type": "rollback", "content": "put back", "metadata": {"ok": True}})
+    assert ui.activity() == "applying it"
+
+
+def test_the_clock_of_a_change_goes_on_while_it_is_watched(monkeypatch):
+    """The verdict comes ten minutes after "live": it said "0s"."""
+    from sniffdog import ui as module
+
+    ui, console = ui_and_console()
+    ui.turn_started()
+    ui._changing, at = "ship_change", [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: at[0])
+    ui.canary_event({"type": "watching", "content": "it runs with the change"})
+    at[0] += 605
+    ui.canary_event({"type": "verdict", "content": "confirmed"})
+    assert "605s" in console.export_text()
 
 
 def test_a_describe_result_is_summarized_by_its_first_finding():
@@ -326,7 +351,7 @@ def test_without_a_person_at_the_keyboard_a_missing_model_is_an_error_that_says_
     monkeypatch.setattr(b, "HOME", tmp_path / "home")
     for name in ("SNIFFDOG_AGENT_MODEL", *(p.env for p in llm.PROVIDERS.values())):
         monkeypatch.delenv(name, raising=False)
-    r = CliRunner().invoke(cli.app, [], input="")
+    r = CliRunner().invoke(cli.app, ["chat"], input="")
     assert r.exit_code == 1 and "sniffdog setup" in r.output and "Traceback" not in r.output
 
 

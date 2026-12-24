@@ -16,7 +16,7 @@ of a command to remember:
 
 Long or interactive work (the chat, a canary, `try`, `tune`) runs in the plain terminal exactly as the commands
 do, and the screen comes back when it is done. `sniffdog chat` still opens the chat directly;
-SNIFFDOG_HOME_SCREEN=off (or a pipe) keeps a bare `sniffdog` opening the chat.
+SNIFFDOG_HOME_SCREEN=off keeps a bare `sniffdog` opening the chat. In a pipe it prints its look at the cluster and ends.
 """
 
 from __future__ import annotations
@@ -93,17 +93,18 @@ def cli_args(command: str) -> list[str]:
 
 # ── dialogs ──────────────────────────────────────────────────────────────────
 
-def approval_words(f: dict, contract: dict) -> tuple[str, str, str]:
-    """(title, body, button) of the question before a planned fix is run from the fix list."""
+def approval_words(f: dict, contract: dict, now: list[str] | None = None) -> tuple[str, str, str]:
+    """(title, body, button) of the question before a planned fix is run from the fix list. ``now``: what it changes in
+    production, read from the cluster for this very fix."""
     from backend.harness.wording import change_lines
 
     from .guard_context import _NOT_ON_A_COPY
 
     direct = any(a.get("kind") in _NOT_ON_A_COPY for a in contract.get("actions") or [])
-    how = ("This can't be tested on a copy: it changes the deployment itself now, and is undone if it does not help."
-           if direct else "The test starts at once and you watch it here.")
+    how = ["This can't be tested on a copy: it changes the deployment itself now, and is undone if it does not help."
+           ] if direct else now or ["The test starts at once and you watch it here."]
     body = "\n".join([f"{f.get('fix_class') or ''} on {f.get('workload') or '-'}", f.get("hypothesis") or "",
-                      *change_lines(contract), "", how])
+                      *change_lines(contract), "", *how])
     return f"Approve {f['id']}?", body, "Apply it" if direct else "Approve and test"
 
 
@@ -1124,16 +1125,24 @@ class Home(App[None]):
         if self._tab() == "fixes":
             _, f = self._selected("fixes-table")
             if f and f["status"] in ("proposed", "awaiting_approval"):
-                def go(ok: bool | None) -> None:
-                    if ok:
-                        self.run_cli("review", f["id"], "--approve", "--yes")
-                try:  # --yes skips the command's own question, so this one has to say everything it would
-                    contract = self.backend.fix(f["id"])["contract"]
-                except Exception as exc:  # noqa: BLE001 - nothing is approved that can't be shown
-                    self.notify(f"could not read {f['id']}: {exc}", severity="error")
-                    return
-                title, body, ok_label = approval_words(f, contract)
-                self.push_screen(Confirm(title, Text(body), ok_label), go)
+                self.ask_to_approve(f)
+
+    @work(thread=True, exclusive=True, group="approve", exit_on_error=False)
+    def ask_to_approve(self, f: dict) -> None:
+        """--yes skips the command's own question, so this one has to say everything it would."""
+        from .backends import in_the_cluster
+
+        def go(ok: bool | None) -> None:
+            if ok:
+                self.run_cli("review", f["id"], "--approve", "--yes")
+
+        try:
+            contract = self.backend.fix(f["id"])["contract"]
+        except Exception as exc:  # noqa: BLE001 - nothing is approved that can't be shown
+            self.call_from_thread(self.notify, f"could not read {f['id']}: {exc}", severity="error")
+            return
+        title, body, ok_label = approval_words(f, contract, in_the_cluster(self.backend, f["id"]))
+        self.call_from_thread(self.push_screen, Confirm(title, Text(body), ok_label), go)
 
     def action_ask(self) -> None:
         about = ""
@@ -1349,8 +1358,8 @@ class Home(App[None]):
             items.append((f"Open fix {f['id']}", f"{f.get('fix_class') or ''} on {f.get('workload') or '-'} "
                                                 f"({f['status']})", partial(self.run_cli, "fix", f["id"])))
             if f["status"] in ("proposed", "awaiting_approval"):
-                items.append((f"Approve fix {f['id']}", "the test runs on a copy first",
-                              partial(self.run_cli, "review", f["id"], "--approve", "--yes")))
+                items.append((f"Approve fix {f['id']}", "start its test; it says first what that changes",
+                              partial(self.ask_to_approve, f)))
             items.append((f"Receipt for {f['id']}", "the fix receipt (Markdown)", partial(self.run_cli, "report",
                                                                                           f["id"])))
         team = (self.me or {}).get("mode") == "team"

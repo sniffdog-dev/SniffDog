@@ -1,5 +1,7 @@
 """One thinking and effort choice for the whole model chain, mapped to what each provider and model accepts."""
 
+import pytest
+
 from sniffdog.llm import LLMConfig
 from sniffdog.thinking import choice, plan
 
@@ -48,7 +50,7 @@ def test_adaptive_survives_a_rewritten_history_where_the_model_supports_it():
 
 
 def test_an_unknown_model_gets_no_thinking_parameters_and_says_so():
-    p = plan("anthropic:claude-something-9", "adaptive", "max")
+    p = plan("anthropic:claude-something", "adaptive", "max")
     assert p.kwargs == {} and "unknown" in p.says
     assert plan("local:bloodhound", "adaptive", "high").kwargs == {}
 
@@ -194,3 +196,31 @@ def test_model_table_details_from_review():
     p = plan("google:gemini-2.5-pro", "off", "default")  # 2.5 Pro can't turn thinking off
     assert p.kwargs == {"reasoning_effort": "low"} and "can't turn thinking off" in p.says
     assert plan("google:gemini-2.5-flash", "off", "default").kwargs == {"reasoning_effort": "none"}
+
+
+# ── each version by its own rules ────────────────────────────────────────────
+
+@pytest.mark.parametrize("name", ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-7", "claude-sonnet-6", "claude-haiku-6-1"])
+@pytest.mark.parametrize("thinking", ["default", "off", "between", "adaptive"])
+def test_the_newest_claude_is_never_told_to_stop_thinking(name, thinking):
+    """Opus 5.6 was taken for Opus 5 because its name begins like it, and refused every question."""
+    p = plan(f"anthropic:{name}", thinking, "default")
+    assert p.kwargs["thinking"] == {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
+    assert p.kwargs["betas"] == ["thinking-binding-controls-2026-08-01"] and p.kwargs["max_tokens"] >= 16000
+    assert ("newer than this Sniffdog" in p.says) == (name not in ("claude-opus-5-6", "claude-sonnet-5-6"))
+
+
+def test_a_dated_name_is_the_model_and_an_old_one_is_left_alone():
+    assert plan("anthropic:claude-haiku-4-5-20251001", "off", "default").kwargs["thinking"] == {"type": "disabled"}
+    assert plan("anthropic:claude-opus-5", "off", "default").kwargs["thinking"] == {"type": "disabled"}
+    for old in ("claude-3-7-sonnet-20250219", "claude-opus-4-1", "claude-instant"):
+        assert plan(f"anthropic:{old}", "off", "default").kwargs == {}
+
+
+def test_the_library_accepts_what_is_sent_to_the_newest_claude(monkeypatch):
+    from sniffdog import llm
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "pretend")
+    for name in ("claude-opus-5-6", "claude-sonnet-5-6"):
+        body = llm.build_model(f"anthropic:{name}")._get_request_payload([("human", "why?")])
+        assert body["model"] == name and body["thinking"]["type"] == "adaptive" and not {"temperature", "top_p", "top_k"} & set(body)

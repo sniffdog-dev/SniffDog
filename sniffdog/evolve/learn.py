@@ -13,13 +13,17 @@ session never waits. One run:
    home screen say what Sniffdog learned and from which incident. It can be undone like any change.
 
 It spends within the person's budget: at most `DAILY_SHARE` of `budget_usd` a day (a quarter dollar when no
-budget is set), counted across runs. SNIFFDOG_LEARN=off turns all of it off, recording included.
+budget is set), counted across runs and before every single call, with the price of the dearest model for one whose
+price nobody knows. Where that isn't enough for one lesson, it isn't tried again until there is more. A model on this
+machine costs nothing but keeps it busy for hours: there it waits until a person switches it on. SNIFFDOG_LEARN=off
+turns all of it off, recording included.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -41,6 +45,15 @@ def enabled() -> bool:
     return settings.on("learn")
 
 
+def may(spec: str) -> bool:
+    """Whether a lesson with this model can be worked out today, as far as anybody knows beforehand."""
+    from .. import settings
+
+    if spec.startswith("local:"):
+        return settings.chosen("learn")
+    return allowance() > max(0.0, _short().get(spec, 0.0))
+
+
 # ── starting it ──────────────────────────────────────────────────────────────
 
 def kick(case: C.Case) -> bool:
@@ -48,7 +61,7 @@ def kick(case: C.Case) -> bool:
     started one (it never starts a second while one runs)."""
     if not enabled() or not case.went_wrong() or os.getenv("SNIFFDOG_LEARN_BACKGROUND", "on").lower() == "off":
         return False
-    if _locked() or allowance() <= 0:
+    if _locked() or not may(case.model):
         return False
     log = config.ROOT / "learn.log"
     config.ROOT.mkdir(parents=True, exist_ok=True)
@@ -106,6 +119,29 @@ def allowance() -> float:
     return max(0.0, daily_cap() - spent_today())
 
 
+def _short_file() -> Path:
+    return config.ROOT / "short.json"
+
+
+def _short() -> dict:
+    """For each model the most money that was not enough for one lesson."""
+    try:
+        d = json.loads(_short_file().read_text(encoding="utf-8"))
+        return {str(k): float(v) for k, v in d.items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _meter(specs: list[str], left: float):
+    """Counts every call of one lesson, and stops it when the day's money is spent."""
+    from ..cost import Price
+    from ..llm import make_meter
+
+    meter = make_meter()
+    meter.budget_usd, meter.chain, meter.unknown = left, [s for s in dict.fromkeys(specs) if s], Price(10.0, 50.0)
+    return meter
+
+
 # ── one run ──────────────────────────────────────────────────────────────────
 
 def _lock_path() -> Path:
@@ -161,9 +197,8 @@ def run() -> list[dict]:
     out = []
     try:
         for case in candidates()[:MAX_PER_RUN]:
-            if allowance() <= 0:
-                break
-            out.append(learn_from(case))
+            if may(case.model):
+                out.append(learn_from(case))
     finally:
         _lock_path().unlink(missing_ok=True)
     return out
@@ -171,30 +206,31 @@ def run() -> list[dict]:
 
 def learn_from(case: C.Case, *, model=None, improver=None) -> dict:
     """One step of the method on one case, the checks, and adoption when it earns it."""
-    from ..cost import CostMeter
     from . import library as LIB
     from . import schedule as SCHED
     from . import tree as T
     from .adapter import SniffdogAdapter
     from .proposer import Proposer
 
-    meter = CostMeter()
-    model = model if model is not None else _model(case.model)
-    improver = improver if improver is not None else _model(config.IMPROVER_MODEL or case.model)
+    left = allowance()
+    spec, model = (case.model, model) if model is not None else _model(case.model)
+    other, improver = (spec, improver) if improver is not None else _model(config.IMPROVER_MODEL) if config.IMPROVER_MODEL else (spec, model)
+    meter = _meter([spec, other], left)
     regression = _regression_set(case)
     adapter = SniffdogAdapter([case, *regression], model=model, improver=improver, meter=meter)
     prop = Proposer(adapter.spec.channels["proposer"], audit_dir=config.ROOT / "audit", model=improver, meter=meter)
     lib = LIB.Library(root=config.ROOT / "library" / "agg", domain=case.domain, surface=H.SURFACE)
     report = {"case": case.id, "domain": case.domain, "why": case.went_wrong(), "adopted": 0}
+    work = SCHED.Namespace("sd", "sd", "agg", 1, None, "").task_dir(config.ROOT / "runs", case.id)
     try:
         res = SCHED.run_task(case.id, 1, adapter=adapter, prop=prop, runs_root=config.ROOT / "runs",
                              modes=("agg",), libraries={"agg": lib})
+        meter.check()  # where the money ended on the way, what came out means nothing
         sel = res.selections.get("agg") or {}
         report["selection"] = {k: sel.get(k) for k in ("ok", "chosen_label", "chosen_is_base", "why", "error")}
         if not sel.get("ok") or sel.get("chosen_is_base") or sel.get("chosen_tree_is_base"):
             _note_tried(case.id, "the current harness was already the best answer")
             return report
-        work = SCHED.Namespace("sd", "sd", "agg", 1, None, "").task_dir(config.ROOT / "runs", case.id)
         candidate = T.read_tree(H.SURFACE, work / "harnesses" / sel["chosen_label"])
         problems = H.problems(candidate)
         if problems:
@@ -213,6 +249,14 @@ def learn_from(case: C.Case, *, model=None, improver=None) -> dict:
         _journal(case, n, lesson)
         _note_tried(case.id, f"adopted as version {n}")
         report["adopted"] = n
+        return report
+    except Exception:
+        if not meter.over():
+            raise
+        shutil.rmtree(work, ignore_errors=True)  # half of a step; the replays that were finished are used again
+        _short_file().write_text(json.dumps({**_short(), case.model: left}), encoding="utf-8")
+        _note_tried(case.id, f"${left:.2f} was not enough for a lesson with {case.model}: raise the budget (sniffdog setup --budget)")
+        report["short"] = left
         return report
     finally:
         report["usd"] = round(meter.usd, 6)
@@ -260,13 +304,15 @@ def _lesson(sel: dict) -> str:
     return str(exp.get("lesson") or exp.get("cue") or sel.get("why") or "a better way to investigate this").strip()
 
 
-def _model(spec: str):
-    from ..agent import make_model
+def _model(spec: str) -> tuple[str, object]:
+    """The model to learn with, and which one it is: the case's, or the first of the chain as it is now."""
+    from ..agent import model_chain
 
     try:
-        return make_model(spec or None)
-    except Exception:  # noqa: BLE001 - the model of an old case may be gone: use the chain as it is now
-        return make_model(None)
+        chain = model_chain(spec or None)
+    except Exception:  # noqa: BLE001 - the model of an old case may be gone
+        chain = model_chain(None)
+    return chain.primary_spec, chain.primary
 
 
 def _journal(case: C.Case, version: int, lesson: str) -> None:

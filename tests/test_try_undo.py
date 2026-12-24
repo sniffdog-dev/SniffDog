@@ -101,3 +101,26 @@ def test_try_undo_leaves_a_configmap_edited_since(monkeypatch):
     monkeypatch.setattr(U, "_send", lambda *a, **k: sent.append(a))
     ok, said = U.undo_change(U.Clients(apps=None, core=None), "shop", change)
     assert not ok and "changed again" in said and not sent, said
+
+
+def test_a_change_of_a_teammate_is_not_undone_from_a_kept_copy_without_the_add_on(monkeypatch):
+    """An undo writes what a record says. One that came over the team is shown to a person first, and only the add-on does that."""
+    from sniffdog import addons, try_cli
+
+    monkeypatch.setattr(addons, "team", lambda: None)
+    record = {"id": "ch_abcdef", "namespace": "shop", "proof": "", "changes": []}
+    ok, (why,) = try_cli.undo_all(record, [], None, force=True)
+    assert not ok and "made on a teammate's machine: undo it there" in why and "sniffdog team install" in why
+
+
+def test_the_help_of_undo_says_once_what_happens_without_an_id(monkeypatch):
+    from typer.testing import CliRunner
+
+    from sniffdog import cli, try_cli
+
+    def said():
+        return " ".join(CliRunner().invoke(cli.app, ["try", "undo", "--help"]).output.split())
+
+    assert "Left out, ID is your change on a timer" in said()
+    monkeypatch.setattr(try_cli.undo_cmd, "__doc__", "Undo a change.\n\nLeft out, ID offers everything.")
+    assert said().count("Left out") == 1 and "offers everything" in said()

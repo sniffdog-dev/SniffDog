@@ -1,6 +1,7 @@
 // A page's own HTML as Markdown, for AI agents that ask for it. It is made from the finished page, so the two always say the same.
 const VOID = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'wbr', 'path', 'circle', 'rect', 'line']);
 const SKIP = new Set(['script', 'style', 'svg', 'canvas', 'button', 'noscript', 'template', 'picture', 'video', 'input', 'select', 'form']);
+const HEADING = /\banchor\b/; // a heading that links to itself: the address says nothing new
 const BLOCK = new Set(['p', 'div', 'section', 'article', 'header', 'footer', 'main', 'aside', 'figure', 'figcaption', 'ul', 'ol', 'dl', 'dt', 'dd', 'table', 'pre', 'blockquote', 'details', 'summary', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li', 'fieldset', 'legend', 'nav']);
 const NAMED = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
 const plain = (s) => s.replace(/&(#x?[0-9a-f]+|\w+);/gi, (all, e) => e[0] === '#'
@@ -31,7 +32,7 @@ const text = (n) => typeof n === 'string' ? n : n.tag === 'br' ? '\n' : n.kids.m
 const squeeze = (s) => s.replace(/[ \t\n]+/g, ' ');
 
 export function markdown(html, { site, path = '/' }) {
-  const link = (href) => href.startsWith('#') ? href : new URL(href, site + path).href;
+  const link = (href) => new URL(href, site + path).href;
   const hidden = (n) => SKIP.has(n.tag) || (n.attrs['aria-hidden'] === 'true' && n.tag !== 'pre') || 'data-human' in n.attrs
     || (n.tag === 'nav' && !/\bnext\b/.test(n.attrs.class ?? '')); // the way around the site, not the page; "next" lists pages worth reading
 
@@ -48,7 +49,7 @@ export function markdown(html, { site, path = '/' }) {
     if (n.tag === 'br') return '\n';
     if (n.tag === 'code' || n.tag === 'kbd') { const t = squeeze(text(n)).trim(); return t ? '`' + t + '`' : ''; }
     const inside = join(n.kids);
-    if (n.tag === 'a') { const t = inside.trim(); return !t ? '' : n.attrs.href?.startsWith('#') || !n.attrs.href ? inside : `[${t}](${link(n.attrs.href)})`; }
+    if (n.tag === 'a') { const t = inside.trim(); return !t ? '' : !n.attrs.href || (n.attrs.href.startsWith('#') && HEADING.test(n.attrs.class ?? '')) ? inside : `[${t}](${link(n.attrs.href)})`; }
     if (n.tag === 'strong' || n.tag === 'b') return inside.trim() ? `**${inside.trim()}**` + (/\s$/.test(inside) ? ' ' : '') : '';
     return BLOCK.has(n.tag) ? ` ${inside} ` : inside;
   }
@@ -78,7 +79,7 @@ export function markdown(html, { site, path = '/' }) {
       } else if (k.tag === 'ul' || k.tag === 'ol') {
         const items = k.kids.filter((x) => x.tag === 'li' && !hidden(x)).map((li, i) => {
           const body = blocks(li, depth + 1).map((b) => b.replace(/^#+ (.*)$/, '**$1**')).join('\n\n');
-          return body && (k.tag === 'ol' ? `${i + 1}. ` : '- ') + body.replace(/\n(?=[^\n])/g, k.tag === 'ol' ? '\n   ' : '\n  ');
+          return body && (k.tag === 'ol' ? `${(Number(k.attrs.start) || 1) + i}. ` : '- ') + body.replace(/\n(?=[^\n])/g, k.tag === 'ol' ? '\n   ' : '\n  ');
         }).filter(Boolean);
         if (items.length) out.push(items.join(items.some((x) => x.includes('\n\n')) ? '\n\n' : '\n'));
       } else if (k.tag === 'table') {

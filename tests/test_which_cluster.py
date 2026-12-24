@@ -12,7 +12,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from backend.harness import kube
+from backend.harness import kube, programs
 from sniffdog import connect, connect_cli, tui
 
 ROOT = Path(connect.__file__).resolve().parents[1]  # the Sniffdog being tested, for the child processes too
@@ -141,11 +141,11 @@ def test_the_picker_goes_through_the_same_door(machine, monkeypatch):
 def test_a_cluster_added_by_a_cloud_cli_is_the_one_used(machine, monkeypatch):
     connect.choose("c", machine.other)
 
-    def cloud(cmd, **k):  # writes to the kubeconfig in use and makes the new cluster its current context
+    def cloud(cmd, timeout):  # writes to the kubeconfig in use and makes the new cluster its current context
         kubeconfig(Path(machine.other), "eks", b="other-b", c="other-c", eks="new-eks")
         return NS(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(connect_cli.subprocess, "run", cloud)
+    monkeypatch.setattr(programs, "run", cloud)
     monkeypatch.setattr(kube, "cluster_status", lambda *a, **k: kube.ClusterStatus(True, version="v1"))
     con = NS(print=lambda *a, **k: None)
     connect_cli._fetch_cloud(con, NS(command=["aws"], cloud="aws", name="eks"))
@@ -208,23 +208,22 @@ def test_an_approved_test_runs_on_the_cluster_the_server_works_with(machine, mon
 def test_a_cloud_cli_may_write_to_either_file(machine, monkeypatch, writes_to):
     connect.choose("c", machine.other)
 
-    def cloud(cmd, **k):
+    def cloud(cmd, timeout):
         if writes_to == "other":
             kubeconfig(Path(machine.other), "aks", b="other-b", c="other-c", aks="new-aks")
         else:
             kubeconfig(Path(machine.default), "aks", a="default-a", b="default-b", aks="new-aks")
         return NS(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(connect_cli.subprocess, "run", cloud)
+    monkeypatch.setattr(programs, "run", cloud)
     monkeypatch.setattr(kube, "cluster_status", lambda *a, **k: kube.ClusterStatus(True, version="v1"))
     connect_cli._fetch_cloud(NS(print=lambda *a, **k: None), NS(command=["az"], cloud="aks", name="aks"))
-    monkeypatch.setattr(connect_cli.subprocess, "run", subprocess.Popen)
     assert kube.api_client().configuration.host == "https://new-aks"
 
 
 def test_a_cloud_cli_that_changes_no_context_moves_nobody(machine, monkeypatch):
     connect.choose("c", machine.other)
-    monkeypatch.setattr(connect_cli.subprocess, "run", lambda *a, **k: NS(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(programs, "run", lambda *a, **k: NS(returncode=0, stdout="", stderr=""))
     said = connect_cli._fetch_cloud(NS(print=lambda *a, **k: None), NS(command=["az"], cloud="aks", name="aks"))
     assert "sniffdog connect" in said and kube.api_client().configuration.host == "https://other-c"
 

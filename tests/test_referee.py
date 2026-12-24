@@ -12,14 +12,14 @@ from backend.harness.contract import ContainerPatch, Evidence
 from backend.harness.referee import Claim, Locked, Referee, Refused, Submission, known_metrics
 from backend.harness.signature import IncidentSignature
 
-from .harness_helpers import RealishExecutor
+from .harness_helpers import PodReadings, RealishExecutor
 
 
 def run(coro):
     return asyncio.run(coro)
 
 
-class Metrics:
+class Metrics(PodReadings):
     def __init__(self, names=("error_rate", "p99_latency", "restart_count", "memory_usage")):
         self.names = list(names)
 
@@ -164,6 +164,32 @@ def test_promotion_applies_and_is_recorded_separately():
     assert row["status"] == "confirmed"  # the grade stays the canary verdict
 
 
+def test_a_promotion_that_was_held_back_can_be_tried_again():
+    from backend.harness.referee import NotPromotable
+
+    ref, ex, s = live_referee("real_fix")
+    sid = s["submission_id"]
+    run(ref.approve(sid, by="alice"))
+
+    class NotNow:
+        why = "the release freeze ends at noon"
+
+        async def before_apply(self, contract):
+            return self.why
+
+        async def after_verdict(self, contract, outcome, evidence, detail):
+            return None
+
+    hook = NotNow()
+    ref.harness.hooks.append(hook)
+    with pytest.raises(NotPromotable, match="the release freeze ends at noon"):
+        run(ref.promote(sid, approved_by="alice"))
+    assert ex.applied == [] and ref.store.get(sid)["promotion"] is None and ref.store.get(sid)["status"] == "confirmed"
+    hook.why = None
+    assert run(ref.promote(sid, approved_by="alice"))["promotion"] == "applied"
+    assert ref.store.get(sid)["promotion_contract_id"].endswith("-p2")
+
+
 def test_cannot_promote_an_unproven_fix():
     from backend.harness.referee import NotPromotable
 
@@ -172,6 +198,16 @@ def test_cannot_promote_an_unproven_fix():
     assert r["outcome"] == "aborted" and ex.applied == []
     with pytest.raises(NotPromotable):
         run(ref.promote(s["submission_id"], approved_by="alice"))
+
+
+def test_why_one_is_not_shipped_is_said_in_words():
+    ref, _, s = live_referee("real_fix")
+    sid = s["submission_id"]
+    assert ref.not_to_ship(sid) == f"{sid} is not proven (waiting for approval), and only a fix that a test has proven goes into production"
+    run(ref.approve(sid, by="alice"))
+    assert ref.not_to_ship(sid) == ""
+    run(ref.promote(sid, approved_by="alice"))
+    assert ref.not_to_ship(sid) == f"{sid} is in production already"
 
 
 def test_rejected_promotion_is_recorded():
@@ -221,11 +257,33 @@ def test_a_proven_verdict_leads_with_one_plain_sentence():
     r = run(ref.approve(s["submission_id"], by="alice"))
     v = r["verdict"]
     assert v["sentence"].startswith("Proven: memory use fell"), v["sentence"]
-    assert "against an unchanged copy" in v["sentence"] and v["sentence"].endswith("Your deployment is not changed yet.")
+    assert "against 3 unchanged copies" in v["sentence"] and v["sentence"].endswith("Your deployment is not changed yet.")
+    assert v["pods"] == [3, 3] and v["copies"]["share"] <= 0.4
     assert v["words"] == "proven" and v["outcome"] == "confirmed" and v["evidence"] == "causal"
     assert v["effect_pct"] > 30 and v["ci_pct"][0] > 0 and v["production_touched"] is False
     p = run(ref.promote(s["submission_id"], approved_by="alice"))
     assert p["verdict"]["production_touched"] is True and "Promoted to production" in p["verdict"]["sentence"]
+
+
+def test_a_side_read_only_as_a_whole_is_weak_proof():
+    """Without a reading per pod nobody knows how much the pods differ by themselves, so it is not called proven."""
+    from .test_causal_canary import ArmWorld
+
+    async def none(*_a, **_kw):
+        return {}
+
+    whole = type("Whole", (ArmWorld,), {"read_pods": none, "known_spread": none})
+    from . import test_causal_canary as canary
+
+    was, canary.ArmWorld = canary.ArmWorld, whole
+    try:
+        ref, _, s = live_referee("real_fix")
+    finally:
+        canary.ArmWorld = was
+    v = run(ref.approve(s["submission_id"], by="alice"))["verdict"]
+    assert v["words"] == "weak proof" and v["sentence"].startswith("Weak proof: memory use fell") and v["pods"] is None
+    assert "the pods of a typical service differ, not these" in v["sentence"] and s["copies"]["copies"] > 1
+    assert v["ci_pct"][0] > 0 and v["ci_pct"][1] - v["ci_pct"][0] > 30  # wide: it has to outweigh what is not known
 
 
 def test_a_harmful_fix_reads_made_things_worse():

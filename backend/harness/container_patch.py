@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 
+from .checks.nodes import quantity
 from .contract import ContainerPatch, SchedulingPatch
 
 
@@ -30,10 +31,14 @@ def apply_container_patch(pod_spec: dict, patch: ContainerPatch) -> dict:
         raise PatchError(f"no container '{patch.container}' in this workload; it has: {names}")
     if patch.image:
         target["image"] = patch.image
-    if patch.env:
-        env = [e for e in (target.get("env") or []) if e.get("name") not in patch.env]
-        env += [{"name": k, "value": v} for k, v in patch.env.items() if v is not None]
-        target["env"] = env
+    if patch.env:  # each in its place: a variable can only use those that come before it
+        env, new = [], {k: {"name": k, "value": v} for k, v in patch.env.items() if v is not None}
+        for e in target.get("env") or []:
+            if e.get("name") not in patch.env:
+                env.append(e)
+            elif e["name"] in new:
+                env.append(new.pop(e["name"]))
+        target["env"] = [*env, *new.values()]
     for section, values in patch.resources.items():
         if values:
             target.setdefault("resources", {}).setdefault(section, {}).update(values)
@@ -51,6 +56,16 @@ def apply_container_patch(pod_spec: dict, patch: ContainerPatch) -> dict:
         else:
             target[f"{name}Probe"] = probe.spec()
     return out
+
+
+def same_container(one: dict, other: dict) -> bool:
+    """Whether two versions of a container are the same to Kubernetes: 1024Mi is 1Gi, and the order of settings doesn't matter."""
+    def plain(c: dict) -> dict:
+        sizes = {part: {k: quantity(v) if quantity(v) is not None else v for k, v in (values or {}).items()}
+                 for part, values in (c.get("resources") or {}).items() if isinstance(values, dict)}
+        return {**{k: v for k, v in c.items() if v not in (None, [], {})}, "env": {e.get("name"): e for e in c.get("env") or []},
+                "resources": {part: values for part, values in sizes.items() if values}}
+    return plain(one) == plain(other)
 
 
 SCHEDULING_FIELDS = ("nodeSelector", "tolerations", "affinity")

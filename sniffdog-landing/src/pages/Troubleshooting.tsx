@@ -110,11 +110,12 @@ kubectl replace -f before.yaml`} />
         <p>
           With automated sync and self-heal on, Argo CD puts the cluster back to what Git says within seconds, including
           after your rollback. The lasting fix is to revert the commit in Git. If you must act on the cluster first, turn
-          self-heal off for that application, and turn it on again once Git is right:
+          automatic syncs off for that application, and on again once Git is right. Turning only self-heal off is not
+          enough: the next commit on the branch, for whatever application, puts your change back too.
         </p>
-        <Code label="Terminal" code={`argocd app set shop-app --self-heal=false
+        <Code label="Terminal" code={`argocd app set shop-app --sync-policy none
 # ... roll back, then fix Git ...
-argocd app set shop-app --self-heal`} />
+argocd app set shop-app --sync-policy automated --self-heal`} />
         <p>If another application or an ApplicationSet manages this one, it may put the setting back.</p>
       </section>
       <section>
@@ -241,7 +242,8 @@ kubectl patch serviceaccount default -n shop -p '{"imagePullSecrets":[{"name":"r
         <p>
           A node that already has the image can start the pod without the registry, unless the pull policy is{' '}
           <code>Always</code>. So a broken login or a deleted tag can stay hidden for weeks, until a pod lands on a new
-          node. Treat it as broken everywhere.
+          node. Treat it as broken everywhere. From Kubernetes 1.35 on, a node asks the registry again when a pod
+          does not bring the secret the image was pulled with, so a missing login shows up sooner.
         </p>
       </section>
       <section>

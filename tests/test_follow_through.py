@@ -47,6 +47,16 @@ def test_what_was_not_proven_is_never_pushed_towards_shipping(words):
     assert F.owed([HumanMessage("x"), proposed(), HumanMessage("test it"), after_test(words), HumanMessage("ship it")]) is None
 
 
+def test_an_improvement_on_some_of_its_pods_waits_for_the_others():
+    def tried(on_part):
+        return ToolMessage(json.dumps({"submission_id": "sub_1", "verdict": {"words": "improved", "on_part": on_part}}, indent=1),
+                           name="test_change", tool_call_id="t")
+
+    talk = [HumanMessage("why?"), proposed(), HumanMessage("test it")]
+    assert F.owed([*talk, tried(True), HumanMessage("ship it")]) == ("ship_change", "sub_1")
+    assert F.owed([*talk, tried(False), HumanMessage("ship it")]) is None  # all of it has the change already
+
+
 def test_nothing_is_owed_when_nothing_waits():
     assert F.owed([HumanMessage("yes, test it")]) is None
     assert F.owed([HumanMessage("x"), proposed(status="blocked"), HumanMessage("test it")]) is None

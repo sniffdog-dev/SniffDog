@@ -139,8 +139,16 @@ def test_connecting_an_agent_prints_setup_for_claude_code_and_for_any_other_mcp_
     assert r.exit_code == 0, r.output
     assert "/plugin install sniffdog@sniffdog" in r.output
     assert "claude mcp add sniffdog -- sniffdog mcp --agent bits" in r.output
-    config = next(line.strip() for line in r.output.splitlines() if line.strip().startswith('{"mcpServers"'))
-    assert json.loads(config) == {"mcpServers": {"sniffdog": {"command": "sniffdog", "args": ["mcp", "--agent", "bits"]}}}
+    config = r.output[r.output.index('{\n    "mcpServers"'):]
+    config = json.JSONDecoder().raw_decode(config)[0]["mcpServers"]["sniffdog"]
+    assert config["command"].lower().endswith(("sniffdog", "sniffdog.exe")) and config["args"] == ["mcp", "--agent", "bits"]
+
+
+def test_connecting_again_prints_the_setup_again(workspace):
+    """Whoever lost the text runs the command again; and with the plugin, "claude" is connected before anybody typed this."""
+    for name in ("bits", "bits", "Bits Agent", "bits-agent"):
+        r = cli("connect", name)
+        assert r.exit_code == 0 and "sniffdog mcp --agent bits" in r.output, r.output
 
 
 def test_team_settings_without_the_addon_are_said_to_the_agent(workspace, monkeypatch):
@@ -226,3 +234,34 @@ def test_a_fix_that_cannot_be_promoted_is_not_asked_about(monkeypatch):
     fake = ProvenFix(outcome="refuted")
     r = promoting(monkeypatch, fake)
     assert r.exit_code == 0 and "Promote it?" not in r.output and fake.promoted == ["sub_1"], r.output
+
+
+def test_a_test_that_could_not_tell_names_the_command_that_settles_it(workspace, monkeypatch):
+    """"Test it again on 4 copies a side" did not say how: it took an environment variable, set before the fix was submitted."""
+    from backend.harness import Evidence, Outcome, local
+    from backend.harness.causal import Judgement, within_luck_words
+    from backend.harness.referee import RefereeStore
+
+    from .test_referee import Metrics
+
+    monkeypatch.setattr(local, "NoMetrics", Metrics)
+    backend = b.LocalBackend()
+    backend.ensure_agent("claude")
+    sub = backend.referee_submit(json.loads(fix_file(workspace).read_text()), "claude")
+    sid, plan = sub["submission_id"], sub["copies"]
+    with pytest.raises(b.CLIError, match="Only a test that could not tell"):
+        backend.referee_again(sid, 4)
+    said = within_luck_words("error_rate", Judgement("inconclusive", 5, effect=0.2, lower=-0.1, upper=0.4, pods=[2, 2], spread=0.3),
+                             {**plan, "running": 3})
+    backend.memory.record_outcome(sub["contract_id"], Outcome.INCONCLUSIVE, Evidence.CAUSAL, {"detail": f"causal canary: {said}"})
+    RefereeStore(backend.memory).update(sid, status="inconclusive")
+    ran = []
+    monkeypatch.setattr(b.LocalBackend, "referee_approve", lambda self, s, **kw: ran.append(s) or {})
+    shown = " ".join(cli("status", sid).output.split())
+    assert f"sniffdog referee approve {sid} --copies 4" in shown, shown
+    out = cli("approve", sid, "--copies", "4")
+    assert out.exit_code == 0, out.output
+    [again] = ran
+    assert again != sid and backend.referee_view(again)["copies"]["copies"] == 4 and "on 4 copies next to 4 unchanged" in " ".join(out.output.split())
+    assert backend.referee_contract(again)["actions"][0]["container_patch"] == backend.referee_contract(sid)["actions"][0]["container_patch"]
+    assert backend.harness().causal is None or backend.harness().causal.replicas != 4, "only this one test runs on more copies"

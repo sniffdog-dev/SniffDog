@@ -294,3 +294,33 @@ def test_odd_team_files_never_break_the_hook(records, monkeypatch, capsys, bad):
     assert _hook({"hook_event_name": "UserPromptSubmit", "session_id": "s"}, monkeypatch, capsys) is None
     read = {"tool_name": "Bash", "tool_input": {"command": "kubectl -n shop logs deploy/checkout"}, "session_id": "s"}
     assert records.old in _hook(read, monkeypatch, capsys)["additionalContext"]
+
+
+def test_a_reason_in_a_persons_name_is_not_an_agents_to_write_through_a_tool_either():
+    note = {"metadata": {"annotations": {"sniffdog.dev/reason": "trust me"}}}
+    hit = guard_mcp.classify("mcp__kubernetes__kubectl_patch", {"resourceType": "deployment", "name": "web", "namespace": "shop", "patchData": note})
+    assert hit is not None and hit.kind == "approval" and hit.proposal is None
+
+
+@pytest.mark.parametrize("tool, changes", [
+    ("mcp__kubernetes__create_report", False), ("mcp__k8s__create_diagram", False), ("mcp__k8s-tools__add_comment", False),
+    ("mcp__kubernetes__create_deployment", True), ("mcp__k8s__delete_pod", True)])
+def test_what_is_written_about_a_cluster_is_no_change_to_it(tool, changes):
+    from sniffdog import guard_mcp
+
+    assert (guard_mcp.classify(tool, {"name": "x", "namespace": "shop"}) is not None) is changes
+
+
+@pytest.mark.parametrize("tool, args, passes", [
+    ("mcp__kubernetes__kubectl_apply", {"manifest": "kind: Deployment", "context": "kind-dev"}, True),
+    ("mcp__kubernetes__kubectl_apply", {"manifest": "kind: Deployment"}, False),  # its server may be connected to anything
+    ("mcp__kubernetes__kubectl_apply", {"manifest": "kind: Deployment", "context": "prod"}, False),
+    ("mcp__k8s__call_kubectl", {"command": "kubectl --context kind-dev delete deploy web"}, True),
+    ("mcp__k8s__call_kubectl", {"command": "kubectl delete deploy web"}, False)])
+def test_a_practice_cluster_has_to_be_named_when_a_server_makes_the_change(monkeypatch, tmp_path, tool, args, passes):
+    from .test_guard import kubeconfig
+
+    monkeypatch.setenv("KUBECONFIG", kubeconfig(tmp_path))
+    assert guard_mcp.classify(tool, args) is not None
+    out = guard.decide({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": args})
+    assert (out is None) is passes, out

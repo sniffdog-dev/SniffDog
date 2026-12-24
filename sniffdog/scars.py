@@ -19,6 +19,7 @@ import os
 import re
 
 from . import guard_context as C
+from . import names
 
 CONFIG_FILES = (".yaml", ".yml", ".json", ".tf", ".hcl", ".env", ".toml", ".properties", ".ini", ".conf", ".tpl", ".cue",
                 ".jsonnet", ".libsonnet", ".tfvars")
@@ -45,7 +46,8 @@ def scars(limit: int = 400) -> list[dict]:
             p = a.get("container_patch") or {}
             base = {"id": subs.get(row["id"]) or row["id"], "when": row["finished_at"] or row["proposed_at"],
                     "by": C._whose(att, None), "namespace": a.get("namespace"), "deployment": a.get("target"),
-                    "container": p.get("container"), "why": str(att["detail"].get("detail") or "")}
+                    "container": p.get("container"), "why": str(att["detail"].get("detail") or ""),
+                    "on_part": bool(att["detail"].get("part")), "on_copy": row["evidence"] == "causal"}
             if p.get("image"):
                 items.append({**base, "kind": "image", "key": "image", "value": str(p["image"])})
             items += [{**base, "kind": "env", "key": k, "value": str(v)} for k, v in (p.get("env") or {}).items() if v is not None]
@@ -107,7 +109,7 @@ def in_edit(tool: str, args: dict) -> list[dict]:
     out, seen = [], set()
     for s in known:
         key = (s["deployment"], s["key"], s["value"])
-        if key in seen or (s["kind"] != "image" and not _named(s["deployment"] or "", about)):
+        if key in seen or (s["kind"] != "image" and not _named(names.plain(s["deployment"]), about)):
             continue
         for old, new in pairs:
             after = new if old is None else now.replace(old, new) if old and old in now else new
@@ -122,7 +124,7 @@ def in_change(proposal: dict | None) -> list[dict]:
     """The scars a change to the cluster would bring back (``guard``'s submit_fix arguments)."""
     if not proposal:
         return []
-    ns, dep = (proposal.get("workload") or {}).get("namespace"), (proposal.get("workload") or {}).get("deployment")
+    ns, dep = (proposal.get("workload") or {}).get("namespace"), names.target_of(proposal.get("workload"))
     wanted = set()
     for c in proposal.get("change") or []:
         if c.get("image"):
@@ -130,7 +132,7 @@ def in_change(proposal: dict | None) -> list[dict]:
         wanted |= {(k, str(v)) for k, v in (c.get("env") or {}).items()}
         wanted |= {(f"{section}.{name}", str(q)) for section, values in (c.get("resources") or {}).items()
                    for name, q in (values or {}).items()}
-    return [s for s in scars() if s["deployment"] == dep and (not ns or s["namespace"] == ns)
+    return [s for s in scars() if names.same(s["deployment"], dep) and (not ns or s["namespace"] == ns)
             and (s["key"], s["value"]) in wanted][:3] if wanted else []
 
 
@@ -138,8 +140,9 @@ def words(s: dict) -> str:
     what = f"image {s['value']}" if s["kind"] == "image" else C.env_words(s["key"], s["value"]) if s["kind"] == "env" else \
         f"{s['key'].replace('.', ' ')} {s['value']}"
     why = C._short(s["why"].removeprefix("causal canary: "), 160)
-    return (f"{what} on {s['namespace']}/{s['deployment']}, tested {C._day(s['when'])}"
-            + (f" (by {s['by']})" if s["by"] else "") + " on a copy with live traffic, made things worse" + (f": {why}" if why else "")
+    how = " on some of its pods" if s.get("on_part") else " on a copy with live traffic" if s.get("on_copy", True) else ""
+    return (f"{what} on {names.where(s['namespace'], s['deployment'])}, tested {C._day(s['when'])}"
+            + (f" (by {s['by']})" if s["by"] else "") + f"{how}, made things worse" + (f": {why}" if why else "")
             + f" [{s['id']}]" + (". It was tested together with other changes, so it may not be the one to blame" if s["together"] else ""))
 
 

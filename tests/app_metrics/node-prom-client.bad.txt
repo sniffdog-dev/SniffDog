@@ -1,0 +1,9 @@
+# prom-client 15.1, the example of its README: a counter and a summary
+# TYPE http_requests_total counter
+http_requests_total{method="GET",status="200"} 321
+http_requests_total{method="GET",status="500"} 80
+# TYPE http_request_duration_seconds summary
+http_request_duration_seconds{quantile="0.5"} 0.0121613
+http_request_duration_seconds{quantile="0.99"} 0.405993
+http_request_duration_seconds_sum 12.2919
+http_request_duration_seconds_count 401

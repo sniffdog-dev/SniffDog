@@ -129,12 +129,12 @@ export function VerifyFix({ path }: { path: string }) {
           effect of the fix.
         </p>
         <ol>
-          <li>Create two copies of the Deployment: one with the fix, one without. Fresh copies on both sides matter: a newly restarted pod often looks healthier than an old one, regardless of the fix.</li>
+          <li>Create two copies of the Deployment: one with the fix, one without, with at least two pods each. Two pods of one service never behave quite the same, and one pod a side cannot show that. Fresh copies on both sides matter: a newly restarted pod often looks healthier than an old one, regardless of the fix.</li>
           <li>Keep the pod labels the Service selects on, so both copies receive a share of the same traffic. Add a label such as <code>arm: fix</code> and <code>arm: control</code> to tell them apart.</li>
-          <li>Measure the same metric for each copy over the same window.</li>
-          <li>Compare the two, and decide in advance what difference counts as a real effect.</li>
+          <li>Measure the same metric for each pod over the same window.</li>
+          <li>Decide in advance what difference counts as a real effect. It has to be clearly larger than the differences between the pods of one side.</li>
         </ol>
-        <p>A first look at memory use per copy in Prometheus, using cAdvisor metrics:</p>
+        <p>A first look at memory use per pod in Prometheus, using cAdvisor metrics:</p>
         <Code label="PromQL" code={'sum by (pod) (container_memory_working_set_bytes{namespace="shop", pod=~"checkout-(fix|control)-.*", container!=""})'} />
         <p>
           Check the change itself with a server-side dry run before creating anything, so the API server validates it
@@ -147,7 +147,7 @@ export function VerifyFix({ path }: { path: string }) {
         <p>
           Metrics are noisy, and checking a chart repeatedly until it looks good inflates false positives. Use a
           statistical test that stays valid when you look at the data more than once, and set the minimum effect you
-          care about before you start.
+          care about before you start. Count pods, not readings: a hundred readings of one pod are still one pod.
         </p>
       </section>
       <section>
@@ -155,16 +155,16 @@ export function VerifyFix({ path }: { path: string }) {
         <ul>
           <li>Watch error rate, p99 latency and restarts on the fixed copy, and stop the test if they degrade.</li>
           <li>Do not copy workloads that would do real work twice, such as queue consumers or anything with a PersistentVolumeClaim.</li>
-          <li>Pause GitOps self-heal (for example Argo CD) for the application during the test, or it will revert your copies.</li>
-          <li>Remove both copies when the test ends, whatever the result.</li>
+          <li>Leave the tracking labels and annotations of your GitOps tool off the copies. With them, Argo CD takes the copies for its own and can delete them, because they are not in Git.</li>
+          <li>Remove all copies when the test ends, whatever the result.</li>
         </ul>
       </section>
       <section>
         <H id="automate">Automate it</H>
         <p>
-          Sniffdog runs this whole procedure for each fix that can be tried on a copy: it creates both copies behind the same Service, measures them,
+          Sniffdog runs this whole procedure for each fix that can be tried on a copy: it creates the copies behind the same Service, as many as it takes to tell the fix from the pods’ own differences, measures them,
           stops on guardrails, cleans up, and returns a verdict with the measured effect and its 95% interval. The original Deployment is not changed until the fix is proven and approved, but the test
-          copies receive a share of live traffic while the test runs, so the copy with the fix serves real requests.
+          copies receive a share of live traffic while the test runs, so the copies with the fix serve real requests.
           Workloads it cannot safely copy, such as ones with no Service routing to them, are not tested this way. Read{' '}
           <a href="/docs/verification">how verification works</a> or <a href="/docs/install">install Sniffdog</a>.
         </p>
@@ -172,6 +172,18 @@ export function VerifyFix({ path }: { path: string }) {
     </Article>
   );
 }
+
+const READER = String.raw`export READER=~/.kube/ai-reader
+kubectl config view --minify --flatten > $READER
+kubectl --kubeconfig $READER config delete-user \
+  "$(kubectl config view --minify -o jsonpath='{.users[0].name}')"
+kubectl --kubeconfig $READER config set-context --current --user=ai-reader
+
+# a login for 24 hours; run this again when it has ended
+kubectl --kubeconfig $READER config set-credentials ai-reader \
+  --token="$(kubectl create token ai-reader -n ops --duration=24h)"
+
+KUBECONFIG=$READER claude`;
 
 export function ClaudeCodeK8s({ path }: { path: string }) {
   return (
@@ -189,11 +201,20 @@ export function ClaudeCodeK8s({ path }: { path: string }) {
       <section>
         <H id="read-only">1. Start with read-only access</H>
         <p>
-          Give the agent a kubeconfig context bound to a read-only role. Kubernetes ships a <code>view</code>{' '}
-          ClusterRole that can read most resources but not Secrets:
+          Give the agent an account of its own that can only read. Kubernetes ships a <code>view</code>{' '}
+          ClusterRole that can read most resources in namespaces, but not Secrets, nodes, or Prometheus inside the cluster:
         </p>
-        <Code label="Terminal" code={'kubectl create serviceaccount ai-reader -n ops\nkubectl create clusterrolebinding ai-reader-view --clusterrole=view --serviceaccount=ops:ai-reader'} />
-        <p>Investigation needs no more than this. Changes should go through a separate path that a person approves.</p>
+        <Code label="Terminal" code={'kubectl create namespace ops\nkubectl create serviceaccount ai-reader -n ops\nkubectl create clusterrolebinding ai-reader-view --clusterrole=view --serviceaccount=ops:ai-reader'} />
+        <p>
+          Then make a kubeconfig that holds only this account, and start Claude Code with it. If your own login is in the
+          same file, the agent can switch to it:
+        </p>
+        <Code label="Terminal" code={READER} />
+        <p>
+          Sniffdog also reads nodes and Prometheus, so it comes with{' '}
+          <a href="/docs/install#read-only">a read-only role of its own</a>. Changes should go through a separate path that a
+          person approves.
+        </p>
       </section>
       <section>
         <H id="guard">2. Guard commands that change the cluster</H>
@@ -201,7 +222,8 @@ export function ClaudeCodeK8s({ path }: { path: string }) {
           Claude Code supports hooks, which run before a tool call and can allow, block or ask about it. A PreToolUse hook
           on shell commands can let read-only kubectl commands through and stop anything that changes a live cluster,
           such as <code>kubectl apply</code>, <code>patch</code>, <code>scale</code>, <code>delete</code> or{' '}
-          <code>helm upgrade</code>, unless it is a dry run.
+          <code>helm upgrade</code>, unless it is a dry run. If Claude has a Kubernetes MCP server, the hook has to cover its
+          tools too.
         </p>
       </section>
       <section>
@@ -220,10 +242,10 @@ export function ClaudeCodeK8s({ path }: { path: string }) {
       <section>
         <H id="plugin">Do all of this with one plugin</H>
         <p>
-          The Sniffdog plugin for Claude Code adds a guard hook that catches kubectl and Helm write commands Claude runs
-          from its shell, and sends Claude’s fixes to Sniffdog to be tested against a control. The guard is a safety
-          net, not a security boundary: it cannot see changes made through scripts, other tools or API calls, so keep
-          the read-only kubeconfig from step 1 as the real limit. Claude can submit fixes and read verdicts. There is
+          The Sniffdog plugin for Claude Code adds a guard hook that catches changes Claude makes with kubectl, Helm or a
+          Kubernetes MCP server, and sends Claude’s fixes to Sniffdog to be tested against a control. The guard is a safety
+          net, not a security boundary: it cannot see changes made through scripts, MCP servers it does not recognise or API
+          calls, so keep the read-only account from step 1 as the real limit. Claude can submit fixes and read verdicts. There is
           no approve operation in its tools, and the plugin blocks Claude from running the approval commands, so
           approving a test or a production change stays with you.
         </p>

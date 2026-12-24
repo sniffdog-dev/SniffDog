@@ -88,3 +88,13 @@ def test_a_planned_fix_stops_asking_once_another_one_was_proven():
     assert asks(planned, {**proven, "workload": "shop/cart"}) == ["f1"]
     assert asks({**planned, "updated_at": 250.0}, proven) == ["f1"]  # planned after that fix: the trouble is back
     assert asks(planned, {**proven, "status": "refuted"}) == ["f1"]
+
+
+def test_a_change_that_waits_on_some_pods_is_told_while_there_is_time():
+    now, part = 1_000_000.0, {"id": "sub_1", "where": "StatefulSet shop/db", "pods": "db-4", "size": 1, "until": 1_002_400.0, "proven": True}
+    need, = attention.needs_you(fixes=[], timers=[], inbox=[], parts=[part], now=now)
+    assert need.what.startswith("db-4 of StatefulSet shop/db has a proven change until ") and need.what.endswith("then it goes back"), need
+    assert "sniffdog referee promote sub_1" in need.action and not need.urgent
+    part = {**part, "pods": "2 of the 7 pods", "size": 2, "until": now + 600, "proven": False}
+    need, = attention.needs_you(fixes=[], timers=[], inbox=[], parts=[part], now=now)
+    assert need.what.startswith("2 of the 7 pods of StatefulSet shop/db have a change that looks better until ") and need.urgent

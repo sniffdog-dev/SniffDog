@@ -13,9 +13,13 @@ Environment:
     SNIFFDOG_MODEL_URL / _NAME / _API_KEY   fine-tuned model endpoint (unset = model proposer off)
     SNIFFDOG_PROMETHEUS_URL     verify k8s/<ns>/<deployment> entities on live Prometheus (unset = store only)
     SNIFFDOG_PROMETHEUS_TOKEN   bearer token for Prometheus, if it needs one
-    SNIFFDOG_PROM_QUERIES       JSON file of {metric: PromQL template} overriding/adding to the defaults
+    SNIFFDOG_PROMETHEUS_USER / _PASSWORD   a login instead of a token
+    SNIFFDOG_PROMETHEUS_HEADERS other headers it asks for, such as X-Scope-OrgID=team-a
+    SNIFFDOG_PROMETHEUS_CA      the certificate its own is signed with
+    SNIFFDOG_PROMETHEUS_ONLY    which part of a store with several clusters is this one (unset: told by its machines)
+    SNIFFDOG_PROM_QUERIES       JSON (or a file with it) of {metric: PromQL template}, or of an app's metric names
     SNIFFDOG_CAUSAL_CANARY      on | off: verify splittable fixes with treatment/control arms first (on)
-    SNIFFDOG_CAUSAL_REPLICAS    pods per canary arm (1)
+    SNIFFDOG_CAUSAL_REPLICAS    copies on each side of a test (unset: as many as the claim needs)
     SNIFFDOG_GITOPS_CONFIG      GitOps mapping (default .sniffdog/gitops.yaml): confirmed fixes become PRs
     SNIFFDOG_GITHUB_TOKEN       open the PRs on GitHub (else the branch is pushed for a human to open)
     SNIFFDOG_ARGOCD             auto | off: pause Argo CD self-heal while a fix is promoted (auto)
@@ -77,9 +81,10 @@ def build_harness() -> FixHarness:
     k8s = _config.get("k8s_executor")
     executor = None
     if mode in ("auto", "k8s") and k8s is not None and getattr(k8s, "apps_v1", None) is not None:
-        executor = K8sDeploymentExecutor(k8s.apps_v1, getattr(k8s, "core_v1", None),
-                                         getattr(k8s, "networking_v1", None), getattr(k8s, "discovery_v1", None),
-                                         getattr(k8s, "batch_v1", None))
+        api = getattr(k8s.apps_v1, "api_client", None)
+        executor = K8sDeploymentExecutor.on(api) if getattr(api, "configuration", None) is not None else (
+            K8sDeploymentExecutor(k8s.apps_v1, getattr(k8s, "core_v1", None), getattr(k8s, "networking_v1", None),
+                                  getattr(k8s, "discovery_v1", None), getattr(k8s, "batch_v1", None)))
     elif mode == "simulated":
         executor = SimulatedExecutor()
     elif mode == "k8s":
@@ -123,7 +128,8 @@ def build_harness() -> FixHarness:
 def _causal_config() -> CausalConfig | None:
     if os.getenv("SNIFFDOG_CAUSAL_CANARY", "on").strip().lower() in ("0", "off", "false", "no"):
         return None
-    return CausalConfig(replicas=max(1, int(os.getenv("SNIFFDOG_CAUSAL_REPLICAS", "1"))))
+    # 0: as many copies as the claim needs, given how much the service's own pods differ
+    return CausalConfig(replicas=max(0, int(os.getenv("SNIFFDOG_CAUSAL_REPLICAS") or 0)))
 
 
 _workspace: Workspace | None = None

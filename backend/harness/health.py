@@ -43,6 +43,7 @@ class Health:
     kinds: list[str] = field(default_factory=list)  # restarts, pending, not ready, rollout, port, broken reasons
     restart_only: bool = False  # nothing is wrong but restarts
     dangling: list[str] = field(default_factory=list)  # Services meant for it that select none of its pods
+    oom_killed: bool = False  # within the last day, a container's last run was ended by its memory limit
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -84,6 +85,15 @@ def _died_early(status: dict, now: float) -> bool:
     return started is not None and ended is not None and ended < RECENT and started - ended <= EARLY_DEATH
 
 
+def _killed_for_memory(status: dict, now: float) -> bool:
+    for state in (status.get("lastState"), status.get("state")):
+        end = (state or {}).get("terminated") or {}
+        ended = _ago(end.get("finishedAt"), now)
+        if end.get("reason") == "OOMKilled" and ended is not None and ended < 24 * 3600:
+            return True
+    return False
+
+
 def watch_seconds(before: dict | None, now: "Health | None") -> float | None:
     """How long a workload must stay healthy before that says anything: past the first moment its liveness check
     could act and, where restarts were the trouble, past the next one due. None: too long to watch."""
@@ -112,6 +122,16 @@ def copy_cannot_show(before: dict, *, restart: bool) -> str | None:
         return ("on Kubernetes health, a copy can only be compared where a container fails to start or keeps dying "
                 "soon after it starts")
     return None
+
+
+def dies_too_seldom(health: "Health | None") -> str:
+    """Why counting restarts can't show whether a fix helps, or "". A copy starts fresh: what lives for longer than a few minutes doesn't
+    die in a test of a few minutes either, with the change or without it."""
+    if not any((getattr(health, "restarts", None) or {}).values()) or health.broken or health.dying:
+        return ""
+    minutes = round(health.interval / 60)
+    often = f" (it restarts about every {minutes} minutes)" if 2 <= minutes < 120 else ""
+    return f"a copy starts fresh and would most likely not restart during a test{often}, so counting restarts would show nothing"
 
 
 def judged_by_deaths(before: dict) -> bool:
@@ -210,6 +230,7 @@ def assess(deployment: dict, pods: list[dict], services: list[tuple[dict, int]],
                 out.interval = max(out.interval, _every(c, reason, ps.get("startTime"), now))
             if count >= 2 and _died_early(c, now):
                 out.dying.append(key)
+            out.oom_killed = out.oom_killed or _killed_for_memory(c, now)
 
     containers = ((spec.get("template") or {}).get("spec") or {}).get("containers") or []
     declared = [p for c in containers for p in c.get("ports") or []]

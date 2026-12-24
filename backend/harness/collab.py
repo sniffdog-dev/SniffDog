@@ -14,6 +14,7 @@ Tables live in the fix-memory SQLite file, next to the attempts they describe.
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import secrets
@@ -21,7 +22,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterator
 
 from . import receipts as rc
 from .memory import FixMemory, StoredAttempt
@@ -104,6 +105,7 @@ _EVENT_UID = re.compile(r"^[a-f0-9]{32}$")
 _EVENT_KIND = re.compile(r"^[a-z_]{1,20}(\.[a-z_]{1,20}){0,2}$")
 _CHANGE_ID = re.compile(r"^ch_[a-z0-9]{4,12}$")
 _CHANGE_OPEN = "armed"
+_WHAT_IT_WAS = ("id", "namespace", "changes", "command", "why", "context", "cluster", "created", "helm", "helm_note", "also")
 
 _HANDLE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,38}$")
 _MENTION = re.compile(r"(?<![\w@])@([a-z0-9][a-z0-9._-]{0,38})")
@@ -204,17 +206,9 @@ class Workspace:
         self._db, self._lock = memory._db, memory._lock
         self._clock = clock
         self.on_deliver = on_deliver  # e.g. forward inbox items to Slack/email webhooks
-        with self._lock:
-            self._db.executescript(_SCHEMA)
-            try:  # workspaces created before token expiry existed
-                self._db.execute("SELECT token_expires_at FROM users LIMIT 1")
-            except Exception:
-                self._db.execute("ALTER TABLE users ADD COLUMN token_expires_at REAL")
-            for column, ddl in (("kind", "TEXT NOT NULL DEFAULT 'person'"), ("callback_secret", "TEXT")):
-                try:  # workspaces created before agent principals existed
-                    self._db.execute(f"SELECT {column} FROM users LIMIT 1")
-                except Exception:
-                    self._db.execute(f"ALTER TABLE users ADD COLUMN {column} {ddl}")
+        self._db.executescript(_SCHEMA, columns=[
+            ("users", "token_expires_at", "REAL"),  # workspaces created before tokens expired
+            ("users", "kind", "TEXT NOT NULL DEFAULT 'person'"), ("users", "callback_secret", "TEXT")])  # before there were agents
 
     # ── identities ───────────────────────────────────────────────────────
 
@@ -226,7 +220,7 @@ class Workspace:
         token = f"sdg_{secrets.token_urlsafe(32)}" if with_token else None
         ttl = ttl_days if ttl_days is not None else default_token_ttl_days()
         expires = self._clock() + ttl * 86400 if (token and ttl) else None
-        with self._lock:
+        with self._db.transaction(f"user {h}"):  # of two that add the same name at once, one is told that it exists
             if self._db.execute("SELECT 1 FROM users WHERE handle=?", (h,)).fetchone():
                 raise ValueError(f"user @{h} already exists")
             self._db.execute(
@@ -242,7 +236,7 @@ class Workspace:
         handle = f"agent:{normalize_handle(name)}"
         token = f"sdg_{secrets.token_urlsafe(32)}"
         ttl = default_token_ttl_days()
-        with self._lock:
+        with self._db.transaction(f"user {handle}"):
             if self._db.execute("SELECT 1 FROM users WHERE handle=?", (handle,)).fetchone():
                 raise ValueError(f"agent {handle} already exists")
             self._db.execute(
@@ -283,7 +277,9 @@ class Workspace:
         """Local mode: the person at the keyboard exists without a token."""
         h = normalize_handle(handle)
         if self.user(h) is None:
-            self.add_user(h, name, with_token=False)
+            with self._db.transaction(f"user {h}"):  # commands start side by side: one of them writes it down
+                if self.user(h) is None:
+                    self.add_user(h, name, with_token=False)
         return self.user(h)  # type: ignore[return-value]
 
     def user(self, handle: str) -> User | None:
@@ -372,20 +368,33 @@ class Workspace:
               service: str | None = None, limit: int = 50) -> list[dict]:
         by = by.lstrip("@").lower() if by else None
         out = []
-        for att in self.memory.list_attempts(since=since, limit=limit * 5):
+        for att in self._newest_first(since, limit * 5):
+            ns, dep = workload(att.contract)
+            if service and not _service_match(service, f"{ns}/{dep}" if dep else None):
+                continue
+            if status and rc.lifecycle(att) != status and not (status == "finished" and att.status == "finished"):
+                continue
             if not self.can_see(viewer, att.contract):
                 continue
             item = self._item(att)
-            if status and item["status"] != status and not (status == "finished" and att.status == "finished"):
-                continue
             if by and item["approved_by"] != by and by not in item["assignees"]:
-                continue
-            if service and not _service_match(service, item["workload"]):
                 continue
             out.append(item)
             if len(out) >= limit:
                 break
         return out
+
+    def _newest_first(self, since: float | None, page: int) -> Iterator[StoredAttempt]:
+        """Every fix, read a page at a time: whoever asks for one service gets its fixes, however many others are newer."""
+        seen: set[str] = set()  # one that finishes while this reads moves to the front, and the rest one place down
+        for offset in itertools.count(0, page):
+            part = self.memory.list_attempts(since=since, limit=page, offset=offset)
+            for att in part:
+                if att.contract.id not in seen:
+                    seen.add(att.contract.id)
+                    yield att
+            if len(part) < page:
+                return
 
     def fix(self, viewer: User, contract_id: str) -> dict:
         att = self._attempt(viewer, contract_id)
@@ -603,7 +612,9 @@ class Workspace:
 
     def put_change(self, author: User, record: dict) -> dict:
         """Store the record of a change on an undo timer. The first writer stays its author; a finished change is
-        never re-opened by a late copy from another machine."""
+        never re-opened by a late copy from another machine. What the change was is written once: its status, its timer
+        and who ended it may come from anybody who sees it, but a teammate's undo puts back what stands in ``changes``,
+        in their cluster and with their rights."""
         cid, ns = str(record.get("id") or ""), str(record.get("namespace") or "")
         if not _CHANGE_ID.match(cid):
             raise ValueError(f"'{cid}' is not a change id")
@@ -614,7 +625,7 @@ class Workspace:
         if len(body) > 2_000_000:
             raise ValueError("that change record is too large to share")
         with self._db.transaction():
-            row = self._db.execute("SELECT namespace, status FROM shared_changes WHERE id=?" + self._db.for_update,
+            row = self._db.execute("SELECT namespace, status, record FROM shared_changes WHERE id=?" + self._db.for_update,
                                    (cid,)).fetchone()
             if row is None:
                 self._db.execute("INSERT INTO shared_changes(id, namespace, author, status, record, created_at,"
@@ -624,6 +635,9 @@ class Workspace:
             elif row["namespace"] != ns:
                 raise Forbidden(f"{cid} belongs to another namespace")
             elif row["status"] == _CHANGE_OPEN or status != _CHANGE_OPEN:
+                first = json.loads(row["record"])
+                body = json.dumps({**{k: v for k, v in record.items() if k not in _WHAT_IT_WAS},
+                                   **{k: first[k] for k in _WHAT_IT_WAS if k in first}}, default=str)
                 self._db.execute("UPDATE shared_changes SET status=?, record=?, updated_at=?, updated_by=? WHERE id=?",
                                  (status, body, now, author.handle, cid))
         return self.change(author, cid)

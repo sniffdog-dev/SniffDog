@@ -13,8 +13,8 @@ export function Refunds() {
         <section>
           <h2>Try before you pay</h2>
           <p>
-            Every Team plan starts with a free {TEAM_PRICE.trialDays}-day trial without a card. A trial never turns
-            into a paid plan unless you choose one.
+            You can try the Team plan free for {TEAM_PRICE.trialDays} days first, without a card. A trial never turns into a
+            paid plan unless you choose one.
           </p>
         </section>
         <section>

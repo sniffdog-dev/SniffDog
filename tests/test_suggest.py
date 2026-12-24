@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import subprocess
 import time
 
 import pytest
@@ -11,6 +12,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from backend.harness import programs
 from sniffdog import suggest
 
 from .test_adaptive_memory import CACHE, MORE, finished, memory  # noqa: F401  (memory is a fixture)
@@ -241,22 +243,20 @@ def test_the_exact_start_of_a_name_comes_before_a_guess():
 def kubectl(monkeypatch):
     ran = []
 
-    def run(cmd, **kw):
-        import subprocess
-
-        ran.append((cmd, kw))
+    def run(cmd, timeout, env=None):
+        ran.append((cmd, timeout))
         return subprocess.CompletedProcess(cmd, 0, stdout="deployment.apps/checkout\tshop\ndeployment.apps/cart\n:4\n", stderr="x")
 
-    monkeypatch.setattr(suggest.subprocess, "run", run)
-    monkeypatch.setattr(suggest.shutil, "which", lambda name: f"/usr/bin/{name}")  # a machine may have none
+    monkeypatch.setattr(programs, "run", run)
+    monkeypatch.setattr("backend.harness.programs.find", lambda name, path=None: f"/usr/bin/{name}")  # a machine may have none
     return ran
 
 
 def test_the_command_to_try_is_finished_by_kubectl_itself(kubectl):
     got = suggest.kubectl_words(["kubectl", "-n", "shop", "set", "env"], "deploy/c")
     assert got == [("deployment.apps/checkout", "shop"), ("deployment.apps/cart", "")]
-    [(cmd, kw)] = kubectl
-    assert cmd[1:] == ["__complete", "-n", "shop", "set", "env", "deploy/c"] and kw["timeout"] <= 3 and not kw.get("shell")
+    [(cmd, timeout)] = kubectl
+    assert cmd[1:] == ["__complete", "-n", "shop", "set", "env", "deploy/c"] and timeout <= 3
 
 
 def test_nothing_but_kubectl_is_ever_started_to_finish_a_word(kubectl):
@@ -266,10 +266,10 @@ def test_nothing_but_kubectl_is_ever_started_to_finish_a_word(kubectl):
 
 
 def test_a_slow_or_missing_kubectl_finishes_nothing(monkeypatch):
-    def slow(cmd, **kw):
-        raise suggest.subprocess.TimeoutExpired(cmd, 3)
+    def slow(cmd, timeout, env=None):
+        raise subprocess.TimeoutExpired(cmd, 3)
 
-    monkeypatch.setattr(suggest.subprocess, "run", slow)
+    monkeypatch.setattr(programs, "run", slow)
     assert suggest.kubectl_words(["kubectl", "get"], "po") == []
 
 

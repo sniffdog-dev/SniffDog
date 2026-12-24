@@ -42,9 +42,10 @@ whole loop with Claude: investigate, propose a fix, test it on a copy, read the 
 - **You decide in the chat.** When a fix is ready, Claude Code shows you the exact change in a dialog: run the test, not
   now, or reject it. Claude can't answer for you. Sending a proven fix to production, and approving a change that
   can't be tried on a copy, are done in a terminal.
-- **A cluster guard.** It inspects the shell commands Claude Code runs (`kubectl`, `helm` and similar, including inside
-  `timeout`, `xargs`, `watch`, a subshell or `sh -c`) and the calls it makes to Kubernetes MCP servers. Reads and dry runs
-  pass. A change goes one of three ways:
+- **A cluster guard.** It reads the shell commands Claude Code runs, in bash and in PowerShell: `kubectl`, `helm` and
+  similar, and what the command lines of Argo CD, Flux, Istio, Terraform and the clouds change in a cluster. It follows them
+  over several lines, into loops, pipes, `xargs`, `sh -c` and `ssh`. It also reads the calls Claude makes to Kubernetes MCP
+  servers. Reads and dry runs pass. A change goes one of three ways:
   - Sniffdog can test it: it goes to testing, with the submission already written for Claude.
   - It can't be tested but can be undone: Claude is pointed to `sniffdog try`, and you are asked. What it changes in
     Deployments, StatefulSets, DaemonSets, ConfigMaps, Services and autoscalers reverts by itself unless you keep it.
@@ -90,9 +91,10 @@ Commands in Claude Code:
 | `/sniffdog:fire-drill` | practise on one of your own outages with the cause hidden |
 | `/sniffdog:setup` | checks that everything is installed and connected |
 
-Claude can submit fixes, ask you, and read verdicts. The plugin's tools have no approve or promote operation. The
-commands below need a person at a terminal (they refuse to run without one, unless `SNIFFDOG_UNATTENDED_APPROVE=1` is
-set deliberately), and the guard blocks Claude from running them:
+Claude can submit fixes, ask you, and read verdicts. The plugin's tools have no approve or promote operation. You decide on
+a test in the dialog, or at a terminal with the first command below; a change to production is decided at a terminal only.
+These commands refuse to run without a person at a terminal (unless `SNIFFDOG_UNATTENDED_APPROVE=1` is set deliberately),
+and the guard blocks Claude from running them:
 
 ```
 sniffdog referee approve <id>    # test a fix; asks first if it has to change the deployment itself
@@ -106,16 +108,17 @@ Under `block`, a command wrapped in `sniffdog try -- ...` is stopped like the co
 
 ## What it can test
 
-- Only Deployments that a Service routes traffic to can be tested on a copy.
+- A Deployment that a Service routes traffic to is tested on a copy. A StatefulSet, a DaemonSet or a queue worker has no safe
+  copy: some of its own pods get the change first, once you have agreed to that in a terminal.
 - Image, environment, resources, command, arguments, probe, scheduling, restart and rollback changes can be tested.
 - Changes to a Service, ConfigMap, network policy, resource quota or rollout strategy can't be tried on a copy: they are
   applied when you approve them at a terminal, checked, and undone if they don't help. Scaling and Helm values beyond
   these are left to you.
 - Sniffdog won't copy a workload that isn't safe to copy: one with no Service, a queue worker, or one with persistent
   volumes or host ports. It tells you why. Annotate a Deployment `sniffdog.io/clone-safe=false` to forbid copying it.
-- A statistical test decides whether the difference is real, and stops early if things get worse. False "proven"
-  verdicts are kept under 5% in our tests, which include live traffic. That is not yet checked on a large set of production
-  incidents.
+- Two pods of one service never behave quite the same, so Sniffdog looks at how much yours differ and starts as many copies
+  as it takes to tell the fix from that. On recordings of real pods, between identical pods of 23 services, about 1 in 100
+  tests called a change that did nothing "proven". That is not yet checked on a large set of production incidents.
 
 ## On a team
 
@@ -157,7 +160,7 @@ Change them with `/plugin`, then sniffdog, then configure.
 
 | Option | Default | |
 |---|---|---|
-| Cluster guard | `auto` | `auto`: testable fixes go to testing, other changes are pointed to the undo timer and ask you. `block`: stop every change. `ask`: always ask. `off`: no guard. |
+| Cluster guard | `auto` | `auto`: testable fixes go to testing, other changes are pointed to the undo timer and ask you. `block`: stop every change. `ask`: always ask. `off`: no guard. In `auto`, changes to a cluster that kind, k3d, minikube or Docker Desktop runs on your own machine pass when the command names it (`--context kind-dev`), and Claude is told to do so. |
 | Decide in the chat | `on` | `on`: you decide on a test in a dialog. `off`: in a terminal. |
 | Agent name | `claude` | The name Claude's fixes are recorded under on the scorecard. |
 | Night mode | `on` | `on`: between midnight and 6:00, Claude is short and calm once you touch a cluster, and tells you the next day what you did. `off`: the same at any hour. |
@@ -167,18 +170,21 @@ Change them with `/plugin`, then sniffdog, then configure.
 
 ## Privacy
 
-Without the Team plan, nothing about your cluster is sent to us. Claude Code's model provider receives the
+Without the Team plan, no names, logs or code from your cluster are sent to us. Claude Code's model provider receives the
 conversation, as with anything you do in Claude Code. Sniffdog receives usage statistics (version, operating system, and counts of sessions, fixes and
-verdicts), and the CLI's first interactive run offers to register your email, which is optional (press Enter to skip).
-Set `SNIFFDOG_TELEMETRY=off` to stop the statistics; registration is then not offered. `sniffdog unregister` deletes your
+verdicts) and, for a tested fix, what was wrong, why, the kind of change and the verdict, in fixed words such as "out of memory". The CLI's first interactive run offers to register your email, which is optional (press Enter to skip).
+Set `SNIFFDOG_TELEMETRY=off` to stop all of it; registration is then not offered. `sniffdog unregister` deletes your
 email and this install's usage records. With the Team plan, your team's fix records are stored on the Team service.
 Details: [sniffdog.dev/privacy](https://sniffdog.dev/privacy).
 
 ## Other MCP clients
 
-Cursor, VS Code, Windsurf and other clients can use the same tools without the plugin: `sniffdog referee connect <name>`
-prints the settings to paste. The guard and the memory come with the plugin. Sniffdog uses dialogs in Claude Code unless
-`SNIFFDOG_CHAT_APPROVE=on` is set, because some clients answer them without asking anyone.
+Cursor, VS Code, Windsurf, Codex, Gemini CLI and other clients can use the same tools without the plugin:
+`sniffdog referee connect cursor` (or `vscode`, `windsurf`, `codex`, `gemini`) prints the settings for that client on your
+machine. The guard and the memory come with the plugin. In other clients you approve a test at a terminal, with the command
+the agent gives you: Sniffdog uses dialogs only in Claude Code unless `SNIFFDOG_CHAT_APPROVE=on` is set, because some
+clients answer them without asking anyone. Many clients end a call after a minute, so there the agent asks for the verdict
+again until it is in; the test goes on by itself.
 
 ## Plans and license
 

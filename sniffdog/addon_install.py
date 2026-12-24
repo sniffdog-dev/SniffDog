@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 from .later import httpx
+from .net import trusted
 import typer
 
 from . import __version__
@@ -84,7 +85,7 @@ def verify_sums(sums: bytes, sig: bytes, pubkey: bytes = RELEASE_PUBKEY) -> dict
 def install(version: str = __version__, *, client: httpx.Client | None = None,
             pubkey: bytes = RELEASE_PUBKEY, pattern: re.Pattern | None = None) -> Path:
     """Download, check and unpack the add-on for ``version``; returns where it went. Nothing changes on failure."""
-    http = client or httpx.Client(timeout=60, follow_redirects=True)
+    http = client or httpx.Client(timeout=60, follow_redirects=True, verify=trusted())
     try:
         r = http.get(f"{RELEASES_API}/tags/v{version}", headers={"Accept": "application/vnd.github+json"})
     except httpx.HTTPError as e:

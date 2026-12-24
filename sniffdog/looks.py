@@ -6,10 +6,12 @@ for terminals and eyes without it.
 
 from __future__ import annotations
 
+import os
+import sys
 import unicodedata
 
 from rich.box import ROUNDED
-from rich.console import Console, Group
+from rich.console import Console, ConsoleDimensions, Group
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.segment import Segment
@@ -18,7 +20,7 @@ from rich.text import Text
 
 RED, AMBER, GREEN, INK = "#f87171", "#fbbf24", "#34d399", "#e2e8f0"
 TONE = {"broken": (RED, "#3b1219", "●"), "at_risk": (AMBER, "#38270a", "▲"), "died": (AMBER, "#38270a", "●"),
-        "ok": (GREEN, "#0c2a20", "✓"), "unknown": ("#94a3b8", "#1e293b", "?")}
+        "ok": (GREEN, "#0c2a20", "✓"), "partly": ("#94a3b8", "#1e293b", "◐"), "unknown": ("#94a3b8", "#1e293b", "?")}
 SHORT = {"control_plane": "Control plane", "nodes": "Nodes", "dns": "DNS", "network": "Network", "scheduling": "Scheduling",
          "storage": "Storage", "access": "Access", "rollouts": "Rollouts", "jobs": "Jobs"}
 WIDE = 96  # wider than this, lines get hard to read
@@ -43,8 +45,21 @@ def clean_all(data):
     return [clean_all(v) for v in data] if isinstance(data, (list, tuple)) else data
 
 
+WITHOUT_A_TERMINAL = 120
+
+
 class SafeConsole(Console):
     """A console on which printed text can't act as terminal commands. Rich's own cursor movements still work."""
+
+    def _dimensions(self) -> ConsoleDimensions:
+        """A file, a pipeline or an agent's shell has no width. Rich then takes 80, which breaks every table into pieces. (Its input
+        says nothing: Windows calls "no input" a terminal.)"""
+        if self._width is None and not os.getenv("COLUMNS") and not any(
+                s is not None and not s.closed and s.isatty() for s in (sys.__stdout__, sys.__stderr__)):
+            return ConsoleDimensions(WITHOUT_A_TERMINAL, 25)
+        return Console.size.fget(self)
+
+    size = property(_dimensions, Console.size.fset)
 
     def render(self, renderable, options=None):
         for seg in super().render(renderable, options):
@@ -54,6 +69,10 @@ class SafeConsole(Console):
                 yield Segment(clean(seg.text), seg.style)
 
 
+def count(n: int, thing: str) -> str:
+    return f"{n} {thing}" + ("" if n == 1 else "s")
+
+
 def pill(text: str, tone: str) -> Text:
     """A coloured block. Its sign carries the meaning too, for terminals and eyes without the colour."""
     fg, bg, sign = TONE[tone]
@@ -61,12 +80,13 @@ def pill(text: str, tone: str) -> Text:
 
 
 def areas(cluster: dict) -> dict[str, str]:
-    """Each part of the cluster and how it is: the worst thing found in it, "unknown" where nothing could be checked."""
-    out = {}
+    """Each part of the cluster and how it is: the worst thing found in it, "unknown" where nothing could be checked, "partly"
+    where something its checks need could not be read."""
+    out, blind = {}, {n["area"] for n in cluster.get("not_checked") or [] if n.get("unread")}
     for area in SHORT:
         worst = {f["severity"] for f in cluster.get("findings") or [] if f["area"] == area}
         out[area] = ("broken" if "broken" in worst else "at_risk" if "at_risk" in worst
-                     else "ok" if (cluster.get("checked") or {}).get(area) else "unknown")
+                     else "unknown" if not (cluster.get("checked") or {}).get(area) else "partly" if area in blind else "ok")
     return out
 
 
@@ -105,7 +125,7 @@ def body(t: dict, everything: bool = False) -> Table:
     """Why, what follows, and what to do."""
     grid = Table.grid(padding=(0, 2), expand=True)
     grid.add_column(style="dim", no_wrap=True, width=4)
-    grid.add_column(ratio=1)
+    grid.add_column(ratio=1, overflow="fold")  # a command that is cut short can't be run
     rows = []
     if t["why"]:
         rows.append(("why", Text(t["why"])))

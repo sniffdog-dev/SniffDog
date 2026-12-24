@@ -60,9 +60,9 @@ def collect(namespace: str, deployment: str, hours: float = 6, until: float | No
         step = max(15.0, span / POINTS)
         last = end - end % step
         first = last - span
-        source, entity = metrics.endpoint.source(), k8s_entity_id(namespace, deployment)
+        entity = k8s_entity_id(namespace, deployment)
         for name, title, unit in STRIPS:
-            values = alibi._series(metrics, source, entity, name, first, last, step)
+            values = alibi._series(metrics, entity, name, first, last, step)
             if sum(v is not None for v in values) < 4:
                 continue
             strips.append({"name": title, "unit": unit, "from": first, "step": step,
@@ -70,7 +70,7 @@ def collect(namespace: str, deployment: str, hours: float = 6, until: float | No
             if rise is None and name != "memory_usage":
                 rise = alibi.onset([first + i * step for i in range(len(values))], values, alibi.FLOOR.get(name, 0.0), step)
                 rise = rise and (title, unit, rise)
-        traffic = [_num(v) for v in alibi._series(metrics, source, entity, "requests_per_second", first, last, step)]
+        traffic = [_num(v) for v in alibi._series(metrics, entity, "requests_per_second", first, last, step)]
     if not strips and not events:
         raise ValueError(f"nothing was recorded about {namespace}/{deployment} in that time, so there is nothing to play")
     died = [e for e in events if e["kind"] == "death"]

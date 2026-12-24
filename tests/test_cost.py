@@ -87,3 +87,78 @@ def test_without_a_budget_the_whole_turn_is_metered(backend):  # noqa: F811
                         meter=meter)
     asyncio.run(turn(agent, "t1", "check shop", approve=None, on_message=lambda m: None))
     assert meter.calls == 2 and meter.tokens == 101_000
+
+
+# ── whose price it is ────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("chain, answered, usd", [
+    (["openai:gpt-5.4-mini"], "gpt-5.4-mini-2026-03-17", 0.75 + 4.50),  # an answer names the dated snapshot
+    (["anthropic:claude-haiku-4-5"], "claude-haiku-4-5-20251001", 1.0 + 5.0),
+    (["google:gemini-3.5-flash-lite"], "models/gemini-3.5-flash-lite", 0.30 + 2.50),
+    (["groq:openai/gpt-oss-120b"], "openai/gpt-oss-120b", 0.33 + 0.71),
+    (["anthropic:claude-haiku-5-5", "groq:openai/gpt-oss-120b"], "openai/gpt-oss-120b", 0.33 + 0.71),  # the fallback answered
+    (["openrouter:openai/gpt-oss-120b"], "openai/gpt-oss-120b", None),  # the same model, sold by somebody else
+    (["local:qwen3:8b"], "qwen3:8b", 0.0), (["local:/models/a.gguf"], "gpt-3.5-turbo", 0.0)])  # some servers make up a name
+def test_the_price_is_the_one_of_whoever_served_it(chain, answered, usd):
+    cost = CostMeter(chain=chain).add(answered, usage(200_000, 200_000) if "gpt-5.4-mini" in answered else usage(100_000, 100_000))
+    scale = 0.2 if "gpt-5.4-mini" in answered else 0.1
+    assert cost == (None if usd is None else pytest.approx(usd * scale))
+
+
+def test_what_it_costs_is_said_as_it_is():
+    def said(chain, answered, **kw):
+        meter = CostMeter(chain=chain, **kw)
+        meter.add(answered, usage(4_000, 800))
+        return meter.summary()
+
+    assert said(["local:qwen3:8b"], "qwen3:8b") == "4.8k tokens · free, on this machine"
+    assert said(["groq:openai/gpt-oss-120b"], "openai/gpt-oss-120b") == "4.8k tokens · up to $0.0019"  # nothing on Groq's free tier
+    assert said(["openrouter:z/new"], "z/new") == "4.8k tokens · cost unknown for z/new"
+    assert said(["openrouter:z/new"], "z/new", overrides={"z/new": Price(0, 0)}) == "4.8k tokens · $0"
+
+
+def test_a_budget_says_what_it_can_not_stop():
+    """It counts dollars: with a model whose price nobody knows it stayed at zero, and nobody was told."""
+    gap = CostMeter(budget_usd=5, chain=["openrouter:z/new", "anthropic:claude-haiku-5-5"]).gap()
+    assert gap == ("Your budget of $5.00 can't stop z/new: what it costs isn't known here. Set its price: "
+                   "sniffdog setup --price z/new=INPUT,OUTPUT (USD per 1M tokens)")
+    assert CostMeter(chain=["openrouter:z/new"]).gap() == ""  # no budget, nothing to say
+    assert CostMeter(budget_usd=5, chain=["openrouter:z/new"], overrides={"z/new": Price(1, 2)}).gap() == ""
+    assert CostMeter(budget_usd=5, chain=["local:qwen3:8b", "openai:gpt-5.4-mini"]).gap() == ""
+
+
+def test_the_models_sniffdog_proposes_have_a_price():
+    from sniffdog.llm import PROVIDERS
+
+    unknown = [p.id for p in PROVIDERS.values() if CostMeter(chain=[f"{p.id}:{p.default_model}"]).price_of(f"{p.id}:{p.default_model}") is None]
+    assert unknown == ["openrouter"]  # its price depends on whom it passes the question to
+
+
+# ── a turn that ends without an answer ───────────────────────────────────────
+
+@pytest.mark.parametrize("content, ended, said", [
+    ("", {"stop_reason": "refusal"}, "The model declined to answer"), ("", {"finish_reason": "content_filter"}, "The model declined to answer"),
+    ("", {"stop_reason": "max_tokens"}, "The model used up its room for thinking"),
+    ("", {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}, "The model used up its room for thinking"),
+    ("It ran out of", {"finish_reason": "length"}, "The answer is cut off"), ("", {"stop_reason": "end_turn"}, "ended without an answer")])
+def test_a_turn_without_an_answer_says_why(backend, content, ended, said):  # noqa: F811
+    from sniffdog.llm import NoAnswer, explain_failure
+
+    agent = build_agent(Policy(decide=lambda m: AIMessage(content=content, response_metadata=ended)),
+                        Session(backend=backend, cluster=fake_cluster()), InMemorySaver())
+    heard = []
+    with pytest.raises(NoAnswer, match=said) as why:
+        asyncio.run(turn(agent, "t1", "check shop", approve=None, on_message=heard.append))
+    assert explain_failure(why.value) == str(why.value) and heard == ([content] if content else [])
+
+
+def test_an_empty_last_word_after_a_real_answer_is_none(backend):  # noqa: F811
+    def decide(messages):
+        if "k8s_get" not in tool_results(messages):
+            return AIMessage(content="shop/web is out of memory.", tool_calls=[{"name": "k8s_get", "args": {"kind": "pods"}, "id": "c1"}])
+        return AIMessage(content="", response_metadata={"stop_reason": "end_turn"})
+
+    agent = build_agent(Policy(decide=decide), Session(backend=backend, cluster=fake_cluster()), InMemorySaver())
+    heard = []
+    asyncio.run(turn(agent, "t1", "check shop", approve=None, on_message=heard.append))
+    assert heard == ["shop/web is out of memory."]

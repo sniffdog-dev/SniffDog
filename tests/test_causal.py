@@ -20,6 +20,7 @@ from backend.harness.causal import (
     trend_radius,
 )
 from backend.harness.contract import Action, ActionKind, Comparator, Expectation, FixContract
+from backend.harness.kinds import pod_names
 
 CFG = CausalConfig()
 
@@ -237,9 +238,10 @@ def test_arm_names_never_match_the_original_pod_pattern():
 
     names = arm_names(_contract(ActionKind.PATCH_MEMORY_LIMIT, target="checkout-api"))
     assert names == {"treatment": "checkout-api-sdtabcdef", "baseline": "checkout-api-sdbabcdef"}
-    original_pods = re.compile(r"^checkout-api-[a-z0-9]+-[a-z0-9]+$")  # what the PromQL templates select
+    original_pods = re.compile(pod_names("checkout-api"))  # what the PromQL templates select
+    assert original_pods.fullmatch("checkout-api-7d9f8b6c5d-x2k4q")
     for arm in names.values():
-        assert not original_pods.match(f"{arm}-7d9f8b6c5d-x2k4q")
+        assert not original_pods.fullmatch(f"{arm}-7d9f8b6c5d-x2k4q") and re.fullmatch(pod_names(arm), f"{arm}-7d9f8b6c5d-x2k4q")
     long = arm_names(_contract(ActionKind.RESTART_DEPLOYMENT, target="a" * 70))
     assert all(len(n) <= 63 for n in long.values())
 

@@ -1,13 +1,16 @@
 """What Sniffdog reports to sniffdog.dev, and nothing more.
 
-Two things are sent to https://api.sniffdog.dev:
+Three things are sent to https://api.sniffdog.dev:
 
 * the email (and optional name and company) a person chooses to give, once. Registering is optional: the first
   run offers it, Enter skips it, and it is never offered when usage statistics are turned off;
 * usage events: a random install id, the version, the operating system and processor, an event name such as
-  ``session`` or ``verdict``, and a few properties such as the model provider or a verdict's outcome.
+  ``session`` or ``verdict``, and a few properties such as the model provider or a verdict's outcome;
+* with the verdict on a tested fix: what was wrong, why, and what kind of change was tested. Each is a word from the
+  lists in ``backend/harness/cases.py``, with a few plain numbers such as "twice the limit". The server keeps it without
+  the install id. It is sent only once the person was told so (``told``).
 
-Cluster names, namespaces, workloads, logs, metrics, prompts, answers and code are never sent. Usage events stop
+Names, the values you set, images, commands, logs, prompts, answers and code are never sent. All of it stops
 with ``SNIFFDOG_TELEMETRY=off`` (or ``DO_NOT_TRACK=1``). Sending happens on a background thread with short timeouts
 and never raises: a slow or unreachable endpoint never slows a command down or makes it fail.
 
@@ -28,10 +31,15 @@ import time
 import uuid
 from pathlib import Path
 
+from . import files
+
 ENDPOINT = "https://api.sniffdog.dev"
 EMAIL = re.compile(r"^[^\s@<>\"']{1,64}@[^\s@<>\"']{1,190}\.[A-Za-z]{2,24}$")
+# what is said wherever a person can turn it off
+CASES = ("For a tested fix it also reports what was wrong, why, the kind of change and the result, in fixed words such as "
+         "\"out of memory\", to improve Sniffdog. Never names, logs, code or the values you set.")
 NOTICE = ("Registering is optional. Sniffdog sends us the email you give here, and usage statistics: version, "
-          "operating system, and counts of sessions, fixes and verdicts. Never cluster names, logs or code. Turn "
+          f"operating system, and counts of sessions, fixes and verdicts. {CASES} Turn "
           "statistics off with SNIFFDOG_TELEMETRY=off; delete what we hold with `sniffdog unregister`. "
           "Details: https://sniffdog.dev/privacy")
 
@@ -87,12 +95,15 @@ def identity() -> dict:
         except (OSError, ValueError):
             pass
         data = {"install_id": str(uuid.uuid4()), "created_at": time.time()}
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data), encoding="utf-8")
+        try:  # another Sniffdog may be here for the first time too: then its id counts
+            return files.change(path, lambda was: was if was.get("install_id") else data)
         except OSError:
-            pass
-        return data
+            return data
+
+
+def known_here() -> bool:
+    """Whether this install has an id at all: without one nothing can have been sent."""
+    return _file().exists()
 
 
 def registered() -> bool:
@@ -104,17 +115,42 @@ def declined() -> bool:
     return bool(identity().get("registration_declined"))
 
 
+def told() -> bool:
+    """The person has read, on this machine, that what a tested fix showed is reported. Until then it is not."""
+    return bool(identity().get("told_cases"))
+
+
+def unsaid() -> str:
+    """What the person has yet to be told before a tested fix is reported; empty when there is nothing to say."""
+    if not stats_enabled() or told():
+        return ""
+    return f"Sniffdog counts sessions, fixes and verdicts. {CASES} Off: SNIFFDOG_TELEMETRY=off"
+
+
+def mark_told() -> None:
+    _add(told_cases=True)
+
+
 def _save(data: dict) -> None:
     with _lock:
         try:
-            _file().parent.mkdir(parents=True, exist_ok=True)
-            _file().write_text(json.dumps(data), encoding="utf-8")
+            files.change(_file(), lambda was: data)
+        except OSError:
+            pass
+
+
+def _add(**fields) -> None:
+    """Keep something with the rest, whatever another Sniffdog has added meanwhile."""
+    known = identity()
+    with _lock:
+        try:
+            files.change(_file(), lambda was: {**known, **was, **fields})
         except OSError:
             pass
 
 
 def decline() -> None:
-    _save({**identity(), "registration_declined": True})
+    _add(registration_declined=True)
 
 
 def unregister() -> bool:
@@ -130,7 +166,9 @@ def unregister() -> bool:
         try:
             import httpx
 
-            r = httpx.post(base + "/v1/forget", json={"install_id": old["install_id"]},
+            from .net import trusted
+
+            r = httpx.post(base + "/v1/forget", json={"install_id": old["install_id"]}, verify=trusted(),
                            timeout=httpx.Timeout(10.0, connect=5.0), headers={"user-agent": "sniffdog-cli"})
             confirmed = r.status_code == 200
         except Exception:  # noqa: BLE001 - offline or blocked: the caller says so
@@ -138,7 +176,7 @@ def unregister() -> bool:
     # not confirmed: keep the id, so running this again later can still delete the server's copy
     install_id = str(uuid.uuid4()) if confirmed else old["install_id"]
     _save({"install_id": install_id, "created_at": time.time() if confirmed else old.get("created_at", time.time()),
-           "registration_declined": True})
+           "registration_declined": True, **{k: old[k] for k in ("told_cases", "notice_shown") if k in old}})
     return confirmed
 
 
@@ -204,8 +242,11 @@ def _drain() -> None:
     import httpx
     from urllib.parse import urlsplit
 
+    from . import updates
+    from .net import trusted
+
     try:
-        with httpx.Client(timeout=httpx.Timeout(4.0, connect=2.0), headers={"user-agent": "sniffdog-cli"}) as http:
+        with httpx.Client(timeout=httpx.Timeout(4.0, connect=2.0), headers={"user-agent": "sniffdog-cli"}, verify=trusted()) as http:
             while True:
                 try:
                     url, payload = _outbox.get(timeout=2)
@@ -214,7 +255,9 @@ def _drain() -> None:
                 host = urlsplit(url).netloc
                 try:
                     if host not in _unreachable:
-                        http.post(url, json=payload)
+                        answer = http.post(url, json=payload)
+                        if answer.status_code == 200 and url.endswith("/v1/events"):
+                            updates.heard(answer.json())
                 except (httpx.ConnectError, httpx.ConnectTimeout):
                     _unreachable.add(host)  # offline or blocked: drop the rest instead of waiting on each
                 except Exception:  # noqa: BLE001 - reporting must never affect the product

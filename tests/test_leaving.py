@@ -114,6 +114,35 @@ def test_what_could_not_be_read_is_never_a_go():
     assert judge(brief([finding("broken")], notes=["no permission to read shop"]))["answer"] == "stay"  # what is known still counts
 
 
+def without(checks, why="no permission", kind="nodes", ran=61):
+    """A brief of which some checks could not be made."""
+    b = brief(checked=ran)
+    b["cluster"]["not_checked"] = [{"check": f"c{i}", "area": "nodes", "why": f"{kind}: {why}", "unread": {kind: why}} for i in range(checks)]
+    return b
+
+
+def test_a_go_says_what_it_could_not_see():
+    """Many people may not read nodes, and never will: they get an answer, and are told how far it reaches."""
+    a = judge(without(19))
+    assert a["answer"] == "go" and a["sentence"].startswith("Go, as far as I can see. Nothing in the part I could read")
+    assert a["unseen"][0] == "19 of 80 checks could not be made: your account may not read nodes."
+
+
+@pytest.mark.parametrize("b", [
+    without(3, why="the API server said 503"),  # what answers every day does not answer now
+    without(2, why="no answer in time", kind="deployments"), without(1, kind="pods"),  # the workloads themselves
+    without(41, ran=39)])  # less was seen than not
+def test_too_little_seen_is_no_go(b):
+    a = judge(b)
+    assert a["answer"] == "unsure" and "could not be read" in a["sentence"] and "checks could not be made" in a["unseen"][0]
+
+
+def test_what_a_cluster_does_not_have_is_not_missed():
+    old = without(5, why="this cluster does not have it", kind="gateways")
+    old["cluster"]["not_checked"].append({"check": "x", "area": "nodes", "why": "needs Prometheus"})
+    assert judge(old)["sentence"].startswith("Go. Nothing I can see")
+
+
 def test_a_service_that_kept_dying_today_is_named_unless_it_was_changed_since():
     a = judge(brief(casualties=[death()]))
     assert a["answer"] == "go" and a["sentence"] == "You can go, but shop/cart may call you back." and "tune shop/cart" in screen(a)
@@ -244,7 +273,7 @@ def test_the_command_for_real(cluster, home):  # noqa: F811
     shown = CliRunner().invoke(cli.app, ["bye"], env={"COLUMNS": "160"})
     assert shown.exit_code == 0 and "Not yet." in shown.output and "shop/cart" in shown.output, shown.output
     data = json.loads(CliRunner().invoke(cli.app, ["bye", "--json"]).stdout)
-    assert data["answer"] == "stay" and data["stay"][0]["title"].startswith("shop/cart")
+    assert data["answer"] == "stay" and "shop/cart" in data["stay"][0]["title"]
     wrong = CliRunner().invoke(cli.app, ["bye", "--until", "soon"])
     assert wrong.exit_code == 2 and "07:30" in wrong.output
 
@@ -253,4 +282,4 @@ def test_the_same_answer_for_agents(cluster, home):  # noqa: F811
     from sniffdog import look
 
     a = look.can_i_leave("14h")
-    assert a["answer"] == "stay" and a["will_not_wait"][0]["title"].startswith("shop/cart") and not (home / "bye.json").exists()
+    assert a["answer"] == "stay" and "shop/cart" in a["will_not_wait"][0]["title"] and not (home / "bye.json").exists()

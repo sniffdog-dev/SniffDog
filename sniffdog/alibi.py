@@ -206,13 +206,16 @@ def rollouts(replicasets: list[dict], since: float) -> list[dict]:
     """Every rollout that began in the window: the Deployment, when, its pod hash, the one before, what changed."""
     from backend.harness.casualties import ts
     from backend.harness.undo import describe_template
+    from backend.harness.workload import copy_name, is_copy
 
     by: dict[tuple[str, str], list] = {}
     for rs in replicasets:
+        if is_copy(rs):  # a test's own copies come and go: that is no rollout
+            continue
         meta = rs.get("metadata") or {}
         owner = next((r.get("name") for r in meta.get("ownerReferences") or [] if r.get("kind") == "Deployment"), None)
         made = ts(meta.get("creationTimestamp"))
-        if owner and made:
+        if owner and made and not copy_name(owner):
             by.setdefault((meta.get("namespace", ""), owner), []).append((made, rs))
     out = []
     for (ns, name), all_ in by.items():
@@ -232,16 +235,18 @@ def rollouts(replicasets: list[dict], since: float) -> list[dict]:
     return sorted(out, key=lambda r: r["at"])
 
 
-def _series(metrics, source, entity: str, metric: str, start: float, end: float, step: float,
+def _series(metrics, entity: str, metric: str, start: float, end: float, step: float,
             pods: tuple[str, str] | None = None) -> list[float | None]:
     """A named metric over time; with ``pods`` (deployment, pod hash) only that version's pods. An error rate with
     requests and no errors at all has no series in Prometheus: that is zero, not missing."""
+    from backend.harness.kinds import pod_names
+
     def q(name: str) -> list[float | None]:
-        text = source.query_for(entity, name)
+        text = metrics.query_for(entity, name)
         if text is None:
             return []
         if pods:
-            text = text.replace(f"{pods[0]}-[a-z0-9]+-[a-z0-9]+", f"{pods[0]}-{pods[1]}-[a-z0-9]+")
+            text = text.replace(pod_names(pods[0]), pod_names(*pods))
         return metrics.range(text, start, end, step)
 
     got = q(metric)
@@ -285,11 +290,11 @@ def was_it_me(namespace: str, deployment: str, symptom: str = "", metric: str = 
     sets = [i for ns in {namespace, s_ns} for i in _items(k.apps.list_namespaced_replica_set(ns))]
     rolled = rollouts(sets, begin)
     mine = [r for r in rolled if r["namespace"] == namespace and r["deployment"] == deployment]
-    source, entity = metrics.endpoint.source(), k8s_entity_id(s_ns, s_dep)
+    entity = k8s_entity_id(s_ns, s_dep)
     times = [begin + i * step for i in range(int(round(span / step)) + 1)]
     start, used, any_data = None, metric or CANDIDATES[0], False
     for name in ([metric] if metric else CANDIDATES):
-        values = _series(metrics, source, entity, name, begin, end, step)
+        values = _series(metrics, entity, name, begin, end, step)
         any_data = any_data or any(v is not None for v in values)
         start = onset(times, values, FLOOR.get(name, 0.0), step)
         if start is not None:
@@ -306,7 +311,7 @@ def was_it_me(namespace: str, deployment: str, symptom: str = "", metric: str = 
         lo, hi = rollout["at"], min(end, rollout["at"] + OVERLAP_SECONDS)
         if hi - lo >= 120:
             fine = max(15.0, (hi - lo) / 120)
-            old, new = (_series(metrics, source, entity, used, lo, hi, fine, (deployment, h))
+            old, new = (_series(metrics, entity, used, lo, hi, fine, (deployment, h))
                         for h in (rollout["previous_hash"], rollout["hash"]))
             compared = side_by_side(old, new, FLOOR.get(used, 0.0))
     words = f"{hours:g} hours"

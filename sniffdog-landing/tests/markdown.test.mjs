@@ -8,11 +8,17 @@ import { markdown } from '../scripts/markdown.mjs';
 const md = (html) => markdown(`<main>${html}</main>`, { site: 'https://sniffdog.dev' }).trim();
 
 test('headings, links, code and lists', () => {
-  assert.equal(md('<h2><a href="#x">Set up</a></h2><p>Run <code>a &lt;b&gt;</code>, then <a href="/docs">read</a>.</p><ol><li>One</li><li>Two</li></ol>'),
+  assert.equal(md('<h2><a href="#x" class="anchor">Set up</a></h2><p>Run <code>a &lt;b&gt;</code>, then <a href="/docs">read</a>.</p><ol><li>One</li><li>Two</li></ol>'),
     '## Set up\n\nRun `a <b>`, then [read](https://sniffdog.dev/docs).\n\n1. One\n2. Two');
+});
+test('a list that goes on after a command keeps its numbers', () => {
+  assert.equal(md('<ol start="3"><li>Three</li><li>Four</li></ol>'), '3. Three\n4. Four');
 });
 test('a link that is relative to its page gets the whole address', () => {
   assert.equal(markdown('<main><p><a href="?code=X#team">Use it</a></p></main>', { site: 'https://sniffdog.dev', path: '/pricing' }).trim(), '[Use it](https://sniffdog.dev/pricing?code=X#team)');
+});
+test('a link to a part of the same page keeps its address', () => {
+  assert.equal(markdown('<main><p>See <a href="#cost">the cost</a>.</p></main>', { site: 'https://sniffdog.dev', path: '/docs/install' }).trim(), 'See [the cost](https://sniffdog.dev/docs/install#cost).');
 });
 test('code keeps its lines, and buttons are left out', () => {
   assert.equal(md('<figure><figcaption>Terminal<button>Copy</button></figcaption><pre><code>a\n  b</code></pre></figure>'), 'Terminal\n\n```\na\n  b\n```');

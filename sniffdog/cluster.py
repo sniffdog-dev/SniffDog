@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 import re
 import time
-from datetime import datetime, timezone
 from typing import Callable
 
-from backend.harness import kube, views
+from backend.harness import kinds, kube, views
+from backend.harness.casualties import ts as seconds_of
+from backend.harness.checks.base import event_time
 from backend.harness.masking import mask_text
 from backend.harness.model import sanitize_log_lines
 from backend.harness.sandboxes import referenced
@@ -30,14 +30,16 @@ CONFIG_MAPS = 6  # ConfigMaps read for one workload
 # what an agent may call each kind; Secrets are deliberately not among them
 _KINDS = {
     "pod": "pod", "pods": "pod", "po": "pod", "deployment": "deployment", "deployments": "deployment",
-    "deploy": "deployment", "event": "event", "events": "event", "service": "service", "services": "service",
+    "deploy": "deployment", "statefulset": "statefulset", "statefulsets": "statefulset", "sts": "statefulset",
+    "daemonset": "daemonset", "daemonsets": "daemonset", "ds": "daemonset", "event": "event", "events": "event", "service": "service", "services": "service",
     "svc": "service", "configmap": "configmap", "configmaps": "configmap", "cm": "configmap",
     "replicaset": "replicaset", "replicasets": "replicaset", "rs": "replicaset", "networkpolicy": "networkpolicy",
     "networkpolicies": "networkpolicy", "netpol": "networkpolicy", "resourcequota": "resourcequota",
     "resourcequotas": "resourcequota", "quota": "resourcequota",
 }
-_LISTABLE = ("pods, deployments, events, services, configmaps, replicasets, networkpolicies or resourcequotas")
-_DESCRIBABLE = "deployment, pod, service, configmap, networkpolicy or resourcequota"
+_LISTABLE = ("pods, deployments, statefulsets, daemonsets, events, services, configmaps, replicasets, networkpolicies or "
+             "resourcequotas")
+_DESCRIBABLE = "deployment, statefulset, daemonset, pod, service, configmap, networkpolicy or resourcequota"
 
 
 class ToolProblem(RuntimeError):
@@ -80,9 +82,11 @@ def _cap(text: str) -> str:
 
 
 def _age(ts) -> str:
-    if not ts:
+    """How long ago a time in the API's form was, to one unit."""
+    at = seconds_of(ts)
+    if not at:
         return "-"
-    secs = (datetime.now(timezone.utc) - ts).total_seconds()
+    secs = max(0.0, time.time() - at)
     for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
         if secs >= n:
             return f"{int(secs // n)}{unit}"
@@ -132,21 +136,22 @@ class ClusterReader:
         A value from a Secret is never read. Any other is shown only when it is plainly harmless (a number, a size, a time,
         a switch): a list of names that mean "secret" is never complete."""
         _, apps = self._clients()
-        spec = apps.read_namespaced_deployment(deployment, namespace, _request_timeout=5).spec.template.spec
-        c = next(c for c in spec.containers if c.name == container)
+        kind, plain = kinds.split(deployment)
+        found = views.as_dict(getattr(apps, kinds.READ[kind])(plain, namespace, _request_timeout=5))
+        c = next(c for c in found["spec"]["template"]["spec"]["containers"] if c["name"] == container)
 
         def now(kind: str, name: str = "") -> str:
             if kind == "image":
-                return c.image or "(not set)"
+                return c.get("image") or "(not set)"
             if kind in ("limit", "request"):
-                return str((getattr(c.resources, f"{kind}s", None) or {}).get(name) or f"(no {kind})")
-            e = next((e for e in c.env or [] if e.name == name), None)
+                return str(((c.get("resources") or {}).get(f"{kind}s") or {}).get(name) or f"(no {kind})")
+            e = next((e for e in c.get("env") or [] if e.get("name") == name), None)
             if e is None:
-                return "(not set here)" if c.env_from else "(not set)"
-            if e.value_from:
-                return ("(from a Secret)" if e.value_from.secret_key_ref else
-                        "(from a ConfigMap)" if e.value_from.config_map_key_ref else "(from the pod)")
-            value = str(e.value or "")
+                return "(not set here)" if c.get("envFrom") else "(not set)"
+            if source := e.get("valueFrom"):
+                return ("(from a Secret)" if source.get("secretKeyRef") else
+                        "(from a ConfigMap)" if source.get("configMapKeyRef") else "(from the pod)")
+            value = str(e.get("value") or "")
             return value if _HARMLESS.fullmatch(value) and not _SECRET_NAME.search(name) else "(hidden)" if value else "(empty)"
 
         return now
@@ -156,19 +161,28 @@ class ClusterReader:
         core, apps = self._clients()
         asked = kind
         kind = _KINDS.get(kind.lower(), kind.lower())
-        lines = []
+        lines, failing = [], set()
         if kind == "pod":
-            for p in core.list_namespaced_pod(namespace).items:
-                st = p.status.container_statuses or []
-                restarts = sum(c.restart_count for c in st)
-                ready = sum(1 for c in st if c.ready)
-                reason = next((c.state.waiting.reason for c in st if c.state and c.state.waiting), p.status.phase)
-                lines.append(f"{p.metadata.name}  {ready}/{len(st)}  {reason}  restarts={restarts}  "
-                             f"age={_age(p.metadata.creation_timestamp)}")
+            for p in views.as_dict(core.list_namespaced_pod(namespace)).get("items") or []:
+                status = p.get("status") or {}
+                st = status.get("containerStatuses") or []
+                restarts = sum(c.get("restartCount") or 0 for c in st)
+                ready = sum(1 for c in st if c.get("ready"))
+                waiting = [w["reason"] for c in st if (w := (c.get("state") or {}).get("waiting")) and w.get("reason")]
+                lines.append(f"{p['metadata']['name']}  {ready}/{len(st)}  {next(iter(waiting), status.get('phase'))}  "
+                             f"restarts={restarts}  age={_age(p['metadata'].get('creationTimestamp'))}")
+                if ready < len(st) and (restarts or waiting and waiting[0] not in ("ContainerCreating", "PodInitializing")):
+                    failing |= {o["name"] for o in p["metadata"].get("ownerReferences") or [] if o.get("kind") == "ReplicaSet"}
+            lines = self._what_changed_for(namespace, failing) + lines
         elif kind == "deployment":
-            for d in apps.list_namespaced_deployment(namespace).items:
-                lines.append(f"{d.metadata.name}  ready={d.status.ready_replicas or 0}/{d.spec.replicas}  "
-                             f"age={_age(d.metadata.creation_timestamp)}")
+            for d in views.as_dict(apps.list_namespaced_deployment(namespace)).get("items") or []:
+                lines.append(f"{d['metadata']['name']}  ready={(d.get('status') or {}).get('readyReplicas') or 0}/"
+                             f"{(d.get('spec') or {}).get('replicas')}  age={_age(d['metadata'].get('creationTimestamp'))}")
+        elif kind in kinds.KINDS:
+            for w in views.as_dict(getattr(apps, kinds.LIST[kind])(namespace)).get("items") or []:
+                seen = kinds.like_deployment(kind, w)
+                lines.append(f"{w['metadata']['name']}  ready={(seen.get('status') or {}).get('readyReplicas') or 0}/"
+                             f"{seen['spec'].get('replicas')}")
         elif kind == "event":
             return self.events(namespace)
         elif kind == "service":
@@ -206,20 +220,50 @@ class ClusterReader:
             return f"unsupported kind '{asked}': use {_LISTABLE}"
         return _cap("\n".join(lines) or f"no {kind}s in {namespace}" + self._others(kind))
 
+    def _what_changed_for(self, namespace: str, failing: set[str]) -> list[str]:
+        """What the version changed whose pods fail, first of all: it is the usual cause, and not every model thinks of looking."""
+        if not failing:
+            return []
+        from backend.harness.undo import describe_template
+
+        try:
+            sets = views.as_dict(self._clients()[1].list_namespaced_replica_set(namespace)).get("items") or []
+        except Exception:  # noqa: BLE001 - only a hint
+            return []
+        of: dict[str, list[dict]] = {}
+        for rs in sets:
+            for o in rs["metadata"].get("ownerReferences") or []:
+                if o.get("kind") == "Deployment":
+                    of.setdefault(o["name"], []).append(rs)
+        out = []
+        for name, versions in sorted(of.items()):
+            versions = sorted((v for v in versions if views.revision_of(v)), key=lambda v: int(views.revision_of(v)))
+            if len(versions) < 2 or versions[-1]["metadata"]["name"] not in failing:
+                continue
+            new, old = versions[-1], versions[-2]
+            words = describe_template(*(T["spec"].get("template") or {} for T in (old, new)))
+            ready = (old.get("status") or {}).get("readyReplicas") or 0
+            out.append(mask_text(f"CHANGED: the failing pods of {name} run its newest version, revision {views.revision_of(new)} "
+                                 f"({_age(new['metadata'].get('creationTimestamp'))} ago), which changed: {', '.join(words)}. "
+                                 + (f"{ready} pods of the version before are still ready" if ready else "No pod of the version before runs any more"), random=False))
+        return out[:5]
+
     def _everywhere(self, kind: str, name: str = "") -> dict[str, list[str]]:
         """Such objects by namespace, the cluster's own left out. Empty when that can't be read."""
         try:
             core, apps = self._clients()
             read = {"deployment": getattr(apps, "list_deployment_for_all_namespaces", None),
+                    "statefulset": getattr(apps, "list_stateful_set_for_all_namespaces", None),
+                    "daemonset": getattr(apps, "list_daemon_set_for_all_namespaces", None),
                     "pod": getattr(core, "list_pod_for_all_namespaces", None),
                     "service": getattr(core, "list_service_for_all_namespaces", None)}.get(kind)
             if read is None:
                 return {}
             found = read(field_selector=f"metadata.name={name}") if name else read(limit=500)
             out: dict[str, list[str]] = {}
-            for i in found.items:
-                if name in ("", i.metadata.name) and (name or not i.metadata.namespace.startswith("kube-")):
-                    out.setdefault(i.metadata.namespace, []).append(i.metadata.name)
+            for meta in (i["metadata"] for i in views.as_dict(found).get("items") or []):
+                if name in ("", meta["name"]) and (name or not meta["namespace"].startswith("kube-")):
+                    out.setdefault(meta["namespace"], []).append(meta["name"])
             return out
         except Exception:  # noqa: BLE001 - only a hint: many accounts may read their own namespaces only
             return {}
@@ -250,20 +294,20 @@ class ClusterReader:
         core, apps = self._clients()
         asked = kind
         kind = _KINDS.get(kind.lower(), kind.lower())
-        if kind == "deployment":
-            return self._describe_deployment(views.as_dict(apps.read_namespaced_deployment(name, namespace)),
-                                             namespace)
+        if kind in kinds.KINDS:
+            return self._describe_workload(kind, views.as_dict(getattr(apps, kinds.READ[kind])(name, namespace)), namespace)
         if kind == "pod":
-            p = core.read_namespaced_pod(name, namespace)
+            p = views.as_dict(core.read_namespaced_pod(name, namespace))
+            status = p.get("status") or {}
             info = {
-                "phase": p.status.phase, "node": p.spec.node_name,
+                "phase": status.get("phase"), "node": (p.get("spec") or {}).get("nodeName"),
                 "containers": [{
-                    "name": c.name, "ready": c.ready, "restarts": c.restart_count,
-                    "state": _state(c.state), "last_state": _state(c.last_state),
-                } for c in (p.status.container_statuses or [])],
-                "conditions": [views.compact({"type": c.type, "status": c.status,
-                                              "message": _why(c) if c.status != "True" else None})
-                               for c in (p.status.conditions or [])],
+                    "name": c.get("name"), "ready": c.get("ready"), "restarts": c.get("restartCount") or 0,
+                    "state": _state(c.get("state")), "last_state": _state(c.get("lastState")),
+                } for c in status.get("containerStatuses") or []],
+                "conditions": [views.compact({"type": c.get("type"), "status": c.get("status"),
+                                              "message": _why(c) if c.get("status") != "True" else None})
+                               for c in status.get("conditions") or []],
             }
         elif kind == "service":
             svc = views.as_dict(core.read_namespaced_service(name, namespace))
@@ -282,8 +326,8 @@ class ClusterReader:
         lines = "\n".join(f"- {f}" for f in findings(kind, info))
         return _cap(f"FINDINGS:\n{lines}\n\nDETAIL:\n{_json(info)}")
 
-    def around(self, dep: dict, namespace: str, *, config_values: bool = False) -> dict:
-        """What surrounds a Deployment (given as API JSON): the Services for it with their endpoints, the ConfigMaps
+    def around(self, dep: dict, namespace: str, *, config_values: bool = False, kind: str = "deployment") -> dict:
+        """What surrounds a workload (given as API JSON): the Services for it with their endpoints, the ConfigMaps
         it reads and its revision history. A kind that cannot be read is said to be so, never left out."""
         core, apps = self._clients()
         name, labels = dep.get("metadata", {}).get("name", ""), views.template_labels(dep)
@@ -313,13 +357,15 @@ class ClusterReader:
             return out
 
         history = extra(lambda: views.history_view(dep, views.as_dict(
-            apps.list_namespaced_replica_set(namespace)).get("items") or []))
+            apps.list_namespaced_replica_set(namespace)).get("items") or []) if kind == "deployment" else
+            views.kept_history_view(dep, views.as_dict(apps.list_namespaced_controller_revision(namespace)).get("items") or []))
         return views.compact({"services": extra(services), "config_maps": config_maps(), "history": history})
 
-    def _describe_deployment(self, dep: dict, namespace: str) -> str:
-        others = self.around(dep, namespace)
+    def _describe_workload(self, kind: str, dep: dict, namespace: str) -> str:
+        others = self.around(dep, namespace, kind=kind)
+        seen = kinds.like_deployment(kind, dep)
         for limit in (views.VALUE_LIMIT, 60, 24):  # long settings are shortened before anything is cut off
-            info = {**views.deployment_view(dep, limit=limit), **others}
+            info = {**views.deployment_view(seen, limit=limit), **others}
             lines = "\n".join(f"- {f}" for f in findings("deployment", info))
             text = f"FINDINGS:\n{lines}\n\nDETAIL:\n{_json(info)}"
             if len(text) <= MAX_CHARS:
@@ -329,7 +375,15 @@ class ClusterReader:
     @_explained
     def logs(self, pod: str, namespace: str = "default", tail: int = 200, previous: bool = False) -> str:
         core, _ = self._clients()
-        raw = core.read_namespaced_pod_log(pod, namespace, tail_lines=min(max(tail, 1), 1000), previous=previous)
+        try:
+            raw = core.read_namespaced_pod_log(pod, namespace, tail_lines=min(max(tail, 1), 1000), previous=previous)
+        except Exception as exc:
+            if (getattr(exc, "status", None) or 0) < 500:
+                raise
+            # the API server answers; it is the machine with the pod on it that doesn't, or not for logs
+            raise ToolProblem(f"The logs of {namespace}/{pod} can't be read now: the node it runs on does not hand them out. The cluster itself "
+                              "answers", "Go on without them: describe_workload, k8s_events and what_changed show the cause of most crashes. "
+                                         f"`kubectl -n {namespace} get pod {pod} -o wide` names the node") from exc
         lines = sanitize_log_lines((raw or "").splitlines()[-tail:])
         text = mask_text("\n".join(lines), random=False)
         return _cap(text or "(no log lines)")
@@ -337,13 +391,14 @@ class ClusterReader:
     @_explained
     def events(self, namespace: str = "default", name: str | None = None) -> str:
         core, _ = self._clients()
-        evs = core.list_namespaced_event(namespace).items
-        if name:
-            evs = [e for e in evs if e.involved_object and (e.involved_object.name or "").startswith(name)]
-        evs.sort(key=lambda e: e.last_timestamp or e.event_time or e.metadata.creation_timestamp
-                 or datetime.min.replace(tzinfo=timezone.utc))
-        lines = [f"{_age(e.last_timestamp)}  {e.type}  {e.reason}  {e.involved_object.kind}/{e.involved_object.name}: "
-                 f"{e.message}" for e in evs[-30:]]
+        rows = []
+        for e in views.as_dict(core.list_namespaced_event(namespace)).get("items") or []:
+            about = e.get("involvedObject") or {}
+            if not name or (about.get("name") or "").startswith(name):
+                at = event_time(e)
+                rows.append((at, f"{_age(at)}  {e.get('type')}  {e.get('reason')}  {about.get('kind')}/{about.get('name')}: "
+                                 f"{e.get('message')}"))
+        lines = [line for _, line in sorted(rows, key=lambda r: r[0])[-30:]]
         text = mask_text("\n".join(sanitize_log_lines(lines)), random=False)
         return _cap(text or "no events")
 
@@ -357,17 +412,18 @@ class ClusterReader:
         return find_prometheus(self._api or kube.api_client)
 
     def promql(self, query: str) -> str:
+        from backend.harness.prometheus import trouble, why_none
+
         endpoint = self._prometheus()
         if endpoint is None:
-            raise ToolProblem("No Prometheus is connected, so there are no metrics this session.",
-                              "Install one in the cluster (for example kube-prometheus-stack), or set "
-                              "SNIFFDOG_PROMETHEUS_URL to yours.", lasting=True)
+            raise ToolProblem(*why_none(), lasting=True)
         try:
             with endpoint.client() as http:
                 body = http.get("/api/v1/query", params={"query": query}).json()
         except Exception as exc:  # noqa: BLE001
-            raise ToolProblem(f"Prometheus at {endpoint.label} did not answer ({type(exc).__name__}).",
-                              "Check that it is running, then try again.") from exc
+            problem, fix = trouble(endpoint) or (f"Prometheus at {endpoint.label} did not answer ({type(exc).__name__}).",
+                                                 "Check that it is running, then try again.")
+            raise ToolProblem(problem, fix) from exc
         if body.get("status") != "success":
             return f"query failed: {str(body.get('error') or body)[:300]}"
         data = body["data"]
@@ -432,17 +488,14 @@ def _json(info: dict) -> str:
     return json.dumps(info, separators=(", ", ": "), default=str)
 
 
-def _why(condition) -> str | None:
-    message = getattr(condition, "message", None) or getattr(condition, "reason", None)
+def _why(condition: dict) -> str | None:
+    message = condition.get("message") or condition.get("reason")
     return mask_text(str(message))[:300] if message else None
 
 
-def _state(state) -> dict | None:
-    if not state:
-        return None
+def _state(state: dict | None) -> dict | None:
     for k in ("running", "waiting", "terminated"):
-        s = getattr(state, k, None)
-        if s:
-            return {k: {"reason": getattr(s, "reason", None), "exit_code": getattr(s, "exit_code", None),
-                        "message": mask_text(getattr(s, "message", None) or "")[:200] or None}}
+        if s := (state or {}).get(k):
+            return {k: {"reason": s.get("reason"), "exit_code": s.get("exitCode"),
+                        "message": mask_text(s.get("message") or "")[:200] or None}}
     return None

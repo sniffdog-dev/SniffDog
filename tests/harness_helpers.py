@@ -62,6 +62,29 @@ class FakeClock:
         self.t += dt
 
 
+class PodReadings:
+    """What Prometheus also gives: each side pod by pod. For a fake that knows a side only as a whole, its value is
+    shared by ``pods_a_side`` pods that differ from each other by about ``pod_spread``, always in the same way."""
+
+    pods_a_side = 3
+    pod_spread = 0.02
+
+    async def read_pods(self, entity: str, metric: str) -> dict[str, float]:
+        whole = await self.read(entity, metric)
+        if whole is None:
+            return {}
+        middle = (self.pods_a_side - 1) / 2
+        return {f"{entity}-{i}": whole * (1 + self.pod_spread * (i - middle)) for i in range(self.pods_a_side)}
+
+    async def read_traffic(self, entity: str) -> dict[str, float]:
+        return {}
+
+    async def known_spread(self, entity: str, metric: str, **window):
+        from backend.harness.spread import Spread
+
+        return Spread(self.pod_spread, 6.0, 8)
+
+
 class ScriptedMetrics:
     """metric values as a function of time; `applied_at` is set when the executor applies a change."""
 

@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, replace
 
 from . import guard_context as C
-from . import terms
+from . import names, terms
 
 HALF_LIFE_DAYS = 90
 DAY = 86400.0
@@ -19,6 +19,7 @@ DAY = 86400.0
 WEIGHT = {"did not hold": 1.3, "held": 1.2, "made things worse": 1.2, "not proven": 1.0, "declined": 1.0, "proven": 1.0, "weak proof": 0.6,
           "improved": 0.6}
 FAILED = ("did not hold", "made things worse", "not proven", "declined")
+LEFT_OPEN = "the question was left without an answer"  # ctrl-c or a closed window at an approval: a no to nothing
 
 _cache: dict[str, tuple] = {}  # path -> (what the file looked like, its lessons)
 
@@ -67,9 +68,10 @@ def _lesson(row: dict, sub: dict | None) -> Lesson | None:
         return None
     shipped = (sub or {}).get("promotion") == "applied"
     came_back = detail.get("came_back") or {}
-    held = detail.get("held") or {}
+    held = detail.get("held") if isinstance(detail.get("held"), dict) else {}  # a text there says why a run was put off
     status, tail = row["outcome"], ""
-    if row["recurred_count"]:
+    reached = sub is None or sub.get("promotion") in ("applied", "applied_as_test")  # only what reached production can come back
+    if row["recurred_count"] and reached:
         result = "did not hold"
         after = came_back.get("after_s")
         tail = f"looked good and {'shipped' if shipped else 'was applied'}, but the trouble came back" + (
@@ -84,13 +86,15 @@ def _lesson(row: dict, sub: dict | None) -> Lesson | None:
         if shipped:
             tail += ", shipped, and no return seen since"
         elif (sub or {}).get("promotion") == "rolled_back":
-            result, tail = "not proven", "proven on a copy, but put back after it shipped"
+            result, tail = "not proven", "helped in a test, but was put back after it shipped"
     elif status == "refuted":
         result = tail = "not proven"
     elif status == "aborted":
         result = tail = "made things worse"
     elif status == "rejected":
         result, why = "declined", str(detail.get("detail") or "").split(": ", 1)[-1][:140]
+        if why == LEFT_OPEN or why.startswith(C.WITHDRAWN):  # nobody said no: a chat was closed, or an agent took it back for a better one
+            return None
         tail = "declined by a person" + (f": {why}" if why else "")
     else:
         return None  # it could not tell: nothing to learn
@@ -102,7 +106,7 @@ def _lesson(row: dict, sub: dict | None) -> Lesson | None:
     of = ", ".join(terms.WORDS[k] for k in sorted(trouble))
     ns, dep = actions[0].get("namespace") or "", actions[0].get("target") or ""
     return Lesson((sub or {}).get("id") or row["id"], ns, dep, change, result,
-                  f"{ns}/{dep}: {change}{f' (for {of})' if of else ''}: {tail}", at, frozenset(trouble), _parts(actions),
+                  f"{names.where(ns, dep)}: {change}{f' (for {of})' if of else ''}: {tail}", at, frozenset(trouble), _parts(actions),
                   str(detail.get("cluster") or ""))
 
 
@@ -139,7 +143,8 @@ def about(workloads: list[tuple[str, str]], symptoms: set[str], limit: int = 3, 
     taught elsewhere. The same change on the same workload is told once, as it went last."""
     now, best = now or time.time(), {}
     for it in everything():
-        here = not _elsewhere(it, cluster) and any(it.deployment == dep and (not ns or it.namespace == ns) for ns, dep in workloads)
+        here = not _elsewhere(it, cluster) and any(
+            names.same(it.deployment, dep) and (not ns or it.namespace == ns) for ns, dep in workloads)
         shared = bool(it.symptoms & symptoms)
         if not here and not shared:
             continue
@@ -160,7 +165,7 @@ def failed_before(namespace: str, deployment: str, change: list[dict], cluster: 
     if not mine:
         return None
     for it in everything():
-        if (it.namespace, it.deployment) == (namespace, deployment) and mine <= it.parts and not _elsewhere(it, cluster):
+        if it.namespace == namespace and names.same(it.deployment, deployment) and mine <= it.parts and not _elsewhere(it, cluster):
             return it if it.result in FAILED and it.parts == mine else None
     return None
 

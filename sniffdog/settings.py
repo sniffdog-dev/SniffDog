@@ -14,6 +14,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import files
 from . import guard_context as C
 
 OFF, ON = ("off", "0", "false", "no"), ("on", "1", "true", "yes")
@@ -46,7 +47,8 @@ ALL: tuple[Setting, ...] = (
             "Notes are found even when you ask in other words, with a small model that runs on this machine.",
             "Notes are found by their words only.", ("SNIFFDOG_MEMORY_VECTORS",)),
     Setting("learn", "Memory", "Learn from investigations that went wrong",
-            "Sniffdog works on its own mistakes in the background. This uses your AI model, within a small daily limit.",
+            "Sniffdog works on its own mistakes in the background. This uses your AI model, within a small daily limit. With a model on "
+            "this computer it waits until you switch it on yourself: `sniffdog settings learn on`.",
             "Nothing runs in the background and nothing is spent on learning.", ("SNIFFDOG_LEARN",)),
     Setting("thinking", "The model", "How it thinks", "How much the model thinks before it answers. More thinking costs more.",
             env=("SNIFFDOG_AGENT_THINKING",), choices=("default", "off", "between", "adaptive"), default="default"),
@@ -65,7 +67,8 @@ ALL: tuple[Setting, ...] = (
             "Between midnight and early morning, answers are shorter and prefer what lets you go back to bed.",
             "Answers are the same at any hour.", ("CLAUDE_PLUGIN_OPTION_NIGHT_MODE", "SNIFFDOG_NIGHT_MODE")),
     Setting("counts", "Sniffdog itself", "Count usage anonymously",
-            "Sessions, fixes and verdicts are counted. Never cluster names, logs or code.", "Nothing is counted.",
+            "Sessions, fixes and verdicts are counted, and what a tested fix showed is reported in fixed words, such as "
+            "\"out of memory\". Never names, logs, code or the values you set.", "Nothing is counted or reported.",
             ("DO_NOT_TRACK", "SNIFFDOG_TELEMETRY")),
 )
 _BY_KEY = {s.key: s for s in ALL}
@@ -101,6 +104,11 @@ def locked(key: str) -> str:
     return ""
 
 
+def chosen(key: str) -> bool:
+    """Did a person decide this, or is it only how Sniffdog comes?"""
+    return bool(locked(key)) or key in _kept()
+
+
 def value(key: str) -> str:
     s, name = find(key), locked(key)
     if key in ("thinking", "effort"):
@@ -133,12 +141,7 @@ def put(key: str, to: str) -> str:
         setattr(cfg, key, to)
         cfg.save()
         return to
-    kept = {**_kept(), key: to}
-    path = _file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_name(f"{path.name}.{os.getpid()}")
-    part.write_text(json.dumps(kept, indent=1, sort_keys=True), encoding="utf-8")
-    os.replace(part, path)
+    files.change(_file(), lambda kept: dict(sorted({**kept, key: to}.items())))
     return to
 
 

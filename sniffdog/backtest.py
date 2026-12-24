@@ -172,7 +172,11 @@ POINTLESS = ("still_dies", "too_small", "would_kill")
 
 def memory_limit(namespace: str, deployment: str, limit: str, container: str = "", days: float = 7) -> dict:
     """Replay the last days of one Deployment's container against another memory limit."""
+    from backend.harness.views import as_dict
+
     from . import kit
+    from backend.harness.kinds import pod_names
+
     from .brief_cli import _lv
 
     new = mebibytes(limit)
@@ -181,7 +185,8 @@ def memory_limit(namespace: str, deployment: str, limit: str, container: str = "
     if metrics is None:
         raise ValueError("a backtest needs a Prometheus with the workload's history, and none was found")
     if not container:
-        names = [c.name for c in k.apps.read_namespaced_deployment(deployment, namespace).spec.template.spec.containers]
+        dep = as_dict(k.apps.read_namespaced_deployment(deployment, namespace))
+        names = [c["name"] for c in dep["spec"]["template"]["spec"]["containers"]]
         if len(names) > 1:
             raise ValueError(f"say which container: {', '.join(names)}")
         container = names[0]
@@ -189,7 +194,7 @@ def memory_limit(namespace: str, deployment: str, limit: str, container: str = "
     step = max(60.0, span / MAX_POINTS)
     end = now - now % step
     start = end - span
-    sel = f'namespace="{_lv(namespace)}",pod=~"{_lv(deployment)}-[a-z0-9]+-[a-z0-9]+",container="{_lv(container)}"'
+    sel = f'namespace="{_lv(namespace)}",pod=~"{pod_names(deployment)}",container="{_lv(container)}"'
 
     def by_pod(query: str) -> dict[str, list[float | None]]:
         return {labels.get("pod", ""): vals for labels, vals in metrics.range_all(query, start, end, step)}

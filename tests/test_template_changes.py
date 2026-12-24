@@ -211,6 +211,29 @@ def test_none_of_them_is_ever_approved_automatically(action):
     assert not cluster.writes
 
 
+def test_what_has_worked_often_enough_may_start_on_copies_by_itself_and_only_there():
+    from backend.harness.memory import ClassStats
+    from backend.harness.policy import AutonomyPolicy
+
+    from .harness_helpers import prediction
+
+    for on_copies in (True, False):
+        cluster, mem = shop(), FixMemory()
+        mem.class_stats = lambda fix_class: ClassStats(fix_class, 20, 20, 0, 0.99)
+        if not on_copies:  # nobody sends it anything, as with a queue worker: a copy would do real work twice
+            del cluster.objects[("service", "shop", "checkout")]
+        h = harness(cluster, mem, autonomy=AutonomyPolicy(max_level="canary_auto"))
+        c = contract(patch(env={"MODE": "careful"})).model_copy(update={"risk": "low"})
+        mem.record_incident(prediction(entity_name="checkout", entity_id="k8s/shop/checkout"))
+        mem.add_proposed(c)
+        report = run(h.execute(c.id))
+        if on_copies:
+            assert report.status == "finished" and mem.get_attempt(c.id).approved_by == "autonomy:canary_auto"
+        else:
+            assert report.status == "awaiting_approval" and not cluster.writes
+            assert "without a person only a test on copies may start" in "; ".join(report.reasons), report.reasons
+
+
 # ── a change that cannot be copied: approval applies it, and it is never called proven ──
 
 def test_a_strategy_change_says_that_approving_it_changes_production():

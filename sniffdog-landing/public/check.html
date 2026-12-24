@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>Check a Sniffdog receipt</title>
+<style>
+:root { --paper:#eef2ec; --sheet:#f6f8f3; --grid:#dbe3d5; --grid-major:#c2cebc; --ink:#17211b; --ink-2:#4b5850;
+  --control:#7c8880; --pen:#1d45c4; --harm:#b3301a; --font:'Archivo',ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif; }
+* { box-sizing:border-box }
+body { margin:0; background:var(--paper); color:var(--ink); font:1.0625rem/1.6 var(--font); font-variant-numeric:tabular-nums }
+main { max-width:720px; margin:0 auto; padding:clamp(28px,7vw,72px) 24px 96px }
+h1 { margin:0 0 .5rem; font-size:clamp(1.9rem,5vw,2.7rem); line-height:1.08; font-stretch:115%; font-weight:760; text-wrap:balance }
+p { margin:0 0 1rem; color:var(--ink-2); max-width:60ch }
+label.drop { display:block; margin:1.75rem 0; padding:34px 24px; border:1.5px dashed var(--grid-major); border-radius:6px; background:var(--sheet); cursor:pointer }
+label.drop strong { display:block; font-weight:680 }
+label.drop.over { border-color:var(--pen) }
+label.drop:focus-within { outline:2.5px solid var(--pen); outline-offset:3px }
+input[type=file] { position:absolute; width:1px; height:1px; opacity:0 }
+#out:empty { display:none }
+.said { font-size:1.3rem; line-height:1.35; font-weight:680; color:var(--ink); max-width:none; margin:2rem 0 1.25rem }
+ol { list-style:none; margin:0; padding:0; border-top:1px solid var(--grid-major) }
+ol li { display:grid; grid-template-columns:1.6rem 1fr; gap:.4rem; padding:14px 0; border-bottom:1px solid var(--grid-major) }
+ol li b { font-weight:680 }
+ol li span { color:var(--ink-2); display:block }
+.no { color:var(--harm) } .no span { color:var(--harm) }
+.key { overflow-wrap:anywhere }
+svg { display:block; width:100%; height:auto; margin:1.5rem 0 .25rem; background:var(--sheet); border:1px solid var(--grid) }
+svg text { font:13px var(--font); fill:var(--ink-2) }
+details { margin-top:2rem } summary { cursor:pointer; font-weight:640 }
+details p { margin-top:.75rem }
+</style>
+</head>
+<body>
+<main>
+  <h1>Check a Sniffdog receipt</h1>
+  <p>Open the receipt somebody sent you. This page checks who signed it and that nobody edited it, then computes the verdict again from the readings inside. Nothing is uploaded: it all happens in this page, and it works offline.</p>
+  <label class="drop" id="drop"><strong>Choose a receipt, or drop it here</strong>An .html report or .json export from Sniffdog
+    <input type="file" id="file" accept=".html,.htm,.json"></label>
+  <div id="out" aria-live="polite"></div>
+  <details><summary>How the verdict is computed</summary>
+    <p>Every pod counts once, however long it was watched. The changed pods and the unchanged pods are compared as two groups, and the difference between them has to be larger than the differences pods of this service show by themselves. A test that stops early has to clear a higher bar than one that ran to its end. If the changed pods got clearly less traffic, or started later and had less time to fill up, that much of an improvement is not counted.</p>
+    <p>What a receipt cannot show is that the readings were really taken. That is what the signature is for: compare the key with the one the sender publishes.</p>
+  </details>
+</main>
+<script id="rules">
+'use strict';
+// The rule in backend/harness/causal.py (judge_pods) and spread.py, written a second time so that neither has to be trusted.
+const Rules = (() => {
+  const FOLLOWS = { cpu_usage: 1, cpu_throttled_pct: 1, p99_latency: 1, requests_per_second: 1, memory_usage: .5, memory_working_set: .5 };
+  const UNKNOWN = { memory_usage: .20, memory_working_set: .20, cpu_usage: .35, cpu_throttled_pct: .50 };
+  const PRIOR_DF = 6, SMALLEST = .01, LOOK_PENALTY = 1.065, ENOUGH = .5, FEWEST = 6, CONTRADICTED = 5, LONE = 2;
+  const sum = (a) => a.reduce((x, y) => x + y, 0), avg = (a) => sum(a) / a.length;
+
+  function lgamma(x) {
+    const g = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059,
+      12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7];
+    if (x < .5) return Math.log(Math.PI / Math.sin(Math.PI * x)) - lgamma(1 - x);
+    x -= 1; let a = g[0]; const t = x + 7.5;
+    for (let i = 1; i < 9; i++) a += g[i] / (x + i);
+    return .5 * Math.log(2 * Math.PI) + (x + .5) * Math.log(t) - t + Math.log(a);
+  }
+  function fraction(a, b, x) {
+    const tiny = 1e-300, ok = (v) => (Math.abs(v) > tiny ? v : tiny);
+    let c = 1, d = 1 / ok(1 - (a + b) * x / (a + 1)), h = d;
+    for (let m = 1; m < 300; m++) {
+      for (const n of [m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m)), -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1))]) {
+        d = 1 / ok(1 + n * d); c = ok(1 + n / c); h *= c * d;
+      }
+      if (Math.abs(c * d - 1) < 1e-12) break;
+    }
+    return h;
+  }
+  function incBeta(a, b, x) {
+    if (x <= 0) return 0; if (x >= 1) return 1;
+    const front = Math.exp(lgamma(a + b) - lgamma(a) - lgamma(b) + a * Math.log(x) + b * Math.log1p(-x));
+    return x < (a + 1) / (a + b + 2) ? front * fraction(a, b, x) / a : 1 - front * fraction(b, a, 1 - x) / b;
+  }
+  const tCdf = (t, df) => { const tail = .5 * incBeta(df / 2, .5, df / (df + t * t)); return t >= 0 ? 1 - tail : tail; };
+  function tQuantile(p, df) {
+    df = Math.max(df, 1); if (p < .5) return -tQuantile(1 - p, df);
+    let lo = 0, hi = 1; while (tCdf(hi, df) < p && hi < 1e6) hi *= 2;
+    for (let i = 0; i < 80; i++) { const m = (lo + hi) / 2; if (tCdf(m, df) < p) lo = m; else hi = m; }
+    return (lo + hi) / 2;
+  }
+  function erfc(x) {
+    if (x < 0) return 2 - erfc(-x);
+    if (x < 2.5) { let s = x, t = x; for (let n = 1; n < 200; n++) { t *= -x * x / n; const d = t / (2 * n + 1); s += d; if (Math.abs(d) < 1e-18) break; } return 1 - 2 / Math.sqrt(Math.PI) * s; }
+    let f = 0; for (let k = 80; k > 0; k--) f = k / 2 / (x + f);
+    return Math.exp(-x * x) / Math.sqrt(Math.PI) / (x + f);
+  }
+  const normCdf = (z) => .5 * erfc(-z / Math.SQRT2);
+  function normInv(p) { let lo = -40, hi = 40; for (let i = 0; i < 200; i++) { const m = (lo + hi) / 2; if (normCdf(m) < p) lo = m; else hi = m; } return (lo + hi) / 2; }
+  function earlyAlpha(alpha, part) {
+    const z = LOOK_PENALTY * normInv(1 - alpha / 2) / Math.sqrt(Math.max(Math.min(part, 1), 1e-3));
+    return Math.max(erfc(z / Math.SQRT2), 1e-12);
+  }
+  function within(a) {
+    if (a.length < 2) return [0, 0]; const m = avg(a);
+    return m === 0 ? [0, a.length - 1] : [sum(a.map((v) => (v / m - 1) ** 2)), a.length - 1];
+  }
+  function tilt(t, c, metric) {
+    const follows = FOLLOWS[metric] || 0; if (!follows || !t.length || !c.length) return 0;
+    const a = avg(t), b = avg(c); if (a <= 0 || b <= 0) return 0;
+    const gap = a / b - 1, [s1, d1] = within(t), [s2, d2] = within(c);
+    if (d1 + d2 === 0) return Math.abs(gap) > .10 ? follows * gap : 0;
+    const chance = tQuantile(.9, d1 + d2) * Math.sqrt((s1 + s2) / (d1 + d2) * (1 / t.length + 1 / c.length));
+    return Math.abs(gap) > Math.max(chance, .05) ? follows * gap : 0;
+  }
+  function levels(rows, latest) {
+    const most = Math.max(0, ...rows.map((r) => r[0]));
+    return rows.filter(([n]) => n >= Math.max(2, ENOUGH * most))
+      .map(([n, mean, cov]) => mean + (latest && n > 2 ? cov / (n * (n * n - 1) / 12) * (n - 1) / 2 : 0));
+  }
+  function compare(t, c, prior, sign, given, alphas) {
+    const a = avg(t), b = avg(c), scale = Math.max(Math.abs(b), 1e-9), [s1, d1] = within(t), [s2, d2] = within(c), own = d1 + d2;
+    // what was known beforehand is dropped when the test's own pods contradict it, and doubled when they can't
+    const w = own && (s1 + s2) / own > CONTRADICTED * prior.cv ** 2 ? 0 : Math.min(prior.df, PRIOR_DF), df = w + own;
+    const cv = Math.max(Math.sqrt((w * prior.cv ** 2 + s1 + s2) / df) * (own ? 1 : LONE), SMALLEST), effect = sign * (a - b) / scale;
+    const [shown, bar] = alphas.map((al) => tQuantile(1 - al / 2, df) * cv * Math.sqrt(a * a / t.length + b * b / c.length) / scale);
+    const [less, more] = given;
+    return { t: a, c: b, cv, effect, lower: effect - shown - less, upper: effect + shown + more, lowerDec: effect - bar - less, upperDec: effect + bar + more };
+  }
+  function slope(rows) {
+    const seen = rows.filter(([n]) => n > 2).map(([n, mean, cov]) => [cov / (n * (n * n - 1) / 12), mean]), level = sum(seen.map((x) => x[1]));
+    return seen.length && level > 0 ? sum(seen.map((x) => x[0])) / level : 0;
+  }
+  const holds = (cmp, limit, v) => ({ lt: v < limit, le: v <= limit, gt: v > limit, ge: v >= limit })[cmp];
+
+  const r4 = (x) => Math.round(x * 1e4) / 1e4;
+  const signOf = (m) => (['rise_pct', 'gt', 'ge'].includes(m.comparator) ? 1 : -1);
+  const neededOf = (m, s) => Math.max(/_pct$/.test(m.comparator) ? Math.abs(m.value) / 100 : 0, s.min_effect);
+
+  // Pods that keep who they are (a StatefulSet's, a DaemonSet's) are each compared with what they read before the test, and
+  // the two sides have to differ in plain sight as well.
+  function judge(m, o) {
+    if (!m.before || !m.polls) return judgeLevels(m, o);
+    const sides = ['changed', 'unchanged'], known = (was, i) => was?.[i] > 0;
+    const scaled = (rows, was) => rows.flatMap(([n, mean, cov], i) => (known(was, i) ? [[n, mean / was[i], cov / was[i]]] : []));
+    const each = (f) => Object.fromEntries(sides.map((side) => [side, f(side)]));
+    let seen = { ...m, ...each((s) => scaled(m[s], m.before[s])), traffic: each((s) => scaled(m.traffic[s], m.before.traffic?.[s])) };
+    const past = seen.changed.length > 0 && seen.unchanged.length > 0;
+    const ours = each((s) => m[s].filter((_, i) => !past || known(m.before[s], i)));
+    if (!past) seen = { ...m, traffic: { changed: [], unchanged: [] } };
+    const [T, C] = sides.map((s) => levels(ours[s], false)), j = judgeLevels(seen, o, T.length ? avg(T) : undefined);
+    if (!T.length || !C.length || j.effect == null) return j;
+    const plain = r4(signOf(m) * (avg(T) - avg(C)) / Math.max(Math.abs(avg(C)), 1e-9));
+    if ((j.decision === 'confirmed' && (!past || plain < neededOf(m, o.settings))) || (j.decision === 'harm' && plain > -o.settings.harm_margin)) j.decision = 'continue';
+    return { ...j, t: T, c: C };
+  }
+
+  function judgeLevels(m, o, level) {
+    const s = o.settings, n = Math.floor(m.polls / Math.max(1, o.batch_size)), relative = /_pct$/.test(m.comparator);
+    const T = levels(m.changed, false), C = levels(m.unchanged, false);
+    const over = o.final && m.polls >= FEWEST;
+    if (!T.length || !C.length || (n < 2 && !over)) return { decision: 'continue' };
+    if (m.comparator === 'drop_pct' && !T.some(Boolean) && !C.some(Boolean)) return { decision: 'continue' };
+    let prior = m.known_spread;
+    if (!prior || prior.df <= 0) prior = T.length + C.length < 3 ? { cv: UNKNOWN[m.metric] ?? .30, df: 3 } : { cv: 0, df: 0 };
+    const part = o.final ? 1 : Math.min(1, n / Math.max(o.looks, s.min_batches)), sign = signOf(m);
+    const uneven = sign * tilt(m.traffic.changed.map((x) => x[1]), m.traffic.unchanged.map((x) => x[1]), m.metric);
+    const aged = Math.max(...[m.changed, m.unchanged].map((side) => Math.abs(slope(side) * (m.older || 0))));
+    const given = [Math.max(uneven, 0) + aged, Math.max(-uneven, 0) + aged];
+    const shown = earlyAlpha(s.alpha, part), mean = compare(T, C, prior, sign, given, [shown, earlyAlpha(s.alpha * (1 - s.trend_share), part)]);
+    const out = (r, decision) => ({ decision, effect: r4(r.effect), lower: r4(r.lower), upper: r4(r.upper), t: T, c: C, spread: r.cv });
+    if (n < s.min_batches && !over) return out(mean, 'continue');
+    const line = n < s.min_batches ? mean : compare(levels(m.changed, true), levels(m.unchanged, true), prior, sign, given, [shown, earlyAlpha(s.alpha * s.trend_share, part)]);
+    const needed = neededOf(m, s), both = [mean, line];
+    for (const r of both) if (r.upperDec < -s.harm_margin) return out(r, 'harm');
+    for (const r of both) if (r.lowerDec > 0 && r.effect >= needed && (relative || holds(m.comparator, m.value, level ?? r.t))) return out(r, 'confirmed');
+    const best = line.effect > mean.effect ? line : mean;
+    const looksHarmful = both.some((r) => r.effect < -s.harm_margin);
+    if (!looksHarmful && (both.every((r) => r.upperDec < needed) || (o.final && best.effect < needed / 2))) return out(mean, 'refuted');
+    return out(best.effect >= needed || best.lowerDec > 0 ? best : mean, 'continue');
+  }
+  // How often a test is looked at, and whether its time was up, decide how high the bar is: both follow from the prediction.
+  function length(measured, expectations) {
+    const { every, lasted } = measured, whole = Math.max(0, ...expectations.map((e) => (e.within_seconds || 0) + (e.sustain_seconds || 0)));
+    if (!expectations.length || !(every > 0)) return ['it does not say how long its test was'];
+    const batch = Math.max(1, Math.ceil(60 / every)), odd = [];
+    if (measured.batch_size !== batch || measured.looks !== Math.max(3, Math.floor(whole / (batch * every)))) odd.push(`it was judged as a test of another length than the ${whole} seconds it describes`);
+    if (measured.final && lasted < whole) odd.push(`it was judged as finished after ${Math.round(lasted)} of ${whole} seconds`);
+    if (measured.metrics.some((m) => m.polls > lasted / every + 2)) odd.push(`it holds more readings than fit into ${Math.round(lasted)} seconds`);
+    return odd;
+  }
+  return { judge, length, tQuantile, earlyAlpha };
+})();
+if (typeof module !== 'undefined') module.exports = Rules;
+</script>
+<script id="page">
+'use strict';
+const $ = (id) => document.getElementById(id), hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)), text = (s) => new TextEncoder().encode(s);
+const sha = async (data) => hex(await crypto.subtle.digest('SHA-256', data));
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+
+function open(doc) {
+  const grab = (id, type) => { const m = doc.match(new RegExp(`<script type="${type}" id="${id}">([\\s\\S]*?)<\\/script>`)); return m && m[1]; };
+  const full = grab('sniffdog-receipt', 'application/json'), exact = grab('sniffdog-exact', 'text/plain');
+  const receipt = JSON.parse(full ? full.replaceAll('<\\/', '</') : doc);
+  return { receipt, exact: exact ? new TextDecoder().decode(bytes(exact.trim())) : null };
+}
+
+async function check(doc) {
+  const { receipt, exact } = open(doc), rows = [], i = receipt.integrity;
+  const say = (ok, title, detail) => rows.push({ ok, title, detail });
+  if (!i) { say(false, 'This is a draft.', 'It was never issued, so there is nothing to check yet.'); return { receipt, rows }; }
+  // what is shown and judged is read from the very text that was hashed, never from a copy beside it
+  const body = exact ? JSON.parse(exact) : receipt;
+  if (!exact) say(null, 'Exported as JSON.', 'Ask for the .html report to have its contents checked against the hash here, or run “sniffdog verify” on this file.');
+  else {
+    const same = await sha(text(exact)) === i.content_sha256 && await sha(text(i.prev_chain_sha256 + i.content_sha256)) === i.chain_sha256;
+    say(same, same ? 'Not edited since it was issued.' : 'This receipt was edited.', same ? `Receipt ${i.seq} in its sender’s ledger.` : 'Its contents do not match the hash it was issued with.');
+  }
+  const sig = i.signature; let doubt = 'by a receipt nobody signed';
+  if (!sig) say(null, 'Not signed.', 'Anyone could have written it.');
+  else {
+    let good = null;
+    try {
+      const key = await crypto.subtle.importKey('raw', bytes(sig.public_key), { name: 'Ed25519' }, false, ['verify']);
+      good = await crypto.subtle.verify({ name: 'Ed25519' }, key, bytes(sig.value), text('sniffdog receipt v1\n' + i.chain_sha256));
+    } catch { good = null; }
+    const name = (await sha(bytes(sig.public_key))).slice(0, 16).match(/.{4}/g).join('-');
+    doubt = good === null ? 'but this browser can’t check who signed it' : '';
+    say(good, good === null ? 'This browser can’t check the signature.' : good ? `Signed with key ${name}.` : 'The signature is false.',
+      good ? 'Compare it with the key the sender publishes.' : good === null ? 'Try a current version of Chrome, Firefox or Safari.' : 'It was not issued with the key it names.');
+  }
+  const proof = body.proof || {}, measured = proof.measured; let shown = null;
+  const missing = Object.entries(proof.causal || {}).filter(([, v]) => v?.pods).map(([k]) => k.replaceAll('_', ' '));
+  if (!measured) say(missing.length ? false : null, missing.length ? 'Its readings were taken out.' : 'No readings inside.', missing.length ? `It says ${missing.join(' and ')} was judged on pods, and what they read is missing.` : 'Its verdict can’t be computed again.');
+  else {
+    const wrong = [], odd = Rules.length(measured, body.fix?.expectations || []), rule = { alpha: .05, min_batches: 3, harm_margin: .1, min_effect: .02, trend_share: .4 };
+    const predicted = (body.fix?.expectations || []).map((e) => `${e.metric}|${e.comparator}|${Number(e.value)}`);
+    for (const m of measured.metrics) if (!predicted.includes(`${m.metric}|${m.comparator}|${Number(m.value)}`)) odd.push(`its readings answer “${m.metric.replaceAll('_', ' ')} ${m.comparator} ${m.value}”, which is not what it says was predicted`);
+    for (const k in rule) { const got = measured.settings?.[k]; if (got !== rule[k] && !(k === 'alpha' && got > 0 && got < rule.alpha)) odd.push(`computed with ${k} ${got}, where the rule uses ${rule[k]}`); }
+    if (!['pods-1', 'own-past-1'].includes(measured.method)) odd.push(`it was made with the rule “${measured.method}”, which this page does not know`);
+    else if (measured.metrics.some((m) => !!m.before !== (measured.method === 'own-past-1'))) odd.push('it names another rule than the one its readings are for');
+    const named = measured.metrics.map((m) => m.metric);
+    for (const [k, v] of Object.entries(proof.causal || {})) if (v?.pods && !named.includes(k)) odd.push(`${k.replaceAll('_', ' ')} was judged on pods, but their readings are not inside`);
+    for (const k of new Set((body.fix?.expectations || []).map((e) => e.metric))) if (k !== 'health' && !named.includes(k) && !(k in (proof.causal || {}))) odd.push(`it predicted ${k.replaceAll('_', ' ')} and shows nothing of how it went`);
+    for (const m of measured.metrics) {
+      const j = Rules.judge(m, measured), said = (proof.causal || {})[m.metric] || {}; shown = shown || { m, j };
+      if (said.decision !== j.decision || ['effect', 'lower', 'upper'].some((k) => Math.abs((said[k] ?? 0) - (j[k] ?? 0)) > 2e-4)) wrong.push(m.metric.replaceAll('_', ' '));
+      if (proof.outcome === 'confirmed' && proof.evidence === 'causal' && j.decision !== 'confirmed') wrong.push('the outcome');
+    }
+    const pods = measured.metrics[0].changed.length + measured.metrics[0].unchanged.length;
+    say(!wrong.length && !odd.length, wrong.length || odd.length ? 'The verdict does not follow from the readings.' : 'The verdict follows from the readings.',
+      odd.length ? `${odd[0][0].toUpperCase()}${odd[0].slice(1)}.` : wrong.length ? `Computed again, this comes out differently: ${[...new Set(wrong)].join(', ')}.` : `Computed again here from the readings of ${pods} pods, with the same result.`);
+  }
+  return { receipt: body, rows, shown, doubt };
+}
+
+function sentence(r, doubt) {
+  const c = r.proof || {}, w = `${r.incident?.namespace ?? '?'}/${r.incident?.workload ?? '?'}`, by = r.fix?.agent ? `, proposed by ${String(r.fix.agent).replace(/^agent:/, '')}` : '';
+  const word = { confirmed: c.evidence !== 'causal' ? 'better afterwards, which is not proof' : !c.measured ? 'said to be proven, without the readings that would show it' : doubt ? `said to be proven, ${doubt}` : 'proven', refuted: 'not proven', aborted: 'made things worse', inconclusive: 'undecided' }[c.outcome] || c.outcome || 'without a verdict';
+  return `A change to ${w}${by}: ${word}.`;
+}
+
+function draw({ m, j }) {
+  const NS = 'http://www.w3.org/2000/svg', s = (t, a, x) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (x) e.textContent = x; return e; };
+  if (!j.t) return '';
+  const all = [...j.t, ...j.c, 0], lo = Math.min(...all), top = Math.max(...all) || 1, p = 10 ** Math.floor(Math.log10(top / 4));
+  const step = p * [1, 2, 2.5, 5, 10, 20].find((k) => p * k * 4 >= top - Math.max(lo, 0)), hi = Math.max(top * 1.02, lo + step * 4), W = 680, L = 104, R = 24, x = (v) => L + (v - lo) / (hi - lo || 1) * (W - L - R);
+  const svg = s('svg', { viewBox: `0 0 ${W} 138`, role: 'img', 'aria-label': `${m.metric.replaceAll('_', ' ')} of each pod` });
+  for (let v = Math.ceil(lo / step) * step; v <= hi * 1.0001; v += step) { svg.append(s('line', { x1: x(v), x2: x(v), y1: 14, y2: 104, stroke: 'var(--grid)' }), s('text', { x: x(v), y: 124, 'text-anchor': 'middle' }, String(+v.toPrecision(3)))); }
+  [['unchanged', j.c, 38, 'var(--control)'], ['changed', j.t, 82, 'var(--pen)']].forEach(([n, vs, y, col]) => {
+    svg.append(s('text', { x: 12, y: y + 5 }, n), s('line', { x1: L, x2: W - R, y1: y, y2: y, stroke: 'var(--grid-major)' }));
+    vs.forEach((v) => svg.append(s('line', { x1: x(v), x2: x(v), y1: y - 13, y2: y + 13, stroke: col, 'stroke-width': 4 })));
+  });
+  return svg;
+}
+
+async function show(file) {
+  const out = $('out'); out.replaceChildren();
+  let res; try { res = await check(await file.text()); } catch { out.append(el('p', { className: 'said no', textContent: 'This is not a Sniffdog receipt, or it is damaged.' })); return; }
+  const list = el('ol');
+  for (const r of res.rows) list.append(el('li', { className: r.ok === false ? 'no' : '' }, el('i', { textContent: r.ok ? '✓' : r.ok === false ? '✗' : '·', ariaHidden: 'true' }), el('div', {}, el('b', { className: 'key', textContent: r.title }), el('span', { textContent: r.detail }))));
+  const false_ = res.rows.some((r) => r.ok === false);
+  out.append(el('p', { className: false_ ? 'said no' : 'said', textContent: false_ ? 'Don’t rely on this receipt.' : sentence(res.receipt, res.doubt) }), list);
+  if (res.shown) out.append(draw(res.shown), el('p', { textContent: `Each mark is one pod: its ${res.shown.m.metric.replaceAll('_', ' ')} over the test.` }));
+}
+$('file').addEventListener('change', (e) => e.target.files[0] && show(e.target.files[0]));
+for (const t of ['dragover', 'dragleave', 'drop']) $('drop').addEventListener(t, (e) => { e.preventDefault(); $('drop').classList.toggle('over', t === 'dragover'); if (t === 'drop' && e.dataTransfer.files[0]) show(e.dataTransfer.files[0]); });
+</script>
+</body>
+</html>

@@ -116,7 +116,7 @@ def test_firing_alert_becomes_a_scoped_incident_with_a_stable_id():
 def test_alerts_are_never_guessed_into_a_fix():
     tr = translate(_payload(
         _alert(name="SomethingOdd"),                                    # unknown rule
-        _alert(pod="postgres-0"),                                       # StatefulSet pod, not a Deployment
+        _alert(pod="report-28731120-x7k2p"),                            # a CronJob's pod: nothing to change in place
         _alert(namespace="Not_A_Namespace"),                            # invalid namespace
         _alert(name="SomethingOdd", sniffdog_failure_type="latency_spike"),  # explicit mapping wins
         _alert(status="resolved"),
@@ -129,8 +129,16 @@ def test_alerts_are_never_guessed_into_a_fix():
 def test_workload_resolution():
     assert workload_of({"deployment": "api"}) == "api"
     assert workload_of({"pod": "checkout-api-7d9f8b6c5d-x2k4q"}) == "checkout-api"
-    assert workload_of({"pod": "postgres-0"}) is None
+    assert workload_of({"pod": "postgres-0"}) == "statefulset/postgres"  # only a StatefulSet numbers its pods
+    assert workload_of({"statefulset": "db"}) == "statefulset/db" and workload_of({"daemonset": "agent"}) == "daemonset/agent"
+    assert workload_of({"pod": "agent-x7k2p"}) is None  # a DaemonSet's pod says no kind: never guessed
     assert workload_of({}) is None
+
+
+def test_an_alert_about_a_statefulset_names_it():
+    (inc,) = translate(_payload(_alert(pod="postgres-0"))).incidents
+    assert (inc["deployment"], inc["entity_id"], inc["entity_name"]) == (
+        "statefulset/postgres", "k8s/shop/statefulset/postgres", "postgres")
 
 
 # ── end to end: alert -> plan -> canary judged by Prometheus -> memory ───────

@@ -51,9 +51,9 @@ class Notes:
 
     def add(self, text: str, scope: str = GENERAL, source: str = "you") -> dict:
         """Keep a note. Secrets are redacted first; saving the same note twice keeps one."""
-        from backend.harness.redaction import redact_text
+        from backend.harness.redaction import redact_note
 
-        clean, _ = redact_text(re.sub(r"\s+", " ", text or "").strip())
+        clean, _ = redact_note(re.sub(r"\s+", " ", text or "").strip())
         clean = clean[:MAX_NOTE_CHARS]
         if not clean:
             raise ValueError("there is nothing to remember in an empty note")
@@ -71,9 +71,9 @@ class Notes:
         """Newest first. With a scope: that cluster's notes and the general ones. Without: everything."""
         with self._db() as db:
             if scope is None:
-                rows = db.execute("SELECT * FROM notes ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+                rows = db.execute("SELECT * FROM notes ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)).fetchall()
             else:
-                rows = db.execute("SELECT * FROM notes WHERE scope IN (?, ?) ORDER BY created_at DESC LIMIT ?",
+                rows = db.execute("SELECT * FROM notes WHERE scope IN (?, ?) ORDER BY created_at DESC, rowid DESC LIMIT ?",
                                   (scope, GENERAL, limit)).fetchall()
         return [self._row(r) for r in rows]
 
@@ -170,8 +170,10 @@ class Notes:
         fit. The others come up when they matter (``feed``)."""
         notes = self.list(scope, limit=5000)
         lines, used = [], 0
-        for note in sorted(notes, key=lambda n: not RULE.search(n["text"])):
-            line = f"- {note['text']}" + ("" if note["scope"] else "  (applies everywhere)")
+        # a rule is what a person has said: what an agent has written down may come from a log that fooled it
+        for note in sorted(notes, key=lambda n: (n["source"] == "agent", not RULE.search(n["text"]))):
+            line = (f"- {note['text']}" + ("" if note["scope"] else "  (applies everywhere)")
+                    + ("  (written down by an agent, not by a person)" if note["source"] == "agent" else ""))
             if used + len(line) <= max_chars:
                 lines.append(line)
                 used += len(line)

@@ -157,6 +157,8 @@ def locked_text(record: dict, befores: list) -> str | None:
     t = team()
     if t is not None:
         return t.locked_text(record, befores)
+    if "proof" in record:  # it came from another machine of a team, and an undo writes what the record says
+        return "this change was made on a teammate's machine: undo it there. From here, " + NO_TEAM
     if record.get("locked") or any(isinstance(b, dict) and set(b) == {"sealed"} for b in befores):
         return "this change's snapshot is encrypted with a team key: " + NO_TEAM
     return None

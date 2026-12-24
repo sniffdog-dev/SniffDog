@@ -9,16 +9,19 @@ import json
 import os
 import sys
 import subprocess
-import shutil
+import textwrap
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import typer
 from rich.markup import escape
 
 from . import connect as C
 from . import kit
+
+
+NOT_ASKED = "not asked in the time a look takes"
 
 
 def pick(message: str, options: list[tuple[Any, str]], default: Any = None) -> Any:
@@ -50,6 +53,24 @@ def pick(message: str, options: list[tuple[Any, str]], default: Any = None) -> A
         return None
 
 
+def by_name(names: list[str]) -> str:
+    """One of many names, typed: any part of it narrows the list. Empty when the person changes their mind."""
+    from prompt_toolkit import prompt
+    from prompt_toolkit.completion import FuzzyWordCompleter
+    from prompt_toolkit.validation import Validator
+
+    def ask() -> str:
+        return prompt("Cluster: ", completer=FuzzyWordCompleter(names), complete_while_typing=True, validate_while_typing=False,
+                      validator=Validator.from_callable(lambda text: not text.strip() or text.strip() in names,
+                                                        error_message="Pick one from the list (arrow keys, Enter), or leave it empty")).strip()
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:  # inside the chat a loop is running already
+            return pool.submit(ask).result()
+    except (KeyboardInterrupt, EOFError):
+        return ""
+
+
 def short_model(model_id: str) -> str:
     """`hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M` reads as `Qwen3.5-4B-GGUF:Q4_K_M`."""
     return model_id.rsplit("/", 1)[-1] if "/" in model_id else model_id
@@ -63,16 +84,32 @@ def _esc(text: str) -> str:
 
 # ── showing what was found ───────────────────────────────────────────────────
 
+SHOWN = 12  # clusters listed by name; more are counted
+
+
+def _clusters(con, clusters: list[C.Cluster]) -> None:
+    """One line per cluster: those that answer first, then the others. When none does, what to do about it."""
+    ordered = sorted(clusters, key=lambda c: (not c.current, not c.ok, c.ok is None))
+    for c in ordered[:SHOWN]:
+        mark = "[ok]✓[/]" if c.ok else "[muted]·[/]" if c.ok is None else "[bad]✗[/]"
+        tail = f"{c.version}  {c.server}" if c.ok else NOT_ASKED if c.ok is None else textwrap.shorten(c.problem, 110, placeholder=" …")
+        use = "  [accent]← in use[/]" if c.current else ""
+        con.print(f"    {mark} [bold]{escape(c.context)}[/]  [muted]{escape(tail)}[/]{use}")
+    more = ordered[SHOWN:]
+    counted = [(sum(1 for c in more if c.ok is ok), words) for ok, words in (
+        (True, "answer"), (False, "do not answer"), (None, "were not asked in the time a look takes"))]
+    if more:
+        con.print(f"    [muted]and {len(more)} more: {', '.join(f'{n} {words}' for n, words in counted if n)}[/]")
+    if clusters and not any(c.ok for c in clusters):
+        for fix in list(dict.fromkeys(c.fix for c in ordered if c.fix))[:2]:
+            con.print(f"      {escape(fix)}")
+
 def render(con, f: C.Found) -> None:
     con.print()
     con.print("  [bold]clusters[/]")
     if not f.clusters and not f.cloud:
         con.print("    [bad]✗[/] none found: no kubeconfig on this machine and no cloud CLI logged in")
-    for c in f.clusters:
-        mark = "[ok]✓[/]" if c.ok else "[bad]✗[/]"
-        tail = f"[muted]{escape(c.version)}  {escape(c.server)}[/]" if c.ok else f"[muted]{escape(c.problem[:90])}[/]"
-        use = "  [accent]← in use[/]" if c.current else ""
-        con.print(f"    {mark} [bold]{escape(c.context)}[/]  {tail}{use}")
+    _clusters(con, f.clusters)
     local_down = [c for c in f.clusters if not c.ok and any(h in c.server for h in ("127.0.0.1", "localhost",
                                                                                      "host.docker.internal"))]
     if local_down and not any(c.ok for c in f.clusters):
@@ -88,12 +125,22 @@ def render(con, f: C.Found) -> None:
         con.print(f"    [ok]✓[/] {escape(f.metrics)}")
     elif f.metrics_local:
         con.print(f"    [read]◇[/] Prometheus on this machine at {escape(f.metrics_local)}")
+    elif f.metrics_cloud:
+        for store in f.metrics_cloud:
+            con.print(f"    [read]☁[/] {escape(store['label'])}")
+    elif f.metrics_problem:
+        con.print(f"    [bad]✗[/] {escape(f.metrics_problem)}")
+    elif f.clusters and not any(c.ok for c in f.clusters):
+        con.print("    [muted]· looked for in the cluster, once one answers[/]")
     else:
         con.print("    [muted]· no Prometheus found: Sniffdog still works from the Kubernetes API (no error-rate or "
                   "latency checks, no forecasts)[/]")
     con.print("\n  [bold]models[/]")
     if f.chain:
-        con.print(f"    [ok]✓[/] the agent uses [bold]{escape(f.chain[0])}[/]"
+        from .llm import borrowed
+
+        whose = borrowed(f.chain[0])
+        con.print(f"    [ok]✓[/] the agent uses [bold]{escape(f.chain[0])}[/]" + (f" [muted]({whose})[/]" if whose else "")
                   + (f" [muted](then {escape(', '.join(f.chain[1:]))})[/]" if len(f.chain) > 1 else ""))
     else:
         con.print("    [bad]✗[/] no model yet: the agent needs one (the brief, changes and fixes work without)")
@@ -142,11 +189,18 @@ def choose_cluster(con, f: C.Found, ask: bool) -> str:
         options.append((("cloud", cc), f"☁ add {cc.cloud}/{cc.name} ({cc.where}) to your kubeconfig"))
     for c in f.clusters:
         if not c.ok:
-            options.append((("ctx", c), f"✗ {c.context}   (did not answer)"))
+            options.append((("ctx", c), f"· {c.context}   (not asked yet)" if c.ok is None else f"✗ {c.context}   (did not answer)"))
+    if len(options) > SHOWN:  # a list longer than the screen helps nobody
+        options = [*options[:SHOWN], (("name", None), f"another one of the {len(f.clusters) + len(f.cloud)}, by name")]
     options.append((("keep", None), "keep as it is"))
     default = ("ctx", current) if current is not None and current.ok else (
         ("ctx", reachable[0]) if reachable else ("keep", None))
     choice = pick("Which cluster should Sniffdog use?", options, default) if ask else default
+    if choice and choice[0] == "name":
+        name = by_name([c.context for c in f.clusters])
+        choice = ("ctx", next((c for c in f.clusters if c.context == name), None))
+        if choice[1] is None:
+            return ""
     if not choice or choice[0] == "keep":
         return ""
     kind, item = choice
@@ -162,12 +216,17 @@ def choose_cluster(con, f: C.Found, ask: bool) -> str:
 
 def _fetch_cloud(con, cc: C.CloudCluster) -> str:
     con.print(f"  [muted]running[/] {escape(' '.join(cc.command))}")
-    exe = shutil.which(cc.command[0]) or cc.command[0]
-    from backend.harness import kube
+    from backend.harness import kube, programs
 
+    exe = programs.find(cc.command[0]) or cc.command[0]
     files = list(dict.fromkeys([_default_file(), kube.default_file()]))  # it may write to the one in use or to the default
     before = {f: kube.file_context(f) for f in files}
-    r = subprocess.run([exe, *cc.command[1:]], capture_output=True, text=True, timeout=120)
+    try:
+        r = programs.run([exe, *cc.command[1:]], 120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        why = "gave no answer in 2 minutes" if isinstance(exc, subprocess.TimeoutExpired) else f"could not be started: {exc.strerror}"
+        con.print(f"  [bad]✗[/] {escape(cc.command[0])} {escape(why)}. Run the line above yourself, then `sniffdog connect` again.")
+        return ""
     if r.returncode != 0:
         con.print(f"  [bad]✗[/] {escape((r.stderr or r.stdout).strip()[-300:])}")
         return ""
@@ -243,15 +302,105 @@ def _measure(con, spec: str) -> str:
 
 
 def choose_metrics(con, f: C.Found, ask: bool) -> str:
-    if f.metrics or not f.metrics_local:
+    from backend.harness import prometheus, stores
+
+    from .cli import _can_prompt
+
+    kept, ask, reached = C._store_of(C.saved()), ask and _can_prompt(), any(c.ok for c in f.clusters)
+    configured = os.getenv("SNIFFDOG_PROMETHEUS_URL", "")
+    inside = prometheus.candidates() if ask and reached and not configured else []
+    if f.metrics and not (ask and (kept or len(inside) > 1)) or not (f.metrics or f.metrics_local or reached):
         return ""
-    yes = pick(f"Use the Prometheus on this machine ({f.metrics_local}) for metrics?",
-               [(True, "yes"), (False, "no")], True) if ask else True
-    if not yes:
+    used = next((s for s in inside if s == prometheus._as_service(prometheus.recall())), inside[0] if inside else None)
+    if ask and any(w in f.metrics_problem for w in ("several tenants", "does not trust")) and (said := _measure_at(con, configured or used or "")):
+        return said
+    found: list = [(s, "OpenShift's own, with the login you have there" if s.kind == "OpenShift" else
+                    f"{'' if s.kind == 'Prometheus' else s.kind + ' '}{s.where}, in the cluster") for s in inside]
+    found += [(s["url"], s["label"]) for s in f.metrics_cloud]
+    if f.metrics_local:
+        found.append((f.metrics_local, f"the Prometheus on this machine ({f.metrics_local})"))
+    if not ask:
+        return next((said for url, _ in found if (said := _measure_at(con, url, quiet=True))), "")
+    if configured:
+        found.insert(0, (configured, stores.name(configured) or stores.address(configured)))
+    where = pick("Where are this cluster's metrics?", [*found, ("else", "at another address"), ("", "in the cluster" if kept else "nowhere yet")],
+                 used or (found[0][0] if found else ""))
+    if f.metrics and where and where == (configured or used):
+        if where == used:
+            prometheus.remember(used, by="person")  # from now on no other one takes its place
         return ""
-    C.save(prometheus_url=f.metrics_local)
-    C.use("SNIFFDOG_PROMETHEUS_URL", f.metrics_local)
-    return f"metrics from {escape(f.metrics_local)}"
+    if not where:
+        if kept:
+            C.keep_metrics(None)
+            C.measure_there({})
+        return "metrics from the cluster, if it has any" if kept else ""
+    if where == "else":
+        where = C.tidy_address(typer.prompt("Address (as in Grafana's data source)"))
+    return _measure_at(con, where) if where else ""
+
+
+def _measure_at(con, where, quiet: bool = False) -> str:
+    """Try these metrics (an address, a Service in the cluster, or "" for what is found there), ask for the login, tenant or
+    certificate they want, and keep what worked."""
+    from backend.harness import prometheus, stores
+
+    inside, used_before = where if isinstance(where, prometheus.PromService) else None, prometheus.recall()
+    url, login = ("", None) if inside else stores.split_login(where)
+    store: dict = {"url": url}
+
+    def may_go() -> bool:
+        """Before a login goes to this address: everybody on the way can read it when that is plain http."""
+        if stores.in_the_open(url) and not store.get("open"):
+            store["open"] = not quiet and typer.confirm("This address is plain http, so others can read the login on the way. Send it anyway?",
+                                                        default=False)
+            C.fine_in_the_open(url, store["open"])
+        return not stores.in_the_open(url) or store["open"]
+
+    if login and not may_go():
+        return ""
+    can_keep, before = login is None or C.keep_login(url, login), C.metrics_settings()
+    if inside:  # somebody chose it: only now does it get what is sent along with every question
+        prometheus.remember(inside, by="person")
+    for _ in range(5):
+        C.measure_there(store, chosen=not quiet)
+        with con.status("[muted]asking them…[/]", spinner="dots"):
+            endpoint = prometheus.find_prometheus()
+            said = prometheus.trouble(endpoint) if endpoint else prometheus.why_none()
+        if said is None:
+            C.keep_metrics(store if any(store.values()) else None)
+            if not can_keep:
+                con.print("  [warn]This machine's keychain can't keep the login.[/] [muted]Set SNIFFDOG_PROMETHEUS_USER and "
+                          "SNIFFDOG_PROMETHEUS_PASSWORD, or SNIFFDOG_PROMETHEUS_TOKEN, for the next commands.[/]")
+            return f"metrics from {escape(endpoint.label)}"
+        if quiet:
+            break
+        if url and any(w in said[0] for w in ("asks for a login", "login for")) and not may_go():
+            break
+        if "was not sent" in said[0]:  # one that was there already: now it may go
+            continue
+        if url and "asks for a login" in said[0]:
+            if login:
+                con.print("  [warn]That login was not accepted.[/]")
+            user = typer.prompt("User (leave empty if you have only a token)", default="", show_default=False).strip()
+            secret = typer.prompt("Password or token", hide_input=True).strip()
+            login = {"user": user, "password": secret} if user else {"token": secret}
+            can_keep = C.keep_login(url, login)
+        elif "several tenants" in said[0]:
+            place = inside.where if inside else endpoint.label if endpoint else "this place"
+            store["headers"] = "X-Scope-OrgID=" + typer.prompt(f"The metrics at {place} belong to several tenants. Yours").strip()
+        elif "does not trust" in said[0]:
+            store["ca"] = typer.prompt("Its certificate is not trusted here. File with the one it is signed with (PEM)").strip().strip('"')
+        else:
+            con.print(f"  [warn]{escape(said[0])}[/] [muted]{escape(said[1])}[/]")
+            break
+    if login:  # what was not accepted is not kept
+        C.keep_login(url, None)
+    if url:
+        C.fine_in_the_open(url, False)
+    if inside:
+        prometheus.remember(used_before)
+    C.put_back(before)
+    return ""
 
 
 def choose_team(con, f: C.Found, ask: bool) -> str:
@@ -294,9 +443,17 @@ def run(*, ask: bool = True, cloud: bool = True, first_run: bool = False) -> lis
         for n in f.cloud_notes:
             con.print(f"    [muted]· {escape(n)}[/]")
         return NOTHING
-    render(con, f)
     done = []
-    for step in (choose_cluster, choose_model, choose_metrics, choose_team):
+    steps = (choose_cluster, choose_model, choose_metrics, choose_team)
+    if first_run:  # a model is asked for when a question needs one: first there is something to see
+        steps = (choose_cluster, choose_metrics, choose_team)
+        if not f.cloud and not any(c.ok for c in f.clusters):
+            if len(f.clusters) > 1:  # with only one, what stands in the way was just said
+                con.print()
+                _clusters(con, f.clusters)
+            return done
+    render(con, f)
+    for step in steps:
         try:
             said = step(con, f, ask)
         except (KeyboardInterrupt, EOFError):
@@ -318,5 +475,12 @@ def connect_cmd(yes: bool = typer.Option(False, "--yes", "-y", help="connect the
         typer.echo(json.dumps(C.discover(cloud=not no_cloud).to_dict(), indent=2, default=str))
         return
     run(ask=not yes, cloud=not no_cloud)
-    kit.console().print("  [muted]next:[/] [accent]sniffdog[/] [muted]looks at your cluster ·[/] [accent]sniffdog "
-                        "doctor[/] [muted]checks everything in depth[/]\n")
+    from backend.harness import kube
+
+    if kube.cluster_status(fresh=False).ok:
+        kit.console().print("  [muted]next:[/] [accent]sniffdog[/] [muted]looks at your cluster ·[/] [accent]sniffdog "
+                            "doctor[/] [muted]checks everything in depth[/]\n")
+        return
+    kit.console().print("  [muted]No cluster answers yet. Once[/] [accent]kubectl get nodes[/] [muted]lists its nodes, run[/] "
+                        "[accent]sniffdog[/][muted]. Until then,[/] [accent]sniffdog demo[/] [muted]shows a recorded incident.[/]\n")
+    raise typer.Exit(1)

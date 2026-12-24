@@ -23,9 +23,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-import click
 import typer
-from rich.console import Console
 from typer.core import TyperGroup
 from rich.markup import escape
 from rich.console import Group
@@ -39,7 +37,7 @@ from . import suggest
 from .backends import CLIError, get_backend
 from .cost import BudgetExceeded
 from .llm import make_meter
-from .ui import HOW_IT_RUNS, make_console, proof_bar
+from .ui import make_console, proof_bar
 
 for _stream in (sys.stdout, sys.stderr):  # Windows pipes default to cp1252 and choke on arrows/box characters
     try:
@@ -131,8 +129,10 @@ def _default(ctx: typer.Context,
 
         if tui.wanted():
             hello.run()  # looks at the cluster, says the first thing that matters, and asks what next
-        else:
+        elif _at_a_terminal():  # the home screen is switched off (SNIFFDOG_HOME_SCREEN)
             chat(model=None, resume=None, first=None)
+        else:
+            raise typer.Exit(hello.glance())
 
 
 # commands that must start instantly or own stdout (the MCP server speaks JSON on it)
@@ -165,20 +165,15 @@ def _recover_interrupted_tests() -> None:
     if os.getenv("SNIFFDOG_RECOVER", "").strip().lower() in ("off", "0", "false", "no"):
         return
     try:
-        path = backends._default_path("SNIFFDOG_MEMORY_DB", "runs/fix_memory.sqlite3", "memory.sqlite3")
+        path = backends._default_path("SNIFFDOG_MEMORY_DB", "memory.sqlite3")
         if "://" in path or not Path(path).is_file():
             return
-        import sqlite3
-
-        con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
-        try:
-            unfinished = con.execute("SELECT 1 FROM attempts WHERE status='running' LIMIT 1").fetchone()
-        finally:
-            con.close()
-        if not unfinished or backends.someone_is_testing(path):
+        left = backends.left_over(path)
+        if not left or backends.someone_is_testing(path):
             return
         err = make_console(stderr=True)
-        err.print("[muted]an earlier test did not finish (its process stopped); cleaning up…[/]")
+        if left == "running":
+            err.print("[muted]an earlier test did not finish (its process stopped); cleaning up…[/]")
         results = backends.LocalBackend().recover_interrupted()
     except Exception:  # noqa: BLE001 - cleaning up must never stop the command that was asked for
         return
@@ -186,6 +181,9 @@ def _recover_interrupted_tests() -> None:
         cid = escape(str(r["contract_id"]))
         if r["recovered"]:
             err.print(f"  [ok]✓[/] {cid}: {escape(r['detail'] or 'test copies removed')}")
+        elif r.get("elsewhere"):
+            err.print(f"  [yellow]⚠[/] {cid} did not finish: {escape(r['detail'])}. Sniffdog cleans up when you are connected to it again "
+                      "(sniffdog connect).")
         else:
             err.print(f"  [yellow]⚠[/] {cid} could not be cleaned up ({escape(r['detail'] or 'unknown reason')}). "
                       "Its test copies may still be running: connect the cluster and run any sniffdog command, or "
@@ -211,6 +209,7 @@ def _register_first_run() -> None:
     console.print("Welcome to Sniffdog: free and open source. Register your email to hear about releases "
                   "and the paid team plan, or press Enter to skip.")
     console.print(f"[muted]{escape(telemetry.NOTICE)}[/]\n")
+    telemetry.mark_told()
     while True:
         email = typer.prompt("Email (optional, Enter to skip)", default="", show_default=False).strip()
         if not email:
@@ -231,7 +230,12 @@ def _can_prompt() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-_MSYS_PTY = re.compile(r"\\(msys|cygwin)-[0-9a-f]+-pty\d+-(from|to)-master$")
+def _at_a_terminal() -> bool:
+    return _can_prompt() or (_msys_terminal(sys.stdin) and _msys_terminal(sys.stdout))
+
+
+# "-nat": what current releases of Git for Windows call the pipes of a program that is not one of their own
+_MSYS_PTY = re.compile(r"\\(msys|cygwin)-[0-9a-f]+-pty\d+-(from|to)-master(-nat)?$")
 
 
 def _msys_terminal(stream) -> bool:
@@ -265,6 +269,12 @@ def _msys_terminal(stream) -> bool:
         return False
 
 
+def _person_here() -> bool:
+    """Is this command typed at a terminal? An agent's or a script's shell has none."""
+    # Git Bash on Windows: a real terminal that Windows reports as a pipe
+    return _can_prompt() or (_msys_terminal(sys.stdin) and _msys_terminal(sys.stdout))
+
+
 def _unattended() -> bool:
     """Was this run told, on purpose, to approve without a person (a pipeline)?"""
     return os.getenv("SNIFFDOG_UNATTENDED_APPROVE", "").strip().lower() in ("1", "true", "yes", "on")
@@ -281,16 +291,14 @@ def _require_person(action: str) -> None:
     """Approving a test or a production change is a person's decision: refuse when nobody is at a terminal.
 
     An AI agent that shells out to `sniffdog review --approve --yes` has no terminal, so it is stopped here
-    whether or not the Claude Code guard is installed. A pipeline that really should approve on its own says
-    so with SNIFFDOG_UNATTENDED_APPROVE=1.
+    whether or not the Claude Code guard is installed. That holds for an honest one: a program that runs as you can
+    imitate a terminal, and the hard limit is an account that may only read. A pipeline that really should approve on
+    its own says so with SNIFFDOG_UNATTENDED_APPROVE=1; whoever is refused is not told how to get around it.
     """
-    if _can_prompt() or _unattended():
+    if _person_here() or _unattended():
         return
-    if _msys_terminal(sys.stdin) and _msys_terminal(sys.stdout):
-        return  # Git Bash on Windows: a real terminal that Windows reports as a pipe
     console.print(f"[red]error:[/] {action} needs a person at a terminal, and this run has none. Run the command "
-                  "yourself in a terminal. For a pipeline that is meant to approve unattended, set "
-                  "SNIFFDOG_UNATTENDED_APPROVE=1.")
+                  "yourself in a terminal. (For pipelines, see the environment variables: https://sniffdog.dev/docs/cli#environment)")
     raise typer.Exit(1)
 
 
@@ -532,13 +540,14 @@ def settings_(key: Optional[str] = typer.Argument(None, help="Which one, such as
 def _read_names() -> None:
     """The services of this cluster, for the menu in the chat, when the last look was a while ago."""
     from . import kit
+    from .brief_cli import _items
 
     try:
         clients = kit.kube(quiet=True)
         if time.time() - (suggest.names(clients.context)["at"] or 0) < 600:
             return
-        found = clients.apps.list_deployment_for_all_namespaces(limit=suggest.KEEP_WORKLOADS).items
-        suggest.keep_names(clients.context, [(d.metadata.namespace, d.metadata.name) for d in found],
+        found = _items(clients.apps.list_deployment_for_all_namespaces(limit=suggest.KEEP_WORKLOADS))
+        suggest.keep_names(clients.context, [(d["metadata"]["namespace"], d["metadata"]["name"]) for d in found],
                            suggest.names(clients.context)["broken"], whole=True)
     except Exception:  # noqa: BLE001 - no cluster or no right to list: the names seen earlier are offered
         return
@@ -656,7 +665,7 @@ def home():
 
 
 @app.command(rich_help_panel="Start here")
-def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. anthropic:claude-sonnet-5-5"),
+def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. anthropic:claude-sonnet-5-6"),
          resume: Optional[str] = typer.Option(None, help="continue an earlier session id"),
          first: Optional[str] = typer.Option(None, hidden=True)):  # asked as the first question
     """The on-call agent: investigates read-only, plans verifiable fixes, and asks before changing anything."""
@@ -698,10 +707,11 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
     thread = resume or f"s-{uuid.uuid4().hex[:8]}"
 
     def load():
-        """The agent's libraries take seconds to import. This runs while the person types their first question."""
+        """The agent's libraries take seconds to import, a model on this machine even longer to load. This runs while the person types
+        their first question."""
         from . import agent as agent_mod
 
-        return agent_mod, agent_mod.model_chain(model)
+        return agent_mod, agent_mod.model_chain(model, warm=True)
 
     async def loop():
         loading = _in_background(load)
@@ -713,6 +723,7 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
             except CLIError:
                 me = {}
         meter = make_meter()
+        meter.chain = usable
         ui = ChatUI(console, thread=thread, handle=me.get("handle", "?"), mode=me.get("mode", "?"),
                     model=usable[0], meter=meter, checks=checks)
         state = {c.name: c.ok for c in checks}
@@ -720,9 +731,15 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
                         metrics_ok=state.get("metrics"), resumed=bool(resume))
         for spec in skipped:
             console.print(f"  [muted]skipping {escape(spec)} - run `sniffdog setup` to add its key[/]")
+        if gap := meter.gap():
+            console.print(f"  [change]▲[/] {escape(gap)}", soft_wrap=True)
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
         if interactive:
             from prompt_toolkit.formatted_text import HTML
+
+            from . import hello
+
+            hello.notice(console)
             from prompt_toolkit.history import FileHistory
 
             HOME.mkdir(parents=True, exist_ok=True)
@@ -765,6 +782,29 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
         notes = Notes()  # what the agent was told in earlier sessions, for the cluster this one talks to
         scope = ui.cluster_name() if ui.cluster_name() not in ("", "no cluster") else ""
 
+        async def leave() -> None:
+            """The end of the chat. A test that was approved runs in this process: it is waited for, or stopped and cleaned up
+            after, and never left behind without a word."""
+            from .backends import stop_tests, tests_running
+
+            async def over() -> None:
+                while tests_running():
+                    await asyncio.sleep(0.3)
+
+            if tests_running():
+                console.print("  [change]▲[/] The test you approved is still running. This waits for its verdict; ctrl-c stops the "
+                              "test and removes its copies.")
+                with console.status("[muted]testing…[/]", spinner="dots"):
+                    waited = await _unless_stopped(over())
+                if waited:
+                    ui.verdict(backend)
+                else:
+                    console.print("  [muted]stopping it…[/]")
+                    done = await asyncio.to_thread(stop_tests)
+                    console.print("  [ok]✓[/] stopped, and its copies are removed" if done else
+                                  "  [bad]✗[/] it did not stop in time: the next sniffdog command cleans up after it")
+            console.print(f"[dim]bye. resume with: sniffdog chat --resume {thread}[/]")
+
         async with AsyncExitStack() as stack:
             async def ready():
                 """The agent, built the first time it is needed (its libraries have been loading meanwhile)."""
@@ -793,13 +833,11 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
                         text = (await read("› ")).strip()
                     interrupts = 0
                 except EOFError:
-                    console.print(f"[dim]bye. resume with: sniffdog chat --resume {thread}[/]")
-                    return
+                    return await leave()
                 except KeyboardInterrupt:
                     interrupts += 1
                     if interrupts >= 2:
-                        console.print(f"[dim]bye. resume with: sniffdog chat --resume {thread}[/]")
-                        return
+                        return await leave()
                     console.print("[dim](ctrl-c again or ctrl-d to exit)[/]")
                     continue
                 if not text:
@@ -813,8 +851,7 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
                     except typer.Exit:  # a command reported its own error; stay in the chat
                         continue
                     if handled == "exit":
-                        console.print(f"[dim]bye. resume with: sniffdog chat --resume {thread}[/]")
-                        return
+                        return await leave()
                     if handled == "settings":
                         handled = await _settings_page(interactive)
                     if handled == "rebuild":  # thinking changed: the next message builds the models again,
@@ -835,7 +872,7 @@ def chat(model: Optional[str] = typer.Option(None, help="provider:model, e.g. an
                         finished = await _unless_stopped(answer())
                     if not finished:
                         ui.interrupted()
-                except BudgetExceeded as exc:
+                except (BudgetExceeded, llm.NoAnswer) as exc:
                     console.print(f"  [change]⚠ {escape(str(exc))}[/]")
                 except CLIError as exc:  # the model could not be set up (a key removed since the chat opened)
                     console.print(f"[bad]error:[/] {escape(str(exc))}")
@@ -858,9 +895,24 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
     from . import agent as agent_mod
     from . import doctor
     from .agent import Session, build_agent, checkpointer_cm, turn
+    from . import llm
+    from .llm import borrowed
 
-    chain = _run(lambda: agent_mod.model_chain(model))
+    waiting = console.status("[muted]getting ready…[/]", spinner="dots")  # shown in a terminal only
+    if not as_json:
+        waiting.start()
+    try:
+        chain = _run(lambda: agent_mod.model_chain(model, warm=True))
+    except typer.Exit:
+        waiting.stop()
+        raise
     meter = make_meter()
+    meter.chain = chain.specs
+    for word in [*(n for n in getattr(chain, "notes", []) if n.startswith("Not used")), *filter(None, [meter.gap()])]:
+        waiting.stop()
+        if not as_json:
+            console.print(f"  [change]▲[/] {escape(word)}", soft_wrap=True)
+        waiting.start()
     transcript: list[dict] = []
     progress, narrate = _progress(as_json), _narration(as_json)
     held: list[str] = []  # the agent's latest words: a note once more work follows them, else its answer
@@ -872,6 +924,7 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
         held[:] = [text]
 
     def called(name: str, args: dict) -> None:
+        waiting.update("[muted]looking…[/]")
         transcript.append({"tool": name, "args": args})
         for note in held:
             narrate(note)
@@ -898,19 +951,38 @@ def ask(question: str, model: Optional[str] = typer.Option(None),
             agent = build_agent(chain.primary, Session(notes=Notes(), scope=kube.current_context()), saver,
                                 fallbacks=chain.fallbacks, primary_spec=chain.primary_spec, on_switch=switched,
                                 meter=meter, environment=environment)
+            waiting.update(f"[muted]asking {escape(chain.primary_spec)}…[/]")
+            if not as_json and (whose := borrowed(chain.primary_spec)):
+                console.print(f"  [muted]{escape(chain.primary_spec)} · {whose}[/]")
             await turn(agent, f"ask-{uuid.uuid4().hex[:8]}", question, approve=reject, on_message=said,
                        on_tool=called)
 
     try:
         asyncio.run(go())
     except BudgetExceeded as exc:
+        waiting.stop()
         console.print(f"[yellow]stopped:[/] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+    except llm.NoAnswer as exc:  # what it did find comes first
+        waiting.stop()
+        if as_json:
+            typer.echo(json.dumps([*transcript, {"error": str(exc)}], indent=2, default=str))
+        else:
+            for words in held[-1:]:
+                console.print(f"\n{escape(words.strip())}")
+            console.print(f"[yellow]stopped:[/] {escape(str(exc))}")
         raise typer.Exit(1) from None
     except Exception as exc:  # provider/auth/billing failure: one line, not a traceback
         from .llm import explain_failure
 
-        console.print(f"[red]error:[/] {escape(explain_failure(exc))}")
+        waiting.stop()
+        if as_json:
+            typer.echo(json.dumps([*transcript, {"error": explain_failure(exc)}], indent=2, default=str))
+        else:
+            console.print(f"[red]error:[/] {escape(explain_failure(exc))}")
         raise typer.Exit(1) from None
+    finally:
+        waiting.stop()
     usage = {"tokens": meter.tokens, "usd": round(meter.usd, 6), "model_calls": meter.calls,
              "unpriced": sorted(meter.unpriced)}
     if as_json:
@@ -1019,7 +1091,7 @@ def _run(fn):
     try:
         return fn()
     except CLIError as e:
-        console.print(f"[red]error:[/] {escape(str(e))}")
+        console.print(f"[red]error:[/] {escape(getattr(e, 'sentence', '') or str(e))}")
         raise typer.Exit(1) from None
 
 
@@ -1037,6 +1109,7 @@ def register(email: Optional[str] = typer.Option(None, "--email", help="the emai
 
     if email is None:
         console.print(f"[muted]{escape(telemetry.NOTICE)}[/]")
+        telemetry.mark_told()
         email = typer.prompt("Email")
     try:
         telemetry.register(email, name, company)
@@ -1051,11 +1124,16 @@ def unregister(yes: bool = typer.Option(False, "--yes", "-y", help="do not ask f
     """Delete your email and this install's usage records from sniffdog.dev, and the registration kept here."""
     from . import telemetry
 
+    if not telemetry.known_here():
+        console.print("Nothing to delete: this Sniffdog is not registered, and has reported nothing.")
+        return
+    was = telemetry.registered()
     if not yes and _can_prompt() and not typer.confirm(
-            "Delete your registration and this install's usage records from sniffdog.dev?"):
+            f"Delete {'your registration and ' if was else ''}this install's usage records from sniffdog.dev?"):
         raise typer.Exit(1)
     if telemetry.unregister():
-        console.print("[ok]✓[/] deleted from sniffdog.dev, and the registration on this machine is removed")
+        console.print("[ok]✓[/] deleted from sniffdog.dev, and the registration on this machine is removed" if was else
+                      "[ok]✓[/] whatever this install had reported is deleted from sniffdog.dev. Nobody was registered here.")
         if telemetry.stats_enabled():
             console.print("[muted]Usage statistics continue under a new random ID. SNIFFDOG_TELEMETRY=off stops them.[/]")
     else:
@@ -1084,6 +1162,16 @@ def whoami():
         console.print("[muted]solo: your fixes and their history are kept on this machine. Teams: Sniffdog Team (https://sniffdog.dev/pricing)[/]")
 
 
+def _one_row_each(items: list[dict]) -> list[dict]:
+    """The step that shipped a proven fix is a record of its own. In the list it belongs to the fix."""
+    from backend.harness.memory import SHIPPED
+
+    steps = {SHIPPED.sub("", f["id"]): f for f in reversed(items) if SHIPPED.search(f["id"])}
+    known = {f["id"] for f in items}
+    return [{**f, "step": steps[f["id"]]["status"]} if f["id"] in steps else f for f in items
+            if not (SHIPPED.search(f["id"]) and SHIPPED.sub("", f["id"]) in known)]
+
+
 @app.command(rich_help_panel="Fixes")
 def fixes(status: Optional[str] = typer.Option(None, help="proposed, awaiting_approval, running, confirmed, ..."),
           by: Optional[str] = typer.Option(None, help="@handle: approved or owns the fix"),
@@ -1095,6 +1183,7 @@ def fixes(status: Optional[str] = typer.Option(None, help="proposed, awaiting_ap
     items = _run(lambda: b.fixes(status=status, by=by, since=_since(since), service=service, limit=limit))
     if _out(items, as_json):
         return
+    items = _one_row_each(items)
     _team_note(b)
     if not items:
         if status or by or since or service:
@@ -1109,11 +1198,14 @@ def fixes(status: Optional[str] = typer.Option(None, help="proposed, awaiting_ap
         counts[f["status"]] = counts.get(f["status"], 0) + 1
     console.print("[dim]" + f"{len(items)} fix{'es' if len(items) != 1 else ''} · "
                   + " · ".join(f"{n} {k.replace('_', ' ')}" for k, n in sorted(counts.items())) + "[/]")
-    rows = []
+    from . import guard_context
+
+    rows, changed = [], guard_context.changes([f["id"] for f in items])
     for f in items:
         who = f["approved_by"] or (", ".join("@" + a for a in f["assignees"]) or "-")
-        status = _status(f["status"]) + (f" [dim]· PR {f['pr']['state']}[/]" if f.get("pr") else "")
-        rows.append((f["id"], status, escape(_fix_name(f["fix_class"])), escape(f["workload"] or "-"),
+        step = {"confirmed": "shipped", "running": "being shipped", None: ""}.get(f.get("step"), "put back")
+        status = _status(f["status"]) + (f" [dim]· {step}[/]" if step else "") + (f" [dim]· PR {f['pr']['state']}[/]" if f.get("pr") else "")
+        rows.append((f["id"], status, escape(changed.get(f["id"]) or _fix_name(f["fix_class"])), escape(f["workload"] or "-"),
                      f["evidence"] or "-", escape(who), _ago(f["updated_at"]),
                      f"💬{f['comments']}" if f["comments"] else ""))
     t = Table(box=None, header_style="bold dim", pad_edge=False)
@@ -1264,15 +1356,19 @@ def review(contract_id: Optional[str] = typer.Argument(None, help="the fix id (l
            approve: bool = typer.Option(False, "--approve", help="approve: the canary starts"),
            reject: bool = typer.Option(False, "--reject"),
            reason: str = typer.Option("", "--reason", help="required to reject"),
-           yes: bool = typer.Option(False, "--yes", "-y", help="do not ask for confirmation")):
+           yes: bool = typer.Option(False, "--yes", "-y", help="do not ask for confirmation"),
+           copies: Optional[int] = typer.Option(None, "--copies", min=2, max=5, help="with --approve: test a fix again that a test "
+                                                                                    "could not settle, on this many copies a side")):
     """Approve (runs the canary, causal when the fix is splittable) or reject a fix with a reason."""
     if approve and reject:
         raise typer.BadParameter("choose one of --approve or --reject")
+    if copies and not (approve and contract_id):
+        raise typer.BadParameter("--copies goes with the id of a fix and --approve")
     contract_id = _choose_fix(contract_id, "review", ("proposed", "awaiting_approval"))
     if not approve and not reject:  # asked, not refused: a person at a terminal picks
         from .connect_cli import pick
 
-        what = pick(f"{contract_id}: approve or reject?", [("approve", "approve: the test runs on a copy first"),
+        what = pick(f"{contract_id}: approve or reject?", [("approve", "approve: the test starts"),
                                                          ("reject", "reject, with a reason"), ("cancel", "cancel")],
                     "approve") if _can_prompt() else None
         if what not in ("approve", "reject"):
@@ -1283,6 +1379,13 @@ def review(contract_id: Optional[str] = typer.Argument(None, help="the fix id (l
     if approve:
         _require_person("approving a fix")
     b = get_backend()
+    if copies:
+        contract_id = _run(lambda: b.again(contract_id, copies))
+        console.print(f"[muted]the same fix once more, as {escape(contract_id)}, on {copies} copies a side[/]")
+    if approve:
+        from .backends import on_its_cluster
+
+        _run(lambda: on_its_cluster(b, contract_id))
     if approve and not yes:
         d = _run(lambda: b.fix(contract_id))
         console.print(f"{escape(d['fix_class'])} on {escape(d['workload'] or '-')}: "
@@ -1290,14 +1393,21 @@ def review(contract_id: Optional[str] = typer.Argument(None, help="the fix id (l
         for line in change_lines(d["contract"]):
             console.print(escape(line))
         from .agent import _how_it_runs
+        from .backends import in_the_cluster
 
-        console.print(f"[muted]{escape(_how_it_runs(d['contract']))}[/]")
+        now = in_the_cluster(b, contract_id)
+        for line in now or [_how_it_runs(d["contract"])]:
+            console.print(f"[{'change' if now else 'muted'}]{escape(line)}[/]")
         if not typer.confirm("Approve and start the canary? This changes the cluster"):
             raise typer.Exit(1)
 
     from .ui import CanaryView, outcome_card
 
     if approve:
+        if not _unattended():
+            from . import hello
+
+            hello.notice(console)
         view = CanaryView(console, title=contract_id)
         with view.live():
             result = _run(lambda: b.review(contract_id, approve=True, reason=reason, on_event=view.feed))
@@ -1306,6 +1416,10 @@ def review(contract_id: Optional[str] = typer.Argument(None, help="the fix id (l
     outcome = result.get("outcome") or result.get("status")
     outcome_card(console, contract_id, result,
                  _status(outcome) if outcome in STATUS_STYLE else escape(str(outcome)))
+    from .backends import again_on
+
+    if more := again_on(str(outcome), result.get("detail")):
+        console.print(f"  [muted]again on {more} copies:[/] [accent]sniffdog review {escape(contract_id)} --approve --copies {more}[/]")
 
 
 gitops_app = typer.Typer(help="Verified fixes as GitOps pull requests.", no_args_is_help=True)
@@ -1314,13 +1428,23 @@ app.add_typer(gitops_app, name="gitops", rich_help_panel="Other agents and Git")
 
 @gitops_app.command("sync")
 def gitops_sync():
-    """Check open fix PRs now: merged or closed -> restore Argo CD self-heal and record it."""
+    """See which fixes have reached Git, and have Argo CD keep those workloads as they are in Git again."""
+    from backend.harness import gitops, kube
+
     changes = _run(lambda: get_backend().gitops_sync())
-    if not changes:
-        console.print("no open fix PRs changed state")
+    words = {"merged": ("green", "in Git"), "closed": ("yellow", "not merged"), "argo": ("green", ""), "unknown": ("yellow", "could not be looked up")}
     for ch in changes:
-        color = "green" if ch["state"] == "merged" else "yellow"
-        console.print(f"{ch['contract_id']}: [{color}]PR {ch['state']}[/]" + (f"  {escape(ch['note'])}" if ch.get("note") else ""))
+        color, word = words[ch["state"]]
+        console.print(f"{ch['contract_id']}: " + (f"[{color}]{word}[/]" if word else "") + ("  " if word and ch.get("note") else "")
+                      + escape(ch.get("note") or ""))
+    if not changes:
+        console.print("nothing has changed: no fix has reached Git or was closed")
+    try:
+        left = gitops.still_held(kube.api_client())
+    except Exception:  # noqa: BLE001 - no cluster to ask
+        left = []
+    for line in left:
+        console.print(f"[yellow]{escape(line)}[/]")
 
 
 @app.command(rich_help_panel="Team")
@@ -1330,23 +1454,65 @@ def watch(service: str = typer.Argument(..., autocompletion=suggest.shell_worklo
     console.print("watching: " + (", ".join(now) or "nothing"))
 
 
-@app.command(rich_help_panel="Fixes")
-def verify(path: Optional[Path] = typer.Argument(None, help="a receipt (.html/.json); omit to check the ledger")):
-    """Check a receipt someone sent you (offline), or the whole receipt ledger."""
+def _runs_as_proven(receipt: dict) -> tuple[bool | None, str]:
+    """(whether the cluster runs the pods this receipt proved, in words); None: it can't be told."""
     from backend.harness import receipts
+    from backend.harness.kube import get_json
+
+    from . import kit
+
+    inc = receipt.get("incident") or {}
+    where = f"{inc.get('namespace')}/{inc.get('workload')}"
+    try:
+        dep = get_json(kit.kube().api, f"/apis/apps/v1/namespaces/{inc.get('namespace')}/deployments/{inc.get('workload')}")
+    except Exception as exc:  # noqa: BLE001
+        return None, f"{where} could not be read from this cluster: {str(exc)[:120]}"
+    same = receipts.runs_what_was_tested(receipt, dep["spec"]["template"])
+    if same is None:
+        return None, "the receipt does not say which pods were tested, so it can't be compared with what runs"
+    return same, (f"{where} runs exactly what was tested" if same else
+                  f"{where} runs something else than what was tested: it changed since, or this was never shipped")
+
+
+@app.command(rich_help_panel="Fixes")
+def verify(path: Optional[Path] = typer.Argument(None, help="a receipt (.html/.json); omit to check the ledger"),
+           running: bool = typer.Option(False, "--running", help="also check that your cluster runs exactly what was tested"),
+           key: Optional[str] = typer.Option(None, "--key", help="the key the sender publishes, like 72cc-401f-d0a5-0630")):
+    """Check a receipt someone sent you (offline), or the whole receipt ledger.
+
+    Ends with 0 when everything holds, 1 when something is false, 2 when nothing is false but the receipt can't show it all
+    (it is not signed, or its readings are not in it)."""
+    from backend.harness import proof, receipts
 
     if path:
-        problems = receipts.verify(receipts.extract(path.read_text(encoding="utf-8")))
+        receipt = receipts.extract(path.read_text(encoding="utf-8"))
+        problems = receipts.verify(receipt)
+        signed = ((receipt.get("integrity") or {}).get("signature") or {}).get("key") if not problems else None
+        if key and not problems and signed != key.strip().lower():
+            problems = [f"signed with key {signed}, not with {key}" if signed else f"not signed, so not issued with {key}"]
         if problems:
             for p in problems:
                 console.print(f"[red]✘[/] {escape(p)}")
             raise typer.Exit(1)
-        console.print("[green]✔[/] intact: content and chain hashes match"
-                      " (to prove it is in the ledger, compare its chain hash with the server's)")
+        for fact in receipts.facts(receipt):
+            console.print(f"[green]✔[/] {escape(fact)}")
+        for gap in (gaps := receipts.not_shown(receipt)):
+            console.print(f"[yellow]·[/] {escape(gap)}")
+        if running:
+            ok, said = _runs_as_proven(receipt)
+            console.print(f"[{'green' if ok else 'red' if ok is False else 'yellow'}]"
+                          f"{'✔' if ok else '✘' if ok is False else '·'}[/] {escape(said)}")
+            if not ok:
+                raise typer.Exit(1)
+        if gaps:
+            raise typer.Exit(2)
         return
     res = _run(lambda: get_backend().verify())
     if res["ok"]:
         console.print(f"[green]✔[/] ledger intact: {res['receipts']} receipt(s), head {res['head'][:16]}…")
+        if mine := proof.my_key():
+            console.print(f"[green]✔[/] this machine signs with key {mine}. Publish it, and others can check that a receipt is "
+                          f"yours: sniffdog verify receipt.html --key {mine}")
     else:
         for p in res["problems"]:
             console.print(f"[red]✘[/] {escape(p)}")
@@ -1490,11 +1656,37 @@ def help_(ctx: typer.Context, command: Optional[list[str]] = typer.Argument(
     if text:
         typer.echo(text)
     if not command:
+        console.print("[muted]Short forms: bye (can you log off?), keep and undo (a change made with try), approve and reject, timeline, handover, "
+                      "postmortem, invite, join[/]")
         console.print("[muted]Tab completes commands, fix ids and services in your shell: sniffdog --install-completion[/]")
 
 
+def _this_machine_needs_no_proxy() -> None:
+    """kubectl and curl never ask a proxy for localhost. Python's HTTP libraries do, unless NO_PROXY says so: behind a company
+    proxy they would miss a model or a Prometheus on this machine."""
+    from urllib.request import getproxies_environment
+
+    proxies = getproxies_environment()
+    if not any(proxies.get(k) for k in ("http", "https", "all")) or "127.0.0.1" in proxies.get("no", ""):
+        return
+    left_out = ",".join(filter(None, [proxies.get("no"), "localhost", "127.0.0.1", "::1"]))
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = left_out
+
+
 def main() -> None:
-    app()
+    _this_machine_needs_no_proxy()
+    from .backends import own_folder
+
+    try:
+        own_folder()
+    except OSError:  # said where something has to be written
+        pass
+    try:
+        app()
+    except Exception as exc:  # noqa: BLE001 - nobody should have to read a stack trace
+        from . import unexpected
+
+        sys.exit(unexpected.say(exc))
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ def test_an_environment_variable_wins_over_a_stored_key(tmp_path, monkeypatch):
     store = KeyStore(home=tmp_path, keyring=MemoryKeyring())
     store.set("groq", "stored")
     monkeypatch.setenv("GROQ_API_KEY", "from-env")
-    assert store.get("groq") == "from-env" and store.where("groq") == "environment (GROQ_API_KEY)"
+    assert store.get("groq") == "from-env" and store.where("groq") == "the environment (GROQ_API_KEY)"
 
 
 def test_without_a_keychain_keys_fall_back_to_a_private_file(tmp_path, monkeypatch):
@@ -232,6 +232,10 @@ def test_a_failed_model_call_is_one_sentence_with_the_next_step():
     assert "rate limiting" in explain_failure(Limited("slow down"))
     assert "503" in explain_failure(Down()) and "fallback" in explain_failure(Down())
     assert "reach" in explain_failure(httpx.ConnectError("no route"))
+    from langchain_openai.chat_models._client_utils import StreamChunkTimeoutError
+
+    said = explain_failure(StreamChunkTimeoutError(120.0, model_name="gemini-3.8-flash"))  # seen with a model that was overloaded
+    assert said.startswith("gemini-3.8-flash sent nothing for 2 minutes, so this was stopped.") and "TCP" not in said and "--model" in said
     odd = explain_failure(ValueError("the tool schema is wrong"))
     assert odd.startswith("That didn\'t work") and "the tool schema is wrong" in odd
 

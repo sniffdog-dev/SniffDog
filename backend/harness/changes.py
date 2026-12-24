@@ -12,12 +12,14 @@ import json
 import math
 import re
 
+from . import kinds
 from .container_patch import apply_container_patch, apply_scheduling
 from .checks.base import selects as label_match
 from .contract import Action, ActionKind
 from .masking import error_words, mask_args, mask_config, mask_text, mask_value
 from .sandboxes import referenced
-from .views import as_dict, container_view, revision_of, revisions, selects, template_differences, template_labels
+from .views import (as_dict, container_view, kept_revisions, revision_of, revisions, selects, template_differences,
+                    template_labels)
 
 HASH_LABEL = "pod-template-hash"
 
@@ -59,6 +61,9 @@ def _new_values(action: Action, spec: dict) -> dict:
 
 
 async def snapshot_fields(ex, action: Action) -> dict:
+    if action.strategy is not None and kinds.split(action.target)[0] != kinds.DEPLOYMENT:
+        raise Unsafe(f"how a {kinds.noun(action.target)} replaces its pods can't be changed through Sniffdog, only how a "
+                     "Deployment does")
     dep = await read_deployment(ex, action)
     spec = dep.get("spec") or {}
     return {"uid": (dep.get("metadata") or {}).get("uid"), "replicas": spec.get("replicas"),
@@ -163,7 +168,7 @@ def what(action: Action) -> str:
         return f"container {action.container_patch.container}"
     part = {ActionKind.ROLLBACK_DEPLOYMENT: "pod template", ActionKind.PATCH_SCHEDULING: "scheduling",
             ActionKind.PATCH_STRATEGY: "rollout strategy"}[action.kind]
-    return f"the deployment's {part}"
+    return f"the {kinds.noun(action.target)}'s {part}"
 
 
 def _container(pod_spec: dict, name: str) -> dict | None:
@@ -241,7 +246,7 @@ def replaced_by_another(action: Action, snap: dict, obj: dict) -> str | None:
         now = [c.get("name") for c in pod.get("containers") or []]
         name = action.container_patch.container
         if name not in now or now.index(name) != had.index(name):
-            return "containers were added or moved in the deployment since"
+            return f"containers were added or moved in the {kinds.noun(action.target)} since"
     return None
 
 
@@ -328,17 +333,18 @@ async def _neighbours(ex, action: Action) -> list[tuple[str, dict, dict]]:
                              ("daemonset", "list_namespaced_daemon_set")):
             for w in as_dict(await ex._call(getattr(ex._apps, method), ns)).get("items") or []:
                 name = (w.get("metadata") or {}).get("name")
-                if (kind, name) != ("deployment", action.target):
+                if kinds.target(kind, name) != action.target:
                     template = (w.get("spec") or {}).get("template") or {}
                     out.append((f"{kind} {name}", (template.get("metadata") or {}).get("labels") or {}, template))
-        mine = template_labels(await read_deployment(ex, action))
+        mine, (kind, plain) = template_labels(await read_deployment(ex, action)), kinds.split(action.target)
         for p in as_dict(await ex._call(ex._core.list_namespaced_pod, ns)).get("items") or []:
             meta = p.get("metadata") or {}
             labels = meta.get("labels") or {}
             if any(k.startswith("sniffdog.io/") for k in labels):
                 continue
             owner = next((o for o in meta.get("ownerReferences") or []), {})
-            own = owner.get("kind") == "ReplicaSet" and str(owner.get("name", "")).rsplit("-", 1)[0] == action.target
+            own = (owner.get("kind") == "ReplicaSet" and str(owner.get("name", "")).rsplit("-", 1)[0] == plain
+                   if kind == kinds.DEPLOYMENT else (owner.get("kind"), owner.get("name")) == (kinds.KINDS[kind], plain))
             if not (own or (not owner and all(labels.get(k) == v for k, v in mine.items()))):
                 out.append((f"pod {meta.get('name')}", labels, {"spec": p.get("spec") or {}}))
     except Unsafe:
@@ -575,10 +581,12 @@ async def prepare_object(ex, action: Action) -> Action:
 
 
 async def read_deployment(ex, action: Action) -> dict:
+    """The workload the action is for, whichever kind it is."""
+    kind, name = kinds.split(action.target)
     try:
-        return as_dict(await ex._call(ex._apps.read_namespaced_deployment, action.target, action.namespace))
+        return as_dict(await ex._call(getattr(ex._apps, kinds.READ[kind]), name, action.namespace))
     except Exception as exc:
-        raise Unsafe(f"cannot read deployment {action.namespace}/{action.target}: {error_words(exc)}") from None
+        raise Unsafe(f"cannot read {kinds.noun(action.target)} {action.namespace}/{name}: {error_words(exc)}") from None
 
 
 # ── access a pod template asks for ───────────────────────────────────────────
@@ -669,8 +677,16 @@ def more_access(current: dict, other: dict) -> list[str]:
 # ── rolling back to an earlier revision ──────────────────────────────────────
 
 async def _revision_pair(ex, action: Action) -> tuple[dict, dict, int, int]:
-    """(deployment, the ReplicaSet to go back to, current revision, its revision)."""
+    """(the workload, what holds the pod template to go back to, current revision, its revision)."""
     dep = await read_deployment(ex, action)
+    if kinds.split(action.target)[0] != kinds.DEPLOYMENT:
+        try:
+            history = kept_revisions(dep, as_dict(await ex._call(
+                ex._apps.list_namespaced_controller_revision, action.namespace)).get("items") or [])
+        except Exception as exc:
+            raise Unsafe(f"cannot read its revision history: {error_words(exc)}") from None
+        # going back makes the earlier revision the newest one again, so the highest number is always what is wanted now
+        return (dep, *_earlier(action, history, max(history, default=0)))
     if (dep.get("spec") or {}).get("paused"):
         raise Unsafe("the deployment is paused: resume it before rolling it back")
     current = revision_of(dep)
@@ -680,18 +696,22 @@ async def _revision_pair(ex, action: Action) -> tuple[dict, dict, int, int]:
         items = as_dict(await ex._call(ex._apps.list_namespaced_replica_set, action.namespace)).get("items") or []
     except Exception as exc:
         raise Unsafe(f"cannot read its revision history: {error_words(exc)}") from None
-    history = {revision_of(r): r for r in revisions(dep, items)}
+    return (dep, *_earlier(action, {revision_of(r): r for r in revisions(dep, items)}, current))
+
+
+def _earlier(action: Action, history: dict[int, dict], current: int) -> tuple[dict, int, int]:
+    """(what holds the pod template to go back to, current revision, its revision)."""
     wanted = action.params.get("revision") or max((n for n in history if n < current), default=None)
     if wanted is None or wanted not in history or wanted == current:
         have = ", ".join(str(n) for n in sorted(history) if n != current) or "none"
         raise Unsafe(f"there is no earlier revision {wanted or ''} to go back to (it has: {have})")
-    return dep, history[wanted], current, wanted
+    return history[wanted], current, wanted
 
 
 def _pinned(action: Action, current: int) -> None:
     expected = action.params.get("from_revision")
     if expected and expected != current:
-        raise Unsafe(f"the deployment has been rolled out since this was proposed (it was at revision {expected}, "
+        raise Unsafe(f"the {kinds.noun(action.target)} has been rolled out since this was proposed (it was at revision {expected}, "
                      f"now {current}): look again")
 
 

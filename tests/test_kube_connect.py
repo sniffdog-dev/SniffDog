@@ -352,3 +352,35 @@ def test_cluster_id_is_the_same_for_every_user_of_one_cluster(monkeypatch, tmp_p
         return kube.cluster_id()
 
     assert run("https://10.0.0.1", True) == run("https://k8s.example", False)
+
+
+# ── who a change is from ─────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("method,query,mine", [
+    ("PATCH", [], True), ("PUT", [("dryRun", "All")], True), ("POST", [("dryRun", "All")], True), ("POST", [], False),
+    ("GET", [], False), ("DELETE", [], False)])
+def test_sniffdogs_changes_and_trial_runs_carry_its_name(method, query, mine):
+    path = "/apis/apps/v1/namespaces/shop/deployments"
+    now = kube.signed((path, method, {}, list(query), {}))  # the client library since version 37
+    assert (("fieldManager", "sniffdog") in now[3]) is mine and [q for q in now[3] if q[0] != "fieldManager"] == query
+    url = f"https://c{path}" + ("?dryRun=All" if query else "")
+    before = kube.signed((method, url, {}))
+    assert ("fieldManager=sniffdog" in before[1]) is mine and before[1].startswith(url)
+    assert kube.signed(now) == now and kube.signed(before) == before  # once is enough
+
+
+def test_a_refused_login_is_not_kept_whatever_the_library_makes_of_it(monkeypatch, cluster):
+    """Newer releases of the library hand a 401 back as an answer, and raise it later."""
+    from types import SimpleNamespace
+
+    from backend.harness import kube, login
+
+    cluster({"/version": (200, {"gitVersion": "v1.33.0"})})
+    api = kube.api_client()
+    forgot = []
+    monkeypatch.setattr(login, "forget", lambda: forgot.append(1))
+    called = api.call_api.__closure__
+    call = next(c for c in called if callable(c.cell_contents) and getattr(c.cell_contents, "__name__", "") == "call_api")
+    call.cell_contents = lambda *a, **kw: SimpleNamespace(status=401, headers={}, data=b"{}")
+    api.call_api("GET", "/api/v1/pods")
+    assert forgot

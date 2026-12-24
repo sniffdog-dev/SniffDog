@@ -323,7 +323,8 @@ def test_long_observation_is_not_killed_by_langgraphs_default_step_limit():
     assert rig.clock.t >= 1800
 
 
-def test_earned_autonomy_allows_unattended_run():
+def test_earned_autonomy_never_changes_the_workload_itself_without_a_person():
+    """Only a test on copies may start unattended (test_parts.py shows that one). Here there can be no copies."""
     rig = Rig("heals", autonomy=AutonomyPolicy(max_level="canary_auto", min_confirmed=2, min_lower_bound=0.5))
     for i in range(3):  # earn it
         c = contract(incident=f"h{i}", cid=f"fc_h{i}")
@@ -332,8 +333,8 @@ def test_earned_autonomy_allows_unattended_run():
         rig.memory.record_outcome(c.id, Outcome.CONFIRMED, Evidence.CANARY, {})
     rig.add(contract(cid="fc_auto", incident="p9"))
     report = run(rig.harness.execute("fc_auto"))
-    assert report.outcome is Outcome.CONFIRMED
-    assert rig.memory.get_attempt("fc_auto").approved_by == "autonomy:canary_auto"
+    assert report.status == "awaiting_approval" and rig.executor.applied == []
+    assert "without a person only a test on copies may start" in "; ".join(report.reasons)
 
 
 def test_policy_violation_is_blocked_and_recorded():

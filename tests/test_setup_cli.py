@@ -56,10 +56,24 @@ def test_setup_needs_only_a_key_and_works_out_whose_it_is(home, monkeypatch):
 
 @pytest.mark.parametrize("key, provider", [
     ("sk-ant-api03-abc", "anthropic"), ("sk-or-v1-abc", "openrouter"), ("gsk_abc", "groq"), ("AIzaSyabc", "google"),
+    ("AQ.Ab8RN6abc", "google"), ("sk-ant-usr-1abc", "anthropic"),
     ("sk-proj-abc", "openai"), ("sk-abc", "openai"), ("oc_sk_abc", "opencode"), ("hunter2", None), ("", None),
 ])
 def test_a_key_says_which_provider_it_belongs_to(key, provider):
     assert llm.detect_provider(key) == provider
+
+
+def test_a_google_key_is_found_under_both_names_that_google_uses(home, monkeypatch):
+    """Google's own instructions say GEMINI_API_KEY; Sniffdog said that there was no key."""
+    for p in llm.PROVIDERS.values():
+        monkeypatch.delenv(p.env, raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.one")
+    store = KeyStore()
+    assert store.get("google") == "AQ.one" and store.where("google") == "the environment (GEMINI_API_KEY)"
+    assert llm.borrowed("google:gemini-4-hydrogen") == "key from GEMINI_API_KEY in your environment"
+    assert llm.effective_chain({"GEMINI_API_KEY": "AQ.one", "SNIFFDOG_LOCAL": "off"}, LLMConfig()) == [f"google:{llm.PROVIDERS['google'].default_model}"]
+    monkeypatch.setenv("GOOGLE_API_KEY", "AQ.two")  # both: Google's libraries take this one, and so do we
+    assert store.get("google") == "AQ.two" and "GOOGLE_API_KEY" in store.where("google")
 
 
 def test_a_key_it_cannot_place_asks_which_provider_it_is_for(home, monkeypatch):

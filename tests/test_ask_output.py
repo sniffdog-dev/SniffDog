@@ -18,7 +18,7 @@ def scripted(monkeypatch):
     """The agent's turn replaced by a script of what it says and calls, in order (no model, no cluster)."""
     steps, answers, built = [], [], {}
     monkeypatch.setattr(agent, "model_chain",
-                        lambda spec=None: SimpleNamespace(primary=object(), fallbacks=[], primary_spec="scripted:x"))
+                        lambda spec=None, **kw: SimpleNamespace(primary=object(), fallbacks=[], primary_spec="scripted:x", specs=["scripted:x"]))
     monkeypatch.setattr(agent, "build_agent", lambda *a, **k: built.update(k) or object())
 
     @asynccontextmanager

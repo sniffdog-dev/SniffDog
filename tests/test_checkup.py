@@ -167,8 +167,9 @@ def test_a_check_that_fails_never_costs_the_brief(monkeypatch):
 
     monkeypatch.setattr(brief_cli, "_prometheus", lambda c: None)
     monkeypatch.setattr(checkup, "snapshot", lambda *a, **k: 1 / 0)
-    got = brief_cli.cluster_check(CLIENTS, None, 0.0)
-    assert got["findings"] == [] and "ZeroDivisionError" in got["error"]
+    judge, read = brief_cli.cluster_check(CLIENTS, None, 0.0)
+    got = judge()
+    assert got["findings"] == [] and "ZeroDivisionError" in got["error"] and read == {}  # the brief reads for itself then
 
 
 def test_an_agent_can_ask_about_one_area(monkeypatch):

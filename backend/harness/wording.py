@@ -7,6 +7,7 @@ import json
 import re
 
 from .masking import mask_args, mask_text
+from .spread import FEWEST_COPIES
 
 
 # control characters, terminal escapes and the invisible marks that reorder or hide text
@@ -22,6 +23,112 @@ def change_lines(contract: dict) -> list[str]:
         out.append(first)
         out += [f"      | {more}" for more in rest]
     return out
+
+
+def harm_words(metric: str, now: float, other: float | None, other_side: str = "without it") -> str:
+    """What got worse, the way a person says it: "18 restarts with the change, none without it"."""
+    def said(value: float | None) -> str:
+        if value is None:
+            return "unknown"
+        if metric == "restart_count":
+            return f"{value:.0f}" if value >= 0.5 else "none"
+        return {"error_rate": f"{value:.1f}%", "p99_latency": f"{value:.0f} ms", "memory_usage": f"{value:.0f}%", "cpu_usage": f"{value:.0f}%",
+                "memory_working_set": f"{value:.0f} MiB"}.get(metric, f"{value:g}")
+
+    name = {"error_rate": "error rate", "p99_latency": "p99 latency", "memory_usage": "memory use", "cpu_usage": "CPU use",
+            "memory_working_set": "memory"}.get(metric, metric.replace("_", " "))
+    if metric == "restart_count":
+        return f"{said(now)} restart{'' if round(now) == 1 else 's'} with the change, {said(other)} {other_side}"
+    return f"{name} {said(now)} with the change, {said(other)} {other_side}"
+
+
+def copies_line(plan: dict | None) -> str:
+    """What a test on copies does to the service, for the person who approves it: how many copies, how much of the live
+    traffic the changed ones take, and why that many."""
+    n = int((plan or {}).get("copies") or 1)
+    if (plan or {}).get("against") == "running":  # a restart: fresh pods next to the ones that have been up for a while
+        said = (f"tested on {'a fresh copy' if n == 1 else f'{n} fresh copies'} next to the pods that run now, all taking "
+                "live traffic")
+    elif n == 1:
+        said = "tested on a copy next to an unchanged copy, both taking live traffic"
+    else:
+        said = f"tested on {n} copies next to {n} unchanged ones, all taking live traffic"
+    if share := (plan or {}).get("share"):
+        said += f"; the changed {'one gets' if n == 1 else 'ones get'} about {share:.0%} of it while the test runs"
+    if narrow := (plan or {}).get("narrow"):
+        return f"{said}. More copies don't fit ({narrow}), so a small effect may stay undecided"
+    spreads = [s["cv"] for s in ((plan or {}).get("spread") or {}).values() if s.get("cv")]
+    if n > 1 and spreads:
+        said += (f". Its pods differ by {max(spreads):.0%} between themselves"
+                 + (", so fewer copies could not tell the change from chance" if n > FEWEST_COPIES else ""))
+    return said
+
+
+def another_version(contract: dict) -> str:
+    """What to know where the copies with the change run another version: they use what production uses. "" where they don't."""
+    actions = contract.get("actions") or []
+    if any(a.get("kind") == "rollback_deployment" or (a.get("container_patch") or {}).get("image") for a in actions):
+        return ("The copies with the change run another version against the same databases and queues as production: what it "
+                "changes there stays.")
+    return ""
+
+
+def some_pods(plan: dict, names: list[str] | None = None) -> str:
+    """The pods that get a change first, as a person knows them: "db-4", "the pods on node-3 and node-7", "2 of its pods"."""
+    chosen = names or plan.get("changed") or []
+    if not chosen or plan.get("kind") == "deployment":
+        return "that pod" if plan["size"] == 1 else f"those {plan['size']} pods"
+    if len(chosen) > 3:
+        chosen = [*chosen[:2], f"{len(chosen) - 2} more"]
+    listed = chosen[0] if len(chosen) == 1 else ", ".join(chosen[:-1]) + f" and {chosen[-1]}"
+    if plan.get("kind") == "daemonset" and not names:
+        return f"the pod{'' if len(chosen) == 1 else 's'} on {listed}"
+    return listed
+
+
+def part_lines(plan: dict, follows: bool = False) -> list[str]:
+    """What a test on a part of the workload's own pods does to production, for the person who says yes to it: which pods
+    change, that others restart, how it goes back, and what comes after. One thing a line. ``follows``: this one yes is for
+    the rest of the pods too."""
+    from .kinds import target, where
+
+    n, size, beside = plan["of"], plan["size"], plan["beside"]
+    rest, them = n - size, some_pods(plan)
+    named = f": {them}" if plan.get("changed") else ""
+    fair = "once, so that young pods are compared with young ones"
+    others = (f"The other one keeps its version and restarts {fair}" if rest == 1 else
+              f"The other {rest} keep their version and restart {fair}" if rest == beside else
+              f"The other {rest} keep their version; {beside} of them restart {fair}")
+    out = [f"This changes {size} of the {n} pods of {where(plan['namespace'], target(plan['kind'], plan['name']))} itself{named}.",
+           f"{others}."]
+    if beside < 2:
+        out.append("One pod against one can show an improvement, but never prove it.")
+    if plan["kind"] == "daemonset":
+        out.append("A node that joins during these minutes gets the change too; then the test ends, and everything goes back.")
+    goes, keeps, it = ("goes", "keeps", "it") if size == 1 else ("go", "keep", "they")
+    out.append(f"If it does not help, {them} {goes} back by {'itself' if size == 1 else 'themselves'}, even if this computer is gone "
+               "by then." if plan.get("back_alone") else
+               f"If it does not help, {them} {'is' if size == 1 else 'are'} put back from here: leave this computer on until the test "
+               f"is over ({plan.get('missing') or 'no timer can be set in the cluster'}).")
+    out.append(f"If it helps, the other {'one follows' if rest == 1 else f'{rest} follow'}, checked before and after." if follows else
+               f"If it helps, {them} {keeps} it for an hour, for you to ship it to the rest or not; then {it} {goes} back too."
+               if plan.get("stays") else
+               f"If it helps, {it} {goes} back as well, and shipping it to all {n} is your next decision.")
+    return out
+
+
+def part_line(plan: dict) -> str:
+    return " ".join(part_lines(plan))
+
+
+def ship_lines(part: dict) -> list[str]:
+    """What shipping a fix does that was tested on a part of the workload's own pods."""
+    from .kinds import target, where
+
+    whole, rest = where(part["namespace"], target(part["kind"], part["name"])), part["of"] - part["size"]
+    first = (f"The other {rest} pods of {whole} get the change now." if rest > 1 else f"The other pod of {whole} gets the change now."
+             ) if part.get("state") == "held" else f"This changes all {part['of']} pods of {whole} itself."
+    return [first, "It is checked before and after, and undone on all of them if it does not hold."]
 
 
 def moved_by_itself(contract: dict) -> list[str]:

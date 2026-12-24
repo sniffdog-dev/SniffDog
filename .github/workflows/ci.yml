@@ -16,6 +16,12 @@ jobs:
       - uses: actions/setup-node@v4
         with: {node-version: "20"}  # py-pglite runs real Postgres in-process via Node
       - run: pip install -e ".[dev]"
+      - name: a real Prometheus, to read what real apps say about their requests
+        run: |
+          curl -sfL -o p.tgz https://github.com/prometheus/prometheus/releases/download/v3.17.0/prometheus-3.17.0.linux-amd64.tar.gz
+          echo "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  p.tgz" | sha256sum -c
+          tar -xzf p.tgz -C "$RUNNER_TEMP" --strip-components=1 prometheus-3.17.0.linux-amd64/prometheus && rm p.tgz
+          echo "SNIFFDOG_PROMETHEUS_BIN=$RUNNER_TEMP/prometheus" >> "$GITHUB_ENV"
       - run: python -m pytest tests -q  # cluster tests skip themselves when no cluster is reachable
 
   clean-install:
@@ -26,6 +32,8 @@ jobs:
         with: {python-version: "3.11"}
       - run: pip install .
       - run: cd /tmp && sniffdog --help && python -I -c "import backend.harness, sniffdog.agent, sniffdog.cli"
+      - name: no package with a known security hole that a newer version has closed
+        run: python scripts/known_holes.py
 
   kind:
     runs-on: ubuntu-latest
@@ -161,6 +169,15 @@ jobs:
           kubectl --kubeconfig "$KC" -n demo rollout status deploy/web --timeout=3m
           sniffdog sandbox "$ID" --json | tee status.json
           python -c "import json;s=json.load(open('status.json'));assert s['patches'] and s['ready'], s"
+          # a pod that wears the label of the virtual cluster's control plane is behind the walls like every other
+          ORIGINAL=$(kubectl -n demo get svc web -o jsonpath='{.spec.clusterIP}')
+          kubectl --kubeconfig "$KC" -n demo run masked --labels=app=vcluster --restart=Never --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
+            --command -- /agnhost connect --timeout=5s "$ORIGINAL:80"
+          kubectl --kubeconfig "$KC" -n demo wait --for=jsonpath='{.status.phase}'=Failed pod/masked --timeout=3m
+          # no folder of the machine, and no way to take that rule away
+          FOLDER='{"apiVersion":"v1","kind":"Pod","metadata":{"name":"folder"},"spec":{"containers":[{"name":"c","image":"x"}],"volumes":[{"name":"v","hostPath":{"path":"/"}}]}}'
+          if kubectl --kubeconfig "$KC" -n demo create -f - <<< "$FOLDER"; then echo "a folder of the machine got in"; exit 1; fi
+          if kubectl --kubeconfig "$KC" delete validatingadmissionpolicy --all; then echo "the rules can be taken away"; exit 1; fi
           # the real workload did not change
           if kubectl -n demo get deploy web -o jsonpath='{.spec.template.spec.containers[0].env}' | grep -q POOL_SIZE; then
             echo "the real workload changed"; exit 1
@@ -168,8 +185,8 @@ jobs:
           # no Prometheus on this cluster: the referee must say it can't judge, not accept the change
           if out=$(sniffdog sandbox submit "$ID" --agent ci 2>&1); then echo "$out"; echo "accepted with nothing to judge it by"; exit 1; fi
           echo "$out"; grep -q "sees no metrics" <<< "$(echo "$out" | tr '\n' ' ')"
-          sniffdog sandbox down "$ID"
-          kubectl wait --for=delete namespace "sniffdog-$ID" --timeout=3m || ! kubectl get namespace "sniffdog-$ID"
+          sniffdog sandbox down "$ID" || sleep 60  # a namespace may take longer than it waits
+          if kubectl get namespace "sniffdog-$ID"; then exit 1; fi
 
   site:
     runs-on: ubuntu-latest

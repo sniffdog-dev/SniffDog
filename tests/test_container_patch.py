@@ -115,7 +115,7 @@ def test_a_fixed_copy_that_never_starts_is_couldnt_tell_and_cleaned_up():
 
     h, ex, mem, _ = rig("real_fix")
 
-    async def never_ready(arms):
+    async def never_ready(arms, every=True):
         return False
 
     async def arm_problem(arms):

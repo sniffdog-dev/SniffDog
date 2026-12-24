@@ -1,17 +1,18 @@
-const UPDATED = '20 December 2026';
+const UPDATED = '23 December 2026';
 
 const COLLECTED: Array<[string, string]> = [
   ['Registration (optional)', 'Your email address and, if you choose to provide them, your name and company. Sniffdog offers registration once, on the first interactive run, and you can skip it. It is never offered when telemetry is turned off or in non-interactive environments such as CI. You can register later with sniffdog register. We send one email to confirm the address is yours and send nothing further until it is confirmed.'],
   ['Usage statistics', 'A random install ID generated on your machine, the Sniffdog version, your operating system and processor architecture, and product events such as a session starting, a fix being submitted or a test completing. Events carry only short values, such as the model provider in use or a test’s outcome.'],
-  ['Installation', 'A single event recording the version, operating system and processor architecture. It contains no install ID.'],
-  ['Team trial request', 'The work email and team name you enter on the pricing page, to send the link that starts the trial and to create the team. We also write to it when the trial starts, shortly before it ends, when it has ended, and before the team’s data is deleted. One trial per address: we keep the address with the trial so it cannot start a second one. Ask hello@sniffdog.dev to delete it.'],
-  ['Request metadata', 'The country of each request, derived from your IP address by our hosting provider. We do not store IP addresses. They are used briefly to limit registration requests and prevent abuse.'],
+  ['Results of tested fixes', 'When a test of a fix ends: what was wrong, why, what kind of change was tested, and the verdict. Each is a word from a fixed list, for example “out of memory”, “memory limit too low”, “memory limit raised” and “proven”. Two numbers can go with them: how many times larger a limit, a request or the number of copies became, and by how many percent the watched metric got better or worse. We store these results without the install ID, the country or the day.'],
+  ['Installation', 'One event each time you run the installer, with the version, operating system and processor architecture. It contains no install ID.'],
+  ['Team trial request', 'The work email and team name you enter on the pricing page, to send the link that starts the trial and to create the team. We also write to it when the trial starts, shortly before it ends, when it has ended, and before the team’s data is deleted. One trial per address, however it is spelled, and at most three in 30 days for one company: we keep the address with the trial for that. Ask hello@sniffdog.dev to delete it.'],
+  ['Request metadata', 'The country of each request, derived from your IP address by our hosting provider. We do not store IP addresses, with one exception: a team’s access log keeps the address from which a one-time login was used, so that its admins can spot a stranger. Otherwise they are used briefly to limit registration requests and prevent abuse.'],
 ];
 
 const NEVER = [
   'Cluster, context, namespace, workload or service names',
-  'Logs, events, metrics or Prometheus queries',
-  'Your prompts, the agent’s responses or the fixes it proposes',
+  'Logs, events, metric readings or Prometheus queries',
+  'Your prompts, the agent’s responses, or what a fix contains: names, images, commands and the values it sets',
   'Model API keys, kubeconfig credentials or any other secret',
   'Source code, manifests or Helm values',
 ];
@@ -19,12 +20,13 @@ const NEVER = [
 const USES = [
   'Understanding how Sniffdog is used, and which platforms and versions to support',
   'Finding where people get stuck during setup, and deciding what to build next',
-  'Contacting you about Sniffdog, such as changes to the beta or to pricing',
+  'Improving Sniffdog with the results of tested fixes',
+  'Contacting you about Sniffdog, such as changes to the product or to pricing',
 ];
 
 const PROVIDERS: Array<[string, string]> = [
   ['Hosting and infrastructure', 'Hosts our website and services, including the Team plan service at team.sniffdog.dev in the United States, and stores the information described on this page.'],
-  ['Email delivery', 'Delivers our email: the message that confirms your registered address, the link that starts a Team trial, notes about when a trial or plan ends, Team plan invitations, and staff access requests to your team.'],
+  ['Email delivery', 'Delivers our email: the message that confirms your registered address, the link that starts a Team trial, notes about when a trial or plan ends, Team plan invitations, staff access requests to your team, and notes about changes to your team’s address, its passkeys or its deletion.'],
   ['Backup storage', 'Stores encrypted-at-rest backups of Team plan data, kept for 30 days.'],
   ['Payments', 'Sells the Team plan as merchant of record: handles payment, invoices and sales tax under its own terms.'],
 ];
@@ -53,8 +55,8 @@ export function Privacy() {
       <nav className="crumbs" aria-label="Breadcrumb"><a href="/">Home</a> <span aria-hidden="true">/</span> <span>Privacy</span></nav>
       <h1>Privacy Policy</h1>
       <p className="doc-lead">
-        The open-source product runs entirely in your environment, and nothing about your infrastructure is sent to
-        us. The Team plan shares your team’s fix records through a service we host, as section 6 describes. This policy
+        The open-source product runs entirely in your environment. No names, logs or code from it, and no values you set, are
+        sent to us. The Team plan shares your team’s fix records through a service we host, as section 6 describes. This policy
         explains what we collect, why, and how you can turn it off or have it deleted.
       </p>
       <p className="doc-meta">Last updated {UPDATED}</p>
@@ -69,6 +71,7 @@ export function Privacy() {
         </section>
         <section id="never">
           <h2>2. Information we never collect</h2>
+          <p>Without the Team plan, none of this reaches us. Section 6 says what the Team plan stores.</p>
           <ul>{NEVER.map((n) => <li key={n}>{n}</li>)}</ul>
         </section>
         <section id="model-provider">
@@ -141,6 +144,11 @@ export function Privacy() {
               login turns it into a login only your machine holds. If anyone else used the code first, your login fails
               and your access log shows it. This makes misuse visible; it cannot make it impossible.
             </li>
+            <li>
+              <strong>A lost passkey is replaced by mail.</strong> If your only admin loses their passkey, we mail a link
+              for a new one to your team’s address. After a change of that address we wait 7 days and tell the old one,
+              which we keep for 30 days for that.
+            </li>
           </ul>
           <p>
             The limits: whoever runs a server can technically read what is stored on it. We cannot change that, which is
@@ -150,14 +158,16 @@ export function Privacy() {
           <p>
             Journal entries are kept for 90 days. A team’s data is kept while its plan is active; when a subscription ends
             or a trial is not continued, the team becomes read-only for 30 days, during which an admin can export
-            everything with <code>sniffdog team export</code>, and is then deleted. Backups are kept for 30 days more.
+            everything with <code>sniffdog team export</code>, and is then deleted. We write to the team’s address at
+            least 7 days before. Backups are kept for 30 days more.
             Ask hello@sniffdog.dev to delete a team sooner.
           </p>
         </section>
         <section id="retention">
           <h2>7. Retention</h2>
           <p>
-            We keep registration details and usage statistics until you ask us to delete them. On your machine, your
+            We keep registration details and usage statistics until you ask us to delete them. Results of tested fixes carry no
+            install ID, so we cannot find yours again to delete them; turning telemetry off stops new ones. On your machine, your
             install ID and registration are stored in <code>~/.sniffdog/install.json</code>.
           </p>
         </section>
@@ -165,7 +175,8 @@ export function Privacy() {
           <h2>8. Turning off telemetry</h2>
           <p>
             Set <code>SNIFFDOG_TELEMETRY=off</code> or <code>DO_NOT_TRACK=1</code> in your environment. This stops all
-            usage statistics, including the installation event, and Sniffdog will not offer registration.
+            usage statistics, including the installation event and the results of tested fixes, and Sniffdog will not offer
+            registration.
           </p>
         </section>
         <section id="rights">
@@ -181,7 +192,8 @@ export function Privacy() {
         </section>
         <section id="website">
           <h2>10. This website</h2>
-          <p>sniffdog.dev uses no cookies and no analytics scripts. The pricing page loads Paddle’s checkout only when you choose to subscribe.</p>
+          <p>sniffdog.dev uses no cookies. Cloudflare, which delivers this site, counts page views with a small script that sets no
+            cookies and does not identify visitors. The pricing page loads Paddle’s checkout only when you choose to subscribe.</p>
           <p>
             Your team’s page, which you open with <code>sniffdog team open</code>, sets one cookie that keeps you signed in there for up to
             12 hours. It is used for nothing else.

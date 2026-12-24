@@ -16,7 +16,8 @@ export function Support() {
           <h2>Something does not work</h2>
           <p>
             Run <code>sniffdog doctor</code> first. It checks the model, the cluster, your permissions and the metrics, and says what to do
-            about each one that fails. If that does not solve it, send us what it prints.
+            about each one that fails. If that does not solve it, look at <a href="/docs/troubleshooting">troubleshooting</a>, or send us what
+            it prints.
           </p>
           <p>
             A bug in the open-source product can also go to <a href={`${SOURCE_REPO}/issues`}>GitHub issues</a>, where others can find the
@@ -30,15 +31,21 @@ export function Support() {
             to subscribe, or to open the billing page of a paid team: change the card, download invoices or cancel.
           </p>
           <p>
-            After you cancel, the team keeps working until the end of the period you paid for. See the <a href="/refunds">refund policy</a>.
+            After you cancel, the team keeps working until the end of the period you paid for, and your invoices stay at{' '}
+            <code>sniffdog team plan --invoices</code>. See the <a href="/refunds">refund policy</a>.
           </p>
         </section>
         <section id="access">
           <h2>Logins and teammates</h2>
           <p>
-            Lost your login, or it expired? Any admin of your team makes a new one with <code>sniffdog team reissue &lt;name&gt;</code>.
-            Give a second person admin rights early (<code>sniffdog team add &lt;name&gt; --admin</code>): we cannot log in to your team, so
-            we cannot restore a login for its only admin.
+            Logged out? <code>sniffdog login</code> brings you back. A login that is used does not end; one that is not used for 90 days
+            does. Lost it? Any admin of your team makes a new one with <code>sniffdog team reissue &lt;name&gt;</code>. The old one works
+            until the new one is used. If somebody else may have it, an admin ends it first: <code>sniffdog team remove &lt;name&gt;</code>, then{' '}
+            <code>sniffdog team reissue &lt;name&gt;</code>.
+          </p>
+          <p>
+            Make a second person admin early (<code>sniffdog team admin &lt;name&gt;</code>): we cannot log in to your team, so we cannot
+            restore a login for its only admin.
           </p>
           <p>
             Keep a copy of your team key (<code>sniffdog team key --show</code>). We never have it, so we cannot recover it.

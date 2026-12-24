@@ -207,7 +207,7 @@ def test_git_bash_gets_a_plain_prompt(monkeypatch):
 # ── stopping early ───────────────────────────────────────────────────────────
 
 def test_stopping_while_the_agent_is_still_loading(session, monkeypatch):  # noqa: F811
-    def slow(_):
+    def slow(_, **kw):
         time.sleep(1)
         return NS(primary=None, fallbacks=[], primary_spec="x")
 

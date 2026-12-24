@@ -14,7 +14,7 @@ const RECORDING = {
   height: 850,
   opensAt: 6, // seconds: the finding is on screen, not an empty terminal; the loop shows the rest
   label: 'A recorded terminal session: Sniffdog finds that the checkout service keeps running out of memory, tests a smaller cache on a copy, shows both copies while the test runs, proves that memory use fell 67.7%, and ships the change after a person approves it.',
-  caption: 'A real run on a test cluster, recorded by our CI: Sniffdog finds a service that keeps running out of memory, proposes a smaller cache, tests it on a copy next to an unchanged copy, and ships it after approval. Memory use fell 67.7% (95% interval 65.9% to 69.5%). A script presses the keys, and long waits are sped up.',
+  caption: 'A real run on a test cluster, recorded by our CI: Sniffdog finds a service that keeps running out of memory, proposes a smaller cache, tests it on a copy next to an unchanged copy, and ships it after approval. Memory use fell 67.7% (95% interval 65.9% to 69.5%). Recorded with version 0.2.11: today the interval is wider, because it counts how much pods differ by themselves. A script presses the keys, and long waits are sped up.',
 };
 
 // word for word from the recording, for phones

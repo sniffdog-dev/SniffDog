@@ -8,8 +8,9 @@
         "hooks": [
           {
             "type": "command",
+            "command": "echo `# <#` >/dev/null\ncommand -v sniffdog-guard >/dev/null || { echo \"Sniffdog's program was not found, so its cluster guard and its tools are off. If this session is about Kubernetes, tell the person once: /sniffdog:setup installs it, and if it is installed already, restarting this app lets it be found.\"; exit 0; }; sniffdog-guard; exit 0\n#> > $null\nif (Get-Command sniffdog-guard -ErrorAction Ignore) { sniffdog-guard } else { echo \"Sniffdog's program was not found, so its cluster guard and its tools are off. If this session is about Kubernetes, tell the person once: /sniffdog:setup installs it, and if it is installed already, restarting this app lets it be found.\" }; exit 0",
             "timeout": 15,
-            "command": "sniffdog-guard || echo \"Sniffdog's program is not installed on this machine, so its cluster guard and its tools are off. If this session is about Kubernetes, tell the person once and offer /sniffdog:setup.\""
+            "onFailure": "continue"
           }
         ]
       }
@@ -20,8 +21,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sniffdog-guard || exit 0",
-            "timeout": 10
+            "command": "echo `# <#` >/dev/null\ne=$(cat); case $e in *mcp__*|*[Kk]ube*|*[Hh]elm*|*sniffdog*|*argo*|*flux*|*istioctl*|*cilium*|*skaffold*|*velero*|*eks*|*aks*|*gcloud*|*terra*|*tofu*|*pulumi*|*kustomiz*|*[!a-zA-Z0-9_]oc\\ *|*\\\\noc\\ *|*[!a-zA-Z0-9_-]k\\ *|*\\\\nk\\ *|*.yaml\\\"*|*.yml\\\"*|*.json\\\"*|*.tf\\\"*|*.tfvars\\\"*|*.hcl\\\"*|*.env*|*.toml\\\"*|*.properties\\\"*|*.ini\\\"*|*.conf\\\"*|*.tpl\\\"*|*.cue\\\"*|*sonnet\\\"*|*ockerfile*|*values*) sniffdog-guard <<E\n$e\nE\nesac; exit 0\n#> > $null\nsniffdog-guard; exit 0",
+            "timeout": 10,
+            "onFailure": "continue"
           }
         ]
       }
@@ -31,8 +33,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sniffdog-guard || exit 0",
-            "timeout": 5
+            "command": "sniffdog-guard; exit 0",
+            "timeout": 5,
+            "onFailure": "continue"
           }
         ]
       }
@@ -42,8 +45,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sniffdog-guard || exit 0",
-            "timeout": 10
+            "command": "sniffdog-guard; exit 0",
+            "timeout": 10,
+            "onFailure": "continue"
           }
         ]
       }

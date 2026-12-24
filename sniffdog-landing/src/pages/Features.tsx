@@ -18,7 +18,7 @@ const STEPS = [
   },
   {
     t: 'Test against an unchanged copy',
-    d: 'The fix runs on a copy of the workload next to an identical, unchanged copy. Each serves a share of live traffic until the test completes or a guardrail stops it. The test leaves the original Deployment unchanged, and the copies add pods for the length of it. A workload that isn’t safe to copy is blocked, or gets a before/after test that is clearly labelled. Some changes, such as to a Service or a ConfigMap, can’t be tried on a copy: Sniffdog says so, applies them when you approve, checks before and after, and undoes them if they don’t help.',
+    d: 'The fix runs on a copy of the workload next to an identical, unchanged copy. Each serves a share of live traffic until the test completes or a guardrail stops it. The test leaves the original Deployment unchanged, and the copies add pods for the length of it. Where a copy would do harm, as with a StatefulSet, a DaemonSet or a queue worker, some of the workload’s own pods get the change first, after you agree. Some changes, such as to a Service or a ConfigMap, can’t be tried on a copy: Sniffdog says so, applies them when you approve, checks before and after, and undoes them if they don’t help.',
   },
   {
     t: 'Ship what is proven',
@@ -27,12 +27,12 @@ const STEPS = [
 ];
 
 const SECURITY = [
-  { t: 'You approve every change', d: 'A person approves starting a test and every change to your cluster. The MCP tools have no approve operation, the approval commands need a person at a terminal, and the Claude Code plugin blocks Claude from running them.' },
+  { t: 'You approve every change', d: 'A person approves starting a test and every change to your cluster. In Claude Code you approve a test in a dialog that Claude cannot answer, in Slack with a button. Sending a fix to production is always done at a terminal. The MCP tools have no approve operation, and the Claude Code plugin blocks Claude from running the approval commands.' },
   { t: 'Read-only investigation', d: 'Sniffdog lists and reads pods, Deployments, events, logs, metrics and the settings around a workload, such as its Services and ConfigMaps. Investigation does not read Secrets, and settings that look like credentials are hidden. When a change replaces a setting, the approval shows what is there now, with anything that could be a secret hidden. Access follows the kubeconfig you provide, and we recommend a read-only one for investigation. Testing and applying a fix also needs permission to change what the fix touches.' },
   { t: 'Scoped changes', d: 'Protected namespaces, limits on change size and no scale-downs. A fix is limited to the workload linked to the incident and the Service, ConfigMap or network policy that serves it. Raising a namespace quota affects the whole namespace, and the approval says so.' },
   { t: 'Safer log reading', d: 'Log text is treated as data, and secrets are redacted before a model reads it. This lowers the risk of prompt injection. It does not remove it.' },
-  { t: 'Automatic rollback', d: 'A test stops as soon as a guardrail metric gets worse. If Sniffdog is interrupted mid-test, the next sniffdog command on that machine removes leftover test copies and rolls back an in-flight change. Until then, the copies stay. An undo leaves alone what someone has edited since, and says so.' },
-  { t: 'Runs in your environment', d: 'We suggest starting on staging. Fix history, receipts and notes stay on your machine, or with your team if you use the Team plan. Nothing about your cluster is sent to Sniffdog. The model provider you choose receives your questions and the context the agent reads to answer them: pod logs (secrets redacted, output truncated), events, metric results, workload settings (values that look like credentials hidden) and saved notes.' },
+  { t: 'Automatic rollback', d: 'A test stops as soon as a guardrail metric gets worse. If Sniffdog is interrupted mid-test, the next sniffdog command on that machine removes leftover test copies and rolls back an in-flight change. If the machine never comes back, the cluster removes the copies itself when their time is up, provided your account may create a Job. An undo leaves alone what someone has edited since, and says so.' },
+  { t: 'Runs in your environment', d: 'We suggest starting on staging. Fix history, receipts and notes stay on your machine, or with your team if you use the Team plan. Without it, no names, logs or code from your cluster are sent to us. The model provider you choose receives your questions and the context the agent reads to answer them: pod logs (secrets redacted, output truncated), events, metric results, workload settings (values that look like credentials hidden) and saved notes.' },
   { t: 'Cost controls', d: 'Every answer shows its token usage and cost, and a per-session budget caps spending on model calls. You bring your own model key.' },
   { t: 'Open source', d: 'The code is open source under Apache-2.0, so you can read and change it before you give Sniffdog access to a cluster.', href: SOURCE_REPO, link: 'Read the source on GitHub' },
 ];
@@ -88,7 +88,7 @@ function Scorecard() {
       </table>
       <figcaption>
         Illustrative example, not real results. In a 2026 benchmark of language models on microservice incident
-        recovery, 39.5% to 62% of correctly diagnosed incidents still received an invalid recovery action.<sup><a href="#source-1" aria-label="Source">1</a></sup>
+        recovery, 39.5% to 62% of correctly diagnosed incidents still received an invalid recovery action.<sup><a href="#source-1" aria-label="Source 1">1</a></sup>
       </figcaption>
     </figure>
   );

@@ -9,6 +9,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from sniffdog.agent import Session, build_agent, turn
 from sniffdog.evolve import cases as C
+from sniffdog.evolve import config
 from sniffdog.evolve import harness as H
 from sniffdog.evolve import learn
 from sniffdog.evolve.replay import NOT_RECORDED, ReplayCluster
@@ -210,3 +211,44 @@ def test_the_background_learner_stays_within_the_day_allowance(monkeypatch):
     assert learn.allowance() == 0
     C.save(oom_case())
     assert learn.run() == []  # nothing left to spend today
+
+
+def _spends(usd_a_call):
+    """A model that never solves it and costs so much for every answer."""
+    def decide(messages):
+        said = call("k8s_describe", kind="pod", name="p", namespace="demo") if len(tool_messages(messages)) < 2 else AIMessage(content="It keeps restarting.")
+        said.usage_metadata = {"input_tokens": int(usd_a_call / 10 * 1e6), "output_tokens": 0, "total_tokens": int(usd_a_call / 10 * 1e6)}
+        said.response_metadata = {"model_name": "new-model"}
+        return said
+    return Policy(decide=decide)
+
+
+def test_the_limit_holds_within_one_lesson_too_and_for_a_model_of_unknown_price(monkeypatch):
+    """It was looked at between two cases only, and a model nobody knew the price of counted as free."""
+    case = oom_case()
+    case.model = "openrouter:new-model"
+    C.save(case)
+    monkeypatch.setattr(learn, "daily_cap", lambda: 0.10)
+    monkeypatch.setattr(learn, "_regression_set", lambda c: C.builtin_cases()[:1])
+    report = learn.learn_from(case, model=_spends(0.03), improver=Improver(decide=improve))
+    assert report["adopted"] == 0 and report["short"] == 0.10 and H.load() == {}
+    assert 0.10 <= learn.spent_today() <= 0.10 + 2 * 0.03  # what was under way when it ended
+    assert "was not enough for a lesson with openrouter:new-model" in learn._tried()[case.id]["outcome"]
+
+
+def test_what_was_not_enough_is_not_spent_every_day_again(monkeypatch):
+    monkeypatch.setattr(learn, "daily_cap", lambda: 0.25)
+    config.ROOT.mkdir(parents=True, exist_ok=True)
+    learn._short_file().write_text('{"anthropic:claude-opus-5-6": 0.25}', encoding="utf-8")
+    assert not learn.may("anthropic:claude-opus-5-6") and learn.may("anthropic:claude-haiku-5-5")
+    monkeypatch.setattr(learn, "daily_cap", lambda: 2.0)  # a larger budget is a new chance
+    assert learn.may("anthropic:claude-opus-5-6")
+
+
+def test_a_model_on_this_machine_is_not_kept_busy_unasked(monkeypatch):
+    from sniffdog import settings
+
+    monkeypatch.delenv("SNIFFDOG_LEARN", raising=False)
+    assert settings.on("learn") and not learn.may("local:qwen3:8b")
+    settings.put("learn", "on")
+    assert learn.may("local:qwen3:8b")

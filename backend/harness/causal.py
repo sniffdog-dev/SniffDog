@@ -16,7 +16,13 @@ Designs (``choose_design``):
 (none)             Capacity changes alter every pod's load, so they cannot be split between pods;
                    they keep the before/after check and are recorded as weaker evidence.
 
-Test: per poll, the paired difference ``treatment - control`` is accumulated into batch means
+What counts as evidence: pods, not readings. Two pods of one version differ by themselves for as long as they live,
+so a thousand readings from one pod are still one pod. When the metric can be read pod by pod, each pod's own average
+is one observation and the two sides are compared as groups of pods (``judge_pods``), the way a trial that assigns
+whole hospitals counts hospitals and not patients. The early looks are held to a stricter bar, so stopping early does
+not inflate false confirmations. The test below is what remains when a side can only be read as a whole.
+
+Test for a side read as a whole: per poll, the paired difference ``treatment - control`` is accumulated into batch means
 (blunting the autocorrelation of rate()-smoothed series), and a normal-mixture confidence
 sequence (Robbins 1970; Howard et al. 2021) bounds the mean difference. A confidence sequence is
 valid at every look simultaneously, so the harness may judge after each poll and stop early
@@ -44,6 +50,7 @@ import re
 from dataclasses import asdict, dataclass
 
 from .contract import AUTOMATABLE_KINDS, AbortCondition, ActionKind, Comparator, FixContract, holds
+from .spread import Spread, early_alpha, half_width, pooled, tilt, typical_gap, unknown
 
 TWO_ARM = "two_arm"
 FRESH_VS_AGED = "fresh_vs_aged"
@@ -54,10 +61,11 @@ CONTINUE, CONFIRMED, REFUTED, HARM = "continue", "confirmed", "refuted", "harm"
 @dataclass(frozen=True)
 class CausalConfig:
     alpha: float = 0.05  # error rate of the confidence sequence, over the whole observation
-    replicas: int = 1  # pods per arm
+    replicas: int = 0  # pods per arm; 0 = chosen from how much the service's own pods differ and what is claimed
     batch_seconds: float = 60.0  # polls are grouped into batches at least this long
     warmup_seconds: float = 30.0  # ignore start-up transients of fresh pods
     ready_timeout_seconds: float = 300.0
+    patience_seconds: float = 120.0  # after this long the copies that did start are judged without the others
     health_soak_seconds: float = 90.0  # a health comparison: the changed copy stays healthy this long
     min_batches: int = 3
     harm_margin: float = 0.10  # treatment confidently >10% worse than control: abort
@@ -91,7 +99,8 @@ CLONE_SAFE_KEY = "sniffdog.io/clone-safe"  # operators can vouch for ("true") or
 # catch the common shapes of a workload that does work on its own, and a workload with side effects that looks
 # like a web service still passes. SNIFFDOG_CLONE=annotated turns the heuristic off: nothing is cloned unless
 # its owner has annotated it clone-safe.
-WORKER_WORDS = frozenset({"worker", "workers", "consumer", "consumers", "cron", "cronjob", "scheduler", "sidekiq",
+WORKER_WORDS = frozenset({"worker", "workers", "consumer", "consumers", "controller", "operator", "cron", "cronjob", "scheduler",
+                          "sidekiq",
                           "celery", "beat", "queue", "queues", "job", "jobs", "batch", "resque", "rq", "dramatiq",
                           "subscriber", "poller", "daemon", "migrator", "migrate", "migrations"})
 WORKER_COMMANDS = frozenset({"worker", "consumer", "sidekiq", "celery", "resque", "dramatiq", "scheduler", "beat"})
@@ -117,6 +126,25 @@ def _routes_requests(svc: dict) -> bool:
         return False  # headless: discovery, not load balancing; arms would not share traffic evenly
     ports = spec.get("ports") or []
     return not ports or not all(str(p.get("name") or "").lower() in SIDE_PORTS for p in ports)
+
+
+# volumes that each pod has to itself, or that nobody can write to; every other kind is storage that a copy would share
+_OWN_VOLUMES = frozenset({"configMap", "downwardAPI", "emptyDir", "ephemeral", "image", "projected", "secret"})
+
+
+def _shared_storage(volume: dict, pod: dict) -> str:
+    """What a volume keeps on a node or a server for all pods at once, or "" when that can't be written to from here."""
+    kind = next((k for k in volume if k != "name"), "")
+    if not kind or kind in _OWN_VOLUMES or (volume[kind] or {}).get("readOnly"):
+        return ""
+    mounts = [m for c in (pod.get("initContainers") or []) + (pod.get("containers") or []) for m in c.get("volumeMounts") or []
+              if m.get("name") == volume.get("name")]
+    if all(m.get("readOnly") for m in mounts):  # certificates, the clock or a socket of its node, looked at only
+        return ""
+    at = volume[kind] or {}
+    if kind == "hostPath":
+        return f"the folder {at.get('path')} of its node"
+    return f"{kind} storage" + (f" ({at['server']}:{at.get('path', '')})" if at.get("server") else f" ({at['driver']})" if at.get("driver") else "")
 
 
 def clone_blockers(deployment: dict, services: list[dict]) -> list[str]:
@@ -147,10 +175,15 @@ def clone_blockers(deployment: dict, services: list[dict]) -> list[str]:
         claim = (v.get("persistentVolumeClaim") or {}).get("claimName")
         if claim:
             problems.append(f"it mounts the PersistentVolumeClaim {claim}, which a clone would share or contend for")
+        elif where := _shared_storage(v, pod):
+            problems.append(f"it writes to {where}, which a clone would share")
     if flag in ("true", "yes", "1"):
         return problems  # the operator vouches that it is a stateless, traffic-serving workload
     if clone_policy() == "annotated":
         return problems + [f"SNIFFDOG_CLONE=annotated and it is not annotated {CLONE_SAFE_KEY}=true"]
+    if (spec.get("strategy") or {}).get("type") == "Recreate":
+        problems.append("its strategy is Recreate: whoever set it up wants no two of it at the same time, and a copy would be a "
+                        f"second one. Annotate {CLONE_SAFE_KEY}=true if it is safe")
 
     selecting = [
         svc for svc in services
@@ -335,6 +368,10 @@ class Judgement:
     control_level: float | None = None
     reason: str = ""
     basis: str = "mean"  # "mean": the gap averaged over the window; "latest": the gap now, from the fitted line
+    pods: list[int] | None = None  # [changed, unchanged] pods behind it; None: a side was read as a whole
+    plain: float | None = None  # where each pod is compared with its own past: the same benefit straight from pod to pod
+    spread: float | None = None  # how much this service's own pods differ, as this test learned it
+    traffic: float | None = None  # how much more traffic a changed pod got than an unchanged one, when it matters
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -363,7 +400,7 @@ def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig,
     c_level = series["c_sum"] / n_obs
     if n < 2:
         return Judgement(CONTINUE, n, treatment_level=t_level, control_level=c_level,
-                         reason="collecting batches")
+                         reason=TOO_SHORT)
     if comparator is Comparator.DROP_PCT and series["c_sum"] == 0 and series["t_sum"] == 0:
         # neither copy showed any of it: nothing could fall, so there is nothing to confirm or to refute
         return Judgement(CONTINUE, n, treatment_level=0.0, control_level=0.0, reason="the unchanged copy showed none")
@@ -409,7 +446,7 @@ def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig,
         use_line()
         return j
     if n < cfg.min_batches:
-        j.reason = f"{n}/{cfg.min_batches} batches"
+        j.reason = TOO_SHORT
         return j
     needed = max(predicted_effect(comparator, value), cfg.min_effect)
     level_ok = comparator.is_relative or holds(comparator, value, t_level, None)
@@ -433,6 +470,225 @@ def judge(series: dict, comparator: Comparator, value: float, cfg: CausalConfig,
         j.reason = "not yet decisive"
     if grown is not None and grown[5]:
         use_line()
+    return j
+
+
+# ── pods are the sample ──────────────────────────────────────────────────────
+
+ENOUGH_SEEN = 0.5  # a pod counts when it was read on at least this share of the polls its side had
+TOO_SHORT = "not watched long enough yet"
+FEWEST_POLLS = 6  # a test that is over is judged on at least so many readings of both sides, however short it was
+
+
+def new_pods() -> dict:
+    """What is kept per pod: [readings, mean, co-moment with the reading's index]. Small, JSON-able, and enough to
+    repeat the whole verdict from it, which is what a receipt carries. ``older``: by how many readings the changed pods
+    began before the unchanged ones (negative: after)."""
+    return {"polls": 0, "older": 0.0, "changed": {}, "unchanged": {}, "traffic": {"changed": {}, "unchanged": {}}}
+
+
+def _remember(side: dict, readings: dict[str, float]) -> None:
+    for pod, value in readings.items():
+        n, mean, cov = side.get(pod, (0, 0.0, 0.0))
+        lead = n - ((n - 1) / 2.0 if n else 0.0)
+        fresh = mean + (value - mean) / (n + 1)
+        side[pod] = [n + 1, fresh, cov + lead * (value - fresh)]
+
+
+def add_pods(acc: dict, changed: dict[str, float], unchanged: dict[str, float],
+             traffic: tuple[dict[str, float], dict[str, float]] | None = None) -> None:
+    """One poll of both sides, pod by pod. A poll that shows only one side is skipped: it compares nothing."""
+    if not changed or not unchanged:
+        return
+    acc["polls"] += 1
+    _remember(acc["changed"], changed)
+    _remember(acc["unchanged"], unchanged)
+    for name, seen in zip(("changed", "unchanged"), traffic or ({}, {})):
+        _remember(acc["traffic"][name], seen)
+
+
+def _slope(side: dict) -> float:
+    """How fast a side's pods rise from one reading to the next, relative to their level."""
+    seen = [(cov / (n * (n * n - 1) / 12.0), mean) for n, mean, cov in side.values() if n > 2]
+    level = sum(m for _, m in seen)
+    return sum(b for b, _ in seen) / level if seen and level > 0 else 0.0
+
+
+def _levels(side: dict, latest: bool) -> list[float]:
+    """Each pod's average, or where a line through its readings stands at the end. Pods seen too briefly are left out."""
+    most = max((n for n, _, _ in side.values()), default=0)
+    out = []
+    for n, mean, cov in side.values():
+        if n < max(2, ENOUGH_SEEN * most):
+            continue
+        out.append(mean + (cov / (n * (n * n - 1) / 12.0) * (n - 1) / 2.0 if latest and n > 2 else 0.0))
+    return out
+
+
+def _compare(changed: list[float], unchanged: list[float], prior: Spread, sign: int, given: tuple[float, float],
+             alphas: tuple[float, float]) -> dict:
+    """Two groups of pods: the benefit, its interval at each of the two error rates, and the spread behind them."""
+    t, c = sum(changed) / len(changed), sum(unchanged) / len(unchanged)
+    scale = max(abs(c), 1e-9)
+    cv, df = pooled(prior, changed, unchanged)
+    effect = sign * (t - c) / scale
+    shown, bar = (half_width(cv, df, t, c, len(changed), len(unchanged), a) / scale for a in alphas)
+    less, more = given  # what traffic and age alone explain, for and against the change: it counts for neither side
+    return {"t": t, "c": c, "cv": cv, "effect": effect, "lower": effect - shown - less, "upper": effect + shown + more,
+            "lower_dec": effect - bar - less, "upper_dec": effect + bar + more}
+
+
+def against_itself(acc: dict) -> dict:
+    """The same readings with every pod's own past as its measure: 1.0 is what this pod read before the test.
+
+    For pods that differ for good. A StatefulSet's leader does more than its followers and a big node more than a small one,
+    before a change and after it. A pod whose past is not known is left out. Traffic is measured the same way."""
+    def scaled(side: dict, past: dict) -> dict:
+        return {p: [n, mean / past[p], cov / past[p]] for p, (n, mean, cov) in side.items() if (past.get(p) or 0) > 0}
+
+    before = acc["before"]
+    past = before.get("traffic") or {}
+    return {**acc, **{side: scaled(acc[side], before[side]) for side in ("changed", "unchanged")},
+            "traffic": {side: scaled(acc["traffic"][side], past.get(side) or {}) for side in ("changed", "unchanged")}}
+
+
+def judge_pods(acc: dict, comparator: Comparator, value: float, cfg: CausalConfig, *, metric: str = "",
+               prior: Spread | None = None, batch_size: int = 1, looks: int = 5, final: bool = False) -> Judgement:
+    """Decide whether the changed pods beat the unchanged ones by the predicted amount, counting pods.
+
+    Pods that are interchangeable are compared as they are (``_judge_levels``). Pods that keep who they are, a
+    StatefulSet's or a DaemonSet's, come with what each read before the test (``acc["before"]``): then each is compared with
+    its own past, and the two sides have to differ in plain sight as well. Restarting a StatefulSet's leader hands its work
+    to another pod, and the one that lost it looks better than it ever was without any change."""
+    how = dict(metric=metric, prior=prior, batch_size=batch_size, looks=looks, final=final)
+    if not acc.get("before") or not acc["polls"]:
+        return _judge_levels(acc, comparator, value, cfg, **how)
+    seen = against_itself(acc)
+    known = bool(seen["changed"] and seen["unchanged"])
+    if not known:  # none has a past worth the name, such as errors where there were none: only the plain comparison is left
+        seen = {k: v for k, v in acc.items() if k != "before"} | {"traffic": {"changed": {}, "unchanged": {}}}
+    ours = {side: {p: row for p, row in acc[side].items() if p in seen[side]} for side in ("changed", "unchanged")}
+    t, c = (sum(levels) / len(levels) if (levels := _levels(ours[side], False)) else None for side in ("changed", "unchanged"))
+    j = _judge_levels(seen, comparator, value, cfg, level=t, **how)
+    if t is None or c is None or j.effect is None:
+        return j
+    j.treatment_level, j.control_level = t, c
+    j.plain = round(benefit_sign(comparator) * (t - c) / max(abs(c), 1e-9), 4)
+    needed = max(predicted_effect(comparator, value), cfg.min_effect)
+    if j.decision == CONFIRMED and not known:
+        j.decision, j.reason = CONTINUE, NO_PAST
+    elif j.decision == CONFIRMED and j.plain < needed or j.decision == HARM and j.plain > -cfg.harm_margin:
+        j.decision, j.reason = CONTINUE, MOVED
+    return j
+
+
+def _judge_levels(acc: dict, comparator: Comparator, value: float, cfg: CausalConfig, *, metric: str = "",
+                  prior: Spread | None = None, batch_size: int = 1, looks: int = 5, final: bool = False,
+                  level: float | None = None) -> Judgement:
+    """Two groups of pods whose readings can be compared as they are. ``level``: what the changed ones read in the metric's
+    own unit, where the readings are given as shares of something else.
+
+    ``prior`` is how much this service's pods differed before the test, ``looks`` how many batches the test may take.
+    As in ``judge``, two questions share the error budget: the average over the test, and the level at its end (a fix
+    that stops a leak shows there first). Every early look must clear a higher bar (O'Brien and Fleming 1979), so the
+    whole test, however often it is looked at, calls a change that did nothing proven at most ``alpha / 2`` of the
+    time. A result the pods' own differences could explain is never proof, and never harm either.
+
+    A new image can take a minute longer to arrive, and a cache that fills or a program that warms up then makes age look
+    like an effect. So what the pods' ages explain (``older``) is not counted, for the change or against it."""
+    n = acc["polls"] // max(1, batch_size)
+    changed, unchanged = _levels(acc["changed"], False), _levels(acc["unchanged"], False)
+    if not changed or not unchanged:
+        return Judgement(CONTINUE, n, reason="no paired samples yet")
+    counted = [len(changed), len(unchanged)]
+    over = final and acc["polls"] >= FEWEST_POLLS  # a short test has few batches, and its pods are the evidence all the same
+    if n < 2 and not over:
+        return Judgement(CONTINUE, n, treatment_level=sum(changed) / len(changed),
+                         control_level=sum(unchanged) / len(unchanged), reason=TOO_SHORT, pods=counted)
+    if comparator is Comparator.DROP_PCT and not any(changed) and not any(unchanged):
+        return Judgement(CONTINUE, n, treatment_level=0.0, control_level=0.0, reason="the unchanged copy showed none",
+                         pods=counted)
+    if prior is None or prior.df <= 0:
+        prior = unknown(metric) if len(changed) + len(unchanged) < 3 else Spread(0.0, 0.0)
+    fraction = 1.0 if final else min(1.0, n / max(looks, cfg.min_batches))
+    sign = benefit_sign(comparator)
+    uneven = tilt([v for _, v, _ in acc["traffic"]["changed"].values()],
+                  [v for _, v, _ in acc["traffic"]["unchanged"].values()], metric)
+    aged = max(abs(_slope(acc[side]) * (acc.get("older") or 0.0)) for side in ("changed", "unchanged"))
+    given = (max(sign * uneven, 0.0) + aged, max(-sign * uneven, 0.0) + aged)
+    a_mean, a_line = cfg.alpha * (1 - cfg.trend_share), cfg.alpha * cfg.trend_share
+    mean = _compare(changed, unchanged, prior, sign, given,
+                    (early_alpha(cfg.alpha, fraction), early_alpha(a_mean, fraction)))
+    line = None
+    if n >= cfg.min_batches:
+        line = _compare(_levels(acc["changed"], True), _levels(acc["unchanged"], True), prior, sign, given,
+                        (early_alpha(cfg.alpha, fraction), early_alpha(a_line, fraction)))
+    j = Judgement(CONTINUE, n, pods=counted, spread=round(mean["cv"], 4), traffic=round(uneven, 4) if uneven else None)
+
+    def show(r: dict, basis: str) -> None:
+        j.effect, j.lower, j.upper = round(r["effect"], 4), round(r["lower"], 4), round(r["upper"], 4)
+        j.treatment_level, j.control_level, j.basis = r["t"], r["c"], basis
+
+    show(mean, "mean")
+    if n < cfg.min_batches and not over:
+        j.reason = TOO_SHORT
+        return j
+    needed = max(predicted_effect(comparator, value), cfg.min_effect)
+    both = [(mean, "mean"), *([(line, "latest")] if line else [])]
+    for r, basis in both:
+        if r["upper_dec"] < -cfg.harm_margin:
+            show(r, basis)
+            j.decision, j.reason = HARM, f"the changed pods are worse by more than {cfg.harm_margin:.0%}"
+            return j
+    for r, basis in both:
+        if (r["lower_dec"] > 0 and r["effect"] >= needed
+                and (comparator.is_relative or holds(comparator, value, r["t"] if level is None else level, None))):
+            show(r, basis)
+            j.decision, j.reason = CONFIRMED, "the changed pods beat the unchanged ones by the predicted amount"
+            return j
+    best, basis = max(both, key=lambda p: p[0]["effect"])
+    # a gap that already looks worse than the harm margin is left to the harm test (which labels it as such)
+    # rather than closed as "not proven" a look or two before it can say so
+    looks_harmful = any(r["effect"] < -cfg.harm_margin for r, _ in both)
+    if not looks_harmful and (all(r["upper_dec"] < needed for r, _ in both) or (final and best["effect"] < needed / 2)):
+        ruled_out = all(r["upper_dec"] < needed for r, _ in both)
+        j.decision, j.reason = REFUTED, (f"the predicted benefit of {needed:.0%} is ruled out" if ruled_out else
+                                         f"less than half of the predicted {needed:.0%} was seen")
+        return j
+    j.reason = "not yet decisive"
+    if best["effect"] >= needed or best["lower_dec"] > 0:
+        show(best, basis)
+        j.reason = WITHIN_LUCK if best["effect"] >= needed else LESS_THAN_SAID
+    return j
+
+
+WITHIN_LUCK = "looks better, but the pods' own differences could explain it"
+LESS_THAN_SAID = "better, but by less than was predicted"
+MOVED = "changed against its own past, but not against the pods beside it"
+NO_PAST = "looks better, but these pods have no past to compare with"
+
+
+def looks_better(j: Judgement, needed: float) -> bool:
+    """Whether a test that is over saw the predicted improvement every way it looked, without being able to rule out chance.
+    On a part of a workload's own pods that is worth saying, as an improvement and never as proof."""
+    return j.decision == CONTINUE and j.reason in (WITHIN_LUCK, NO_PAST) and (j.effect or 0.0) >= needed and (
+        j.plain is None or j.plain >= needed)
+
+
+def held_to_pods(j: Judgement, metric: str, needed: float, cfg: CausalConfig, changed: int, unchanged: int) -> Judgement:
+    """A verdict on two sides that could only be read as a whole, held to what pods do by themselves: the interval is as
+    much wider as two such groups of pods of a typical service would differ, and a verdict that needs it narrower is none."""
+    if j.effect is None or j.lower is None or j.upper is None or not j.control_level:
+        return j
+    apart = typical_gap(metric, j.treatment_level or 0.0, j.control_level, changed, unchanged)
+    j.lower = round(j.effect - math.hypot(j.effect - j.lower, apart), 4)
+    j.upper = round(j.effect + math.hypot(j.upper - j.effect, apart), 4)
+    if j.decision == CONFIRMED and j.lower <= 0:
+        j.decision, j.reason = CONTINUE, WITHIN_LUCK
+    elif j.decision == HARM and j.upper >= -cfg.harm_margin:
+        j.decision, j.reason = CONTINUE, "looks worse, but the pods' own differences could explain it"
+    elif j.decision == REFUTED and j.upper >= needed and j.effect >= needed / 2:
+        j.decision, j.reason = CONTINUE, "not yet decisive"
     return j
 
 
@@ -462,7 +718,8 @@ def nothing_to_improve(e, j: Judgement) -> str | None:
         return None
     what = {"restart_count": "did not restart", "error_rate": "had no errors"}.get(
         e.metric, f"showed no {e.metric.replace('_', ' ')}")
-    instead = (" Judge a memory fix on memory_usage, which moves without a crash" if e.metric == "restart_count" else
+    instead = (" Judge it on what leads up to a crash (memory_usage for memory kills, error_rate), or test again while it crashes"
+               if e.metric == "restart_count" else
                " Judge it on a measure that is not 0 now, or test again while the trouble is there")
     return (f"the unchanged copy {what} during the test either, so it cannot show whether the change helps."
             + instead)
@@ -488,13 +745,15 @@ def broken_since(ab: AbortCondition, since: dict, value: float | None, baseline:
 def lasting_harm(contract: FixContract, since: dict, treatment: dict, control: dict,
                  now: float) -> tuple[dict, str | None]:
     """The conditions the treatment arm breaks and since when, and the one it has broken for long enough to be harm."""
+    from .wording import harm_words
+
     broken, harm = {}, None
     for ab in contract.abort_if:
         t, c = treatment.get(ab.metric), control.get(ab.metric)
         kept, harmful = broken_since(ab, since, t, c, now)
         broken.update(kept)
         if harmful and harm is None:
-            harm = f"{ab.metric}={t:g} on the treatment arm ({ab.comparator.value} {ab.value:g} vs control {c})"
+            harm = harm_words(ab.metric, t, c)
     return broken, harm
 
 
@@ -508,11 +767,33 @@ def mechanical_metrics(contract: FixContract) -> list[str]:
     return moved_by_itself(contract.model_dump(mode="json"))
 
 
+def within_luck_words(metric: str, j: Judgement, copies: dict) -> str:
+    """A better-looking result that pods of this service produce by themselves, and what would settle it."""
+    from .spread import MAX_COPIES
+
+    seen, asked = f"{(j.effect or 0) * 100:.0f}%", max(j.pods or [1])
+    most = min(MAX_COPIES, int(copies.get("running") or 1) + 1)
+    more = (f"Test it again on {most} copies a side to settle it" if asked < most else
+            f"Only a difference above about {((j.effect or 0) - (j.lower or 0)) * 100:.0f}% can be told apart here")
+    return (f"it looked {seen} better, but pods of this service differ by {(j.spread or 0) * 100:.0f}% between themselves, "
+            f"and with {asked} {'copy' if asked == 1 else 'copies'} a side that could be chance. {more}")
+
+
+def less_than_said_words(e, j: Judgement) -> str:
+    """Better beyond what chance explains, and still short of the prediction: a person may well want it all the same."""
+    return (f"it is better, but by less than was predicted: {(j.effect or 0) * 100:.0f}% "
+            f"(95% interval {(j.lower or 0) * 100:.0f}% to {(j.upper or 0) * 100:.0f}%), where "
+            f"{predicted_effect(e.comparator, e.value) * 100:.0f}% was. If that is worth having, submit it again and claim less")
+
+
 def describe(metric: str, j: Judgement, cfg: CausalConfig) -> str:
     if j.effect is None:
         return f"{metric}: {j.reason}"
     level = (f", treatment {j.treatment_level:.3g} vs control {j.control_level:.3g}"
              if j.treatment_level is not None else "")
     when = " now" if j.basis == "latest" else ""  # a benefit that builds up is read at the latest look
+    if j.plain is not None:
+        when += f", each pod against its own past ({j.plain:+.1%} from pod to pod)"
     return (f"{metric}: benefit {j.effect:+.1%} vs control{when} "
-            f"({1 - cfg.alpha:.0%} CS {j.lower:+.1%}..{j.upper:+.1%}, {j.batches} batches{level})")
+            f"({1 - cfg.alpha:.0%} CS {j.lower:+.1%}..{j.upper:+.1%}, {j.batches} batches{level}"
+            + (f", {j.pods[0]} changed and {j.pods[1]} unchanged pods)" if j.pods else ")"))

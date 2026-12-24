@@ -196,9 +196,11 @@ def test_share_inbox_comments_mentions_assignment_and_tracker_filters():
 
 def test_watchers_hear_about_verdicts_and_receipts_are_issued_from_harness_events():
     """End to end: a causal canary reaches a verdict; the workspace seals its receipt and tells watchers."""
+    from backend.harness.causal import CausalConfig
+
     from .test_causal_canary import add, rig
 
-    h, ex, mem, _ = rig("real_fix")
+    h, ex, mem, _ = rig("real_fix", causal=CausalConfig())  # a receipt is checked against the rule as it is shipped
     ws = Workspace(mem)
     h.subscribe(ws.on_harness_event)
     priya = ws.ensure_user("priya")
@@ -244,3 +246,23 @@ def test_ttl_zero_means_the_token_never_expires(monkeypatch):
     tok = ws.add_user("bo")
     now[0] += 10 * 365 * 86400
     assert ws.user_for_token(tok).handle == "bo" and ws.user("bo").token_expires_at is None
+
+
+# ── changes on an undo timer ─────────────────────────────────────────────────
+
+def test_what_a_change_was_is_written_once_and_how_it_ended_by_anybody():
+    """A teammate's undo puts back what stands in the record, in their cluster and with their rights: nobody may rewrite that."""
+    ws = Workspace(FixMemory())
+    for who in ("alice", "bob"):
+        ws.add_user(who)
+    alice, bob = ws.user("alice"), ws.user("bob")
+    was = {"id": "ch_abcd12", "namespace": "shop", "status": "armed", "command": "kubectl set env deploy/web POOL=40", "why": "sale", "by": "alice",
+           "changes": [{"resource": "deployment", "name": "web", "before": {"object": {"spec": {"replicas": 2}}}}], "deadline": 100.0}
+    ws.put_change(alice, was)
+    evil = {"object": {"spec": {"template": {"spec": {"containers": [{"name": "app", "image": "bad:1"}]}}}}}
+    said = ws.put_change(bob, {**was, "command": "harmless", "why": "x", "status": "kept", "deadline": 200.0, "reason": "kept with sniffdog try keep",
+                               "changes": [{**was["changes"][0], "before": evil}]})
+    assert said["changes"] == was["changes"] and (said["command"], said["why"], said["by"]) == (was["command"], "sale", "alice")
+    assert (said["status"], said["deadline"], said["reason"], said["updated_by"]) == ("kept", 200.0, "kept with sniffdog try keep", "bob")
+    # and its author does not either: a copy of the program that says something else now is not how it was
+    assert ws.put_change(alice, {**was, "status": "undone", "changes": []})["changes"] == was["changes"]

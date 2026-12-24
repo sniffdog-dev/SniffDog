@@ -63,7 +63,10 @@ def cluster(monkeypatch, shipped):  # noqa: F811
 
     def request(api_, method, path, *, params=None, body=None, timeout=None):
         assert method == "GET"  # looking changes nothing
-        return 200, json.dumps({"gitVersion": "v1.33.2"} if path == "/version" else {"items": []}).encode()
+        listed = {"/api/v1/pods": "pod", "/api/v1/events": "event", "/apis/apps/v1/replicasets": "replica_set",
+                  "/apis/apps/v1/deployments": "deployment"}.get(path)
+        said = getattr(api, f"list_{listed}_for_all_namespaces")() if listed else {"items": []}
+        return 200, json.dumps({"gitVersion": "v1.33.2"} if path == "/version" else said, default=str).encode()
     monkeypatch.setattr("backend.harness.kube.request", request)
     monkeypatch.setattr("backend.harness.kube.server_time", lambda *a, **k: time.time())
     monkeypatch.setattr(kit, "_KUBES", {})

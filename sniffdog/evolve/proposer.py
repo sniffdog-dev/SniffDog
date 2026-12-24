@@ -34,6 +34,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..cost import BudgetExceeded
 from . import config
 from .spec import ChannelSpec
 
@@ -154,6 +155,8 @@ class Proposer:
                 return r
             except TimeoutError:
                 last = f"timeout after {wall}s"
+            except BudgetExceeded:  # a second attempt would find no money either
+                raise
             except Exception as exc:
                 last = f"{type(exc).__name__}: {exc}"
             finally:
@@ -186,7 +189,8 @@ class Proposer:
 
         from ..cost import CostMeter, cost_middleware
 
-        meter = CostMeter()
+        meter = self.meter if self.meter is not None else CostMeter()  # the run's own: its limit holds in here, too
+        before = meter.usd
         agent = create_deep_agent(
             model=self.model,
             backend=FilesystemBackend(root_dir=str(cwd), virtual_mode=True),
@@ -200,12 +204,8 @@ class Proposer:
                                       {"recursion_limit": 2 * int(self.spec.steps) + 10})
             return _final_text(out)
 
-        try:
-            text = asyncio.run(asyncio.wait_for(run(), timeout=wall))
-        finally:
-            if self.meter is not None:
-                self.meter.usd += meter.usd
-        return text, round(meter.usd, 6), "" if text.strip() else "empty reply"
+        text = asyncio.run(asyncio.wait_for(run(), timeout=wall))
+        return text, round(meter.usd - before, 6), "" if text.strip() else "empty reply"
 
     def _harvest(self, tmp: Path, sub: str, label: str, cache_key: str = "") -> Path | None:
         """Copy `tmp/<sub>` somewhere durable before the session directory is removed."""

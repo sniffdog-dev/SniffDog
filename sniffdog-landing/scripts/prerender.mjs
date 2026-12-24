@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { markdownPath, writeForAgents } from './agents.mjs';
+import { checkPages } from './check-pages.mjs';
 
 const { render, routes, site } = await import(pathToFileURL(resolve('dist-ssr/entry-server.js')).href);
 const { url: SITE, version, pluginRepo, sourceRepo, faq, pricingFaq } = site();
@@ -88,27 +89,30 @@ function structuredData(route) {
 function page(route) {
   const url = `${SITE}${route.path === '/' ? '/' : route.path}`;
   const t = attr(route.title), d = attr(route.description);
-  let html = template
-    .replace(/<title>[^<]*<\/title>/, `<title>${t}</title>`)
-    .replace(/(<meta name="description" content=")[^"]*"/, `$1${d}"`)
-    .replace(/(<link rel="canonical" href=")[^"]*"/, `$1${url}"`)
-    .replace(/(<meta property="og:url" content=")[^"]*"/, `$1${url}"`)
-    .replace(/(<meta property="og:title" content=")[^"]*"/, `$1${t}"`)
-    .replace(/(<meta property="og:description" content=")[^"]*"/, `$1${d}"`)
-    .replace(/(<meta name="twitter:title" content=")[^"]*"/, `$1${t}"`)
-    .replace(/(<meta name="twitter:description" content=")[^"]*"/, `$1${d}"`)
-    .replace(/(<meta property="og:type" content=")[^"]*"/, `$1${route.kind === 'doc' || route.kind === 'guide' ? 'article' : 'website'}"`);
+  let html = template;
+  // functions, not strings: in a string the "$1" of "$199 a month" would mean the first group
+  const put = (re, value) => { html = html.replace(re, (_, before) => `${before}${value}"`); };
+  html = html.replace(/<title>[^<]*<\/title>/, () => `<title>${t}</title>`);
+  put(/(<meta name="description" content=")[^"]*"/, d);
+  put(/(<link rel="canonical" href=")[^"]*"/, url);
+  put(/(<meta property="og:url" content=")[^"]*"/, url);
+  put(/(<meta property="og:title" content=")[^"]*"/, t);
+  put(/(<meta property="og:description" content=")[^"]*"/, d);
+  put(/(<meta name="twitter:title" content=")[^"]*"/, t);
+  put(/(<meta name="twitter:description" content=")[^"]*"/, d);
+  put(/(<meta property="og:type" content=")[^"]*"/, route.kind === 'doc' || route.kind === 'guide' ? 'article' : 'website');
   if (route.image) html = html.replaceAll(`${SITE}/og.png`, `${SITE}${route.image}`);
-  if (route.imageAlt) html = html.replace(/(<meta (?:property="og|name="twitter):image:alt" content=")[^"]*"/g, `$1${attr(route.imageAlt)}"`);
+  if (route.imageAlt) put(/(<meta (?:property="og|name="twitter):image:alt" content=")[^"]*"/g, attr(route.imageAlt));
   if (route.kind === 'error') {
-    html = html.replace(/(<meta name="robots" content=")[^"]*"/, '$1noindex"').replace(/\s*<link rel="canonical"[^>]*>/, '');
+    put(/(<meta name="robots" content=")[^"]*"/, 'noindex');
+    html = html.replace(/\s*<link rel="canonical"[^>]*>/, '');
   }
   if (!html.includes('<div id="root"></div>')) throw new Error('index.html has no empty #root to fill');
   html = html.replace('<div id="root"></div>',
-    `<div id="root" data-path="${attr(route.path)}">${render(route.path)}</div>`);
+    () => `<div id="root" data-path="${attr(route.path)}">${render(route.path)}</div>`);
   if (route.kind !== 'error') html = html.replace('</head>', `    <link rel="alternate" type="text/markdown" href="${SITE}${markdownPath(route.path)}" />\n  </head>`);
   const data = structuredData(route);
-  if (data.length) html = html.replace('</head>', `    ${data.join('\n    ')}\n  </head>`);
+  if (data.length) html = html.replace('</head>', () => `    ${data.join('\n    ')}\n  </head>`);
   return html;
 }
 
@@ -135,3 +139,6 @@ ${indexed.map((r) => `  <url>
 writeForAgents(indexed, { site: SITE, version });
 rmSync(resolve('dist-ssr'), { recursive: true, force: true });
 console.log(`prerendered ${written.length} pages and sitemap.xml (${indexed.length} URLs)\n  ${written.join('\n  ')}`);
+
+const wrong = checkPages('dist');
+if (wrong.length) throw new Error(`these pages point to something that is not there:\n  ${wrong.join('\n  ')}`);

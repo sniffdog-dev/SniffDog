@@ -24,12 +24,14 @@ from . import kit
 # kind -> (mark, style, short label)
 MARKS = {
     "death": ("●", "bad", "died"),
+    "rollout": ("▲", "change", "rolled out"),
     "try.armed": ("▲", "change", "changed"),
     "try.kept": ("✓", "ok", "kept"),
     "try.undone": ("↺", "change", "undone"),
     "try.auto_undone": ("↺", "bad", "undone automatically"),
     "try.expired": ("↺", "change", "time ran out"),
     "try.failed": ("✗", "bad", "undo failed"),
+    "referee.tried": ("▲", "change", "tried on some pods"),
     "referee.shipped": ("▲", "change", "shipped"),
     "referee.held": ("✓", "ok", "held"),
     "referee.back": ("✗", "bad", "did not hold"),
@@ -69,13 +71,43 @@ def events(since: float, namespaces: list[str] | None = None) -> list[dict]:
     return sorted(out, key=lambda e: e["at"] or 0)
 
 
-def found(since: float, namespaces: list[str] | None = None) -> tuple[list[dict], str]:
-    """``events``, and a word when the name given is not a namespace: a service's name finds that service, and a namespace with
+SAME = 120.0  # seconds within which a rollout belongs to the change of Sniffdog's that began it
+
+
+def read_sets(namespaces: list[str] | None = None) -> list[dict]:
+    """The ReplicaSets of the cluster: they remember every rollout, whoever began it. Empty where they can't be read."""
+    from backend.harness import views
+
+    try:
+        apps = kit.kube(quiet=True).apps
+        lists = [apps.list_namespaced_replica_set(ns) for ns in namespaces] if namespaces else [apps.list_replica_set_for_all_namespaces()]
+        return [i for read in lists for i in views.as_dict(read).get("items") or []]
+    except Exception:  # noqa: BLE001 - no cluster, no right to list them: then only what was recorded is told
+        return []
+
+
+def with_rollouts(ours: list[dict], sets: list[dict], since: float) -> list[dict]:
+    """What was recorded and every rollout, in time order, each change once."""
+    from . import alibi
+
+    began = [(e["workload"], e["at"] or 0) for e in ours if e["kind"].startswith(("try.", "referee."))]
+    theirs = [{"at": r["at"], "kind": "rollout", "ref": "", "workload": f"{r['namespace']}/{r['deployment']}",
+               "words": ", ".join(r["words"]) if r["previous_hash"] else "first version on record", "by": ""}
+              for r in alibi.rollouts(sets, since)]
+    theirs = [r for r in theirs if not any(w == r["workload"] and abs(r["at"] - at) <= SAME for w, at in began)]
+    return sorted([*ours, *theirs], key=lambda e: e["at"] or 0)
+
+
+def found(since: float, namespaces: list[str] | None = None, *, cluster: bool = False) -> tuple[list[dict], str]:
+    """``events``, with ``cluster`` also everybody's rollouts, and a word when the name given is not a namespace: a service's name finds that service, and a namespace with
     nothing in it says where something was recorded. "Nothing changed" must not come from a name in the wrong place."""
-    rows = events(since, namespaces)
+    def all_of(where: list[str] | None) -> list[dict]:
+        return with_rollouts(events(since, where), read_sets(where), since) if cluster else events(since, where)
+
+    rows = all_of(namespaces)
     if rows or not namespaces:
         return rows, ""
-    rows, names = events(since), {n.lower() for n in namespaces}
+    rows, names = all_of(None), {n.lower() for n in namespaces}
     theirs = [r for r in rows if "/" in r["workload"] and r["workload"].split("/", 1)[1].lower() in names]
     if theirs:
         where = ", ".join(sorted({r["workload"] for r in theirs}))
@@ -87,11 +119,11 @@ def found(since: float, namespaces: list[str] | None = None) -> tuple[list[dict]
 def timeline(since: str = typer.Option("12h", "--since", help="how far back: 90m, 12h, 3d (up to 14d)"),
              namespace: Optional[list[str]] = typer.Option(None, "--namespace", "-n", help="only these namespaces"),
              as_json: bool = typer.Option(False, "--json")):
-    """What happened, in order: what died, and every change, tune and sandbox Sniffdog ran (on a team, everyone's)."""
+    """What happened, in order: every rollout, what died, and every change, tune and sandbox Sniffdog ran (on a team, everyone's)."""
     con = kit.console()
     window = kit.duration(since, 60, 14 * 86400)
     now = time.time()
-    rows, note = found(now - window, namespace or None)
+    rows, note = found(now - window, namespace or None, cluster=True)
     from backend.harness import journal
 
     from .addons import me

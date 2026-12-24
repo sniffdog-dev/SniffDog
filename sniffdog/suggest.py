@@ -14,14 +14,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import subprocess
 import time
 from pathlib import Path
 
 import typer
 
 from . import guard_context as C
+from . import names as names_of
 from . import settings
 
 KEEP_WORKLOADS, KEEP_CLUSTERS = 3000, 12
@@ -114,7 +113,7 @@ def _fixes(limit: int = 60) -> list[dict]:
         if str(row["id"]).endswith("-p"):
             continue
         contract, sub = C._json(row["contract"], {}), subs.get(row["id"]) or {}
-        where = next((f"{a.get('namespace')}/{a.get('target')}" for a in contract.get("actions") or [] if a.get("target")), "")
+        where = next((names_of.where(a.get("namespace"), a.get("target")) for a in contract.get("actions") or [] if a.get("target")), "")
         status = sub.get("status") or row["outcome"] or row["status"]
         words = {"awaiting_approval": "waiting for approval", "applied": "shipped"}.get(
             sub.get("promotion") or status, C.outcome_words(status, contract))
@@ -151,7 +150,8 @@ class Box:
 
         words, promotion, dep = said("words"), said("promotion"), said("deployment")
         if tool == "propose_change":
-            self._next = ["test it on a copy", "what could go wrong with it?"] if said("status") == "awaiting_approval" else [
+            self._next = ["test it on a copy" if said("verification") != "part" else "test it on some of its pods",
+                          "what could go wrong with it?"] if said("status") == "awaiting_approval" else [
                 "what else could fix it?"]
         elif tool == "test_change":
             self._next = {"proven": ["ship it", "show me the proof"],
@@ -426,15 +426,14 @@ def kubectl_words(before: list[str], incomplete: str) -> list[tuple[str, str]]:
     cluster `sniffdog try` would change; it changes nothing, and nothing but kubectl is ever started."""
     if not before:
         return [("kubectl", "the change to try")] if "kubectl".startswith(incomplete) else []
-    program = shutil.which("kubectl") if before[0] == "kubectl" else None
+    from backend.harness import kube, programs
+
+    program = programs.find("kubectl") if before[0] == "kubectl" else None
     if not program:
         return []
-    from backend.harness import kube
-
     try:
         with kube.env_on(_context()) as env:
-            out = subprocess.run([program, "__complete", *before[1:], incomplete], capture_output=True, text=True,
-                                 encoding="utf-8", errors="replace", timeout=KUBECTL_SECONDS, env=env).stdout
+            out = programs.run([program, "__complete", *before[1:], incomplete], KUBECTL_SECONDS, env).stdout
     except Exception:  # noqa: BLE001 - too slow, or not there: Tab does nothing
         return []
     lines = [ln.partition("\t") for ln in out.splitlines() if ln and not re.fullmatch(r":\d+", ln)]

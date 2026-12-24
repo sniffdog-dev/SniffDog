@@ -157,8 +157,8 @@ def workload(namespace: str, deployment: str, hours: float = 24, aloud: bool = T
     step = max(30.0, span / 400)
     end = now - now % step
     start = end - span
-    source, entity = metrics.endpoint.source(), k8s_entity_id(namespace, deployment)
-    traffic, latency, errors = (_series(metrics, source, entity, m, start, end, step)
+    entity = k8s_entity_id(namespace, deployment)
+    traffic, latency, errors = (_series(metrics, entity, m, start, end, step)
                                 for m in ("requests_per_second", "p99_latency", "error_rate"))
     if not any(v is not None for s in (traffic, latency, errors) for v in s):
         raise ValueError(f"Prometheus has no traffic, latency or error history for {namespace}/{deployment}")

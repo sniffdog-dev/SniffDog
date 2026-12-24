@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from backend.harness.prometheus import DEFAULT_QUERIES
 from sniffdog import held
 
 from .test_adaptive_memory import MORE, finished, memory  # noqa: F401  (memory is a fixture)
@@ -114,6 +115,10 @@ class Prom:
         if since < 0:
             return 200.0 if -3600 <= since < -2700 else 20.0
         return self.level if 1800 <= since < 2700 else 20.0
+
+    def query_for(self, entity, metric):
+        namespace, name = entity.split("/")[1:]
+        return DEFAULT_QUERIES[metric].replace("$namespace", namespace).replace("$deployment", name)
 
     def range_all(self, q, start, end, step, timeout=60):
         self.asked.append(q)

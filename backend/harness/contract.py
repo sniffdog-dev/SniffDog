@@ -478,6 +478,13 @@ class FixContract(BaseModel):
             raise ValueError("a rollback replaces the whole pod template: propose it on its own")
         return self
 
+    @model_validator(mode="after")
+    def _one_claim_a_metric(self) -> "FixContract":
+        names = [e.metric for e in self.expectations]
+        if len(set(names)) < len(names):  # the verdict, the proof and the receipt are kept per metric: the second claim would be lost
+            raise ValueError("two expectations about the same metric: put them in one, or pick the stricter")
+        return self
+
     @property
     def fix_class(self) -> str:
         kinds = "+".join(sorted({a.kind.value for a in self.actions}))

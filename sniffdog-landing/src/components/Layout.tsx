@@ -58,6 +58,7 @@ export function Layout({ path, children }: { path: string; children: ReactNode }
             <h2>Documentation</h2>
             <a href="/docs/install">Install</a>
             <a href="/docs/cli">CLI reference</a>
+            <a href="/docs/troubleshooting">Troubleshooting</a>
             <a href="/docs/memory">Memory</a>
             <a href="/guides">Guides</a>
             <a href="/guides/oomkilled">OOMKilled</a>
@@ -98,14 +99,14 @@ const DOCS_NAV: Array<{ group: string; pages: Array<[string, string]> }> = [
   { group: 'Get started', pages: [['/docs', 'Overview'], ['/docs/install', 'Install and first run']] },
   { group: 'Integrations', pages: [['/docs/claude-code', 'Claude Code'], ['/docs/mcp', 'Cursor, VS Code, Codex and more'], ['/docs/agents', 'For AI agents']] },
   { group: 'Concepts', pages: [['/docs/verification', 'How verification works'], ['/docs/memory', 'Memory']] },
-  { group: 'Reference', pages: [['/docs/cli', 'CLI reference']] },
+  { group: 'Reference', pages: [['/docs/cli', 'CLI reference'], ['/docs/troubleshooting', 'Troubleshooting']] },
 ];
 
 export function DocsLayout({ path, title, lead, children }: { path: string; title: string; lead: string; children: ReactNode }) {
   const here = DOCS_NAV.flatMap((g) => g.pages).find(([href]) => href === path);
   return (
     <div className="frame docs">
-      <nav className="docs-nav" aria-label="Documentation">
+      <nav className="docs-nav" aria-label="Docs pages">
         {DOCS_NAV.map((g) => (
           <div key={g.group}>
             <h2>{g.group}</h2>

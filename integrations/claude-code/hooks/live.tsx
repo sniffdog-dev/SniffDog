@@ -170,13 +170,13 @@ export const register: Register = on => {
             </Text>
             {race.what ? <Text dimColor>{race.what}</Text> : null}
             <Text dimColor>
-              {race.metric.replace(/_/g, ' ')}, lower is {race.wants === 'up' ? 'worse' : 'better'}. Same live traffic, two copies.
+              {race.metric.replace(/_/g, ' ')}, lower is {race.wants === 'up' ? 'worse' : 'better'}. Same live traffic, with the fix and without.
             </Text>
           </Box>
           {race.points.length > 0 ? lane(race, 'same', top) : null}
           {race.points.length > 0 ? lane(race, 'fix', top) : null}
           {race.points.length === 0 && !race.verdict ? (
-            <Text>{race.phase === 'running' ? 'Both copies are up. Warming up for half a minute.' : 'The two copies are starting.'}</Text>
+            <Text>{race.phase === 'running' ? 'The copies are up. Warming up for half a minute.' : 'The copies are starting.'}</Text>
           ) : null}
           {race.verdict ? (
             <Text bold color={good ? 'success' : bad ? 'error' : 'warning'}>

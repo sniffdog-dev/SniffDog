@@ -116,7 +116,7 @@ def test_for_the_claude_code_plugin_no_model_key_is_asked_for(home, cluster, mon
     """With the plugin, Claude does the investigating: a missing model key is not something to fix."""
     cluster({"/api/v1/services": (200, {"items": STACK}), **DATA},
             posts={SSAR: (201, {"status": {"allowed": True}})})
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: f"/bin/{name}")  # sniffdog-guard is installed
+    monkeypatch.setattr(doctor.shutil, "which", lambda name, **_: f"/bin/{name}")  # sniffdog-guard is installed
     r = run("--plugin")
     assert r.exit_code == 0, r.output
     text = r.text.replace("sniffdog setup --slack", "")  # Slack is optional and has its own setup
@@ -126,7 +126,7 @@ def test_for_the_claude_code_plugin_no_model_key_is_asked_for(home, cluster, mon
 
 def test_for_the_plugin_a_missing_guard_is_the_thing_to_fix(home, cluster, monkeypatch):  # noqa: F811
     cluster({"/api/v1/services": (200, {"items": STACK}), **DATA})
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: None)
+    monkeypatch.setattr(doctor.shutil, "which", lambda name, **_: None)
     monkeypatch.setattr(doctor, "_beside_sniffdog", lambda name: False)
     r = run("--plugin")
     assert r.exit_code == 1 and "✗ guard" in r.text and "reinstall" in r.text.lower()
@@ -188,7 +188,7 @@ def test_a_check_that_works_only_in_part_is_marked_and_says_what_to_do(home, clu
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
     monkeypatch.setattr(llm, "check_key", lambda provider, key, model=None: llm.KeyCheck(True, "ok", "answered", 9))
     r = run()
-    assert "! access" in r.text and "create and delete deployments" in r.text
+    assert "! access" in r.text and "create on deployments; create on jobs" in r.text
 
 
 def test_the_forecaster_keeps_onnx_runtimes_own_warnings_off_the_screen(monkeypatch):

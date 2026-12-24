@@ -26,6 +26,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import files
 from .backends import HOME
 
 MODES = ("off", "observe", "auto")
@@ -93,9 +94,7 @@ def policy() -> Policy:
 
 
 def save_policy(p: Policy) -> None:
-    _policy_path().parent.mkdir(parents=True, exist_ok=True)
-    _policy_path().write_text(json.dumps({"mode": p.mode, "rules": [asdict(r) for r in p.rules]}, indent=1),
-                              encoding="utf-8")
+    files.write(_policy_path(), json.dumps({"mode": p.mode, "rules": [asdict(r) for r in p.rules]}, indent=1))
 
 
 @dataclass
@@ -181,7 +180,7 @@ class Need:
 
 
 def needs_you(*, fixes: list[dict] | None = None, timers: list[dict] | None = None, inbox: list[dict] | None = None,
-              now: float | None = None) -> list[Need]:
+              parts: list[dict] | None = None, now: float | None = None) -> list[Need]:
     """Everything waiting for a person, most urgent first. Healthy: an empty list. The callers pass what they
     already loaded; what they do not pass is read here, quietly (a missing piece never fails the list)."""
     now = time.time() if now is None else now
@@ -194,6 +193,11 @@ def needs_you(*, fixes: list[dict] | None = None, timers: list[dict] | None = No
         elif t.get("status") == "armed" and left <= 10 * 60:
             out.append(Need(f"{t['id']} is undone in {max(0, int(left // 60))} min unless kept", "keep or undo it",
                             "k", t["id"], urgent=left <= 3 * 60))
+    for p in parts if parts is not None else _parts(now):
+        out.append(Need(f"{p['pods']} of {p['where']} {'has' if p['size'] == 1 else 'have'} "
+                        f"{'a proven change' if p['proven'] else 'a change that looks better'} until "
+                        f"{time.strftime('%H:%M', time.localtime(p['until']))}, then it goes back",
+                        f"ship it to the rest: sniffdog referee promote {p['id']}", "", p["id"], urgent=p["until"] - now <= 15 * 60))
     listed = list(fixes if fixes is not None else _fixes())
     solved: dict = {}  # workload -> when a fix for it was last proven
     for f in listed:
@@ -215,6 +219,16 @@ def needs_you(*, fixes: list[dict] | None = None, timers: list[dict] | None = No
                         "on its own", "review them, then switch proactive work to auto if they look right", "5"))
     out.sort(key=lambda n: not n.urgent)
     return out
+
+
+def _parts(now: float) -> list[dict]:
+    """Changes that helped on some of a workload's own pods, and stay there for an hour for somebody to ship them."""
+    try:
+        from .leaving import parts_waiting
+
+        return parts_waiting(now)
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _timers() -> list[dict]:
@@ -261,5 +275,4 @@ def _observed(now: float) -> list[dict]:
 
 def mark_reviewed(now: float | None = None) -> None:
     """The person has read the observed work: it stops asking for attention."""
-    (HOME / "proactive-reviewed.json").write_text(json.dumps({"until": time.time() if now is None else now}),
-                                                  encoding="utf-8")
+    files.write(HOME / "proactive-reviewed.json", json.dumps({"until": time.time() if now is None else now}))

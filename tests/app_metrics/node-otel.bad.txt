@@ -1,0 +1,36 @@
+# OpenTelemetry for Node
+# TYPE http_server_request_duration histogram
+http_server_request_duration_count{http_request_method="GET",http_response_status_code="200"} 321
+http_server_request_duration_sum{http_request_method="GET",http_response_status_code="200"} 10.6129
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="0.005"} 31
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="0.01"} 88
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="0.025"} 284
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="0.05"} 302
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="0.075"} 305
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="0.1"} 305
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="0.25"} 305
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="0.5"} 321
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="0.75"} 321
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="1"} 321
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="2.5"} 321
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="5"} 321
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="7.5"} 321
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="10"} 321
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="200",le="+Inf"} 321
+http_server_request_duration_count{http_request_method="GET",http_response_status_code="500",error_type="500"} 80
+http_server_request_duration_sum{http_request_method="GET",http_response_status_code="500",error_type="500"} 2.69632
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="0.005"} 8
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="0.01"} 23
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="0.025"} 69
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="0.05"} 75
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="0.075"} 76
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="0.1"} 76
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="0.25"} 76
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="0.5"} 80
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="0.75"} 80
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="1"} 80
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="2.5"} 80
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="5"} 80
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="7.5"} 80
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="10"} 80
+http_server_request_duration_bucket{http_request_method="GET",http_response_status_code="500",error_type="500",le="+Inf"} 80

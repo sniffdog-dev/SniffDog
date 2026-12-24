@@ -11,31 +11,23 @@ import json
 import math
 import re
 
-from .redaction import MARK, host_and_port, redact_text
+from .redaction import _WORD, MARK, host_and_port, named, redact_text, without_logins
 
 _SECRET_WORD = (r"(?:passw(?:or)?d|passwd|passphrase|pass|pwd|(?<![A-Za-z])pw(?![A-Za-z])|(?-i:(?<=[a-z])Pw(?![a-z]))|"
                 r"secret|token|api[_.-]?key|access[_.-]?key|key|"
-                r"credentials?|creds?|auth|salt|cert|dsn|conn(?:ection)?[_.-]?str(?:ing)?|session|cookie|signature|"
+                r"credentials?|creds?|auth(?!ors?(?!\w))|salt|cert|dsn|conn(?:ection)?[_.-]?str(?:ing)?|session|cookie|signature|"
                 r"signing|otp|license|webhook|htpasswd|kubeconfig)")
 _SECRET_NAME = re.compile(rf"(?i){_SECRET_WORD}|(?:^|[_.-])pin(?:$|[_.-])")
+_NAMED = named(_SECRET_WORD)
 
 _BOOLEANS = frozenset({"true", "false", "yes", "no", "on", "off", "enabled", "disabled", "none", "null"})
 _PATH_NAMES = re.compile(r"(?i)[_.-](file|path|dir|directory)$")
 _ADDRESS_NAMES = re.compile(r"(?i)[_.-](url|uri|host|hostname|endpoint|addr|address|port|service)$")
-_PLAIN_ADDRESS = re.compile(r"(?i)^(?:[a-z][a-z0-9+.-]*://)?[a-z0-9.-]+(?::\d{1,5})?(?:/[\w./-]*)?$")
+_PLAIN_ADDRESS = re.compile(r"(?i)^(?:[a-z][a-z0-9+.-]{0,200}://)?[a-z0-9.-]+(?::\d{1,5})?(?:/[\w./-]*)?$")
 _PLAIN_PATH = re.compile(r"^/[\w./-]*$")
 
-_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#\"']+@")
-_DSN = re.compile(r"\b[\w.-]+:[^\s:/]+@(?=(?:tcp|udp|unix)\()")
-# user:password@ where the password holds / # or ?: a colon followed by digits alone is a port, not a password
-_USERPASS_URL = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#:@\"']*:(?!\d{1,5}(?:[/?#]|$|[\s\"']))[^\s\"']*@")
-# the same without a scheme (a broker list, a bootstrap address): only where a host and port follow
-_USERPASS_HOST = re.compile(r"(?<![\w/.@:-])[A-Za-z][\w.-]*:[^\s:/@\"']+@(?!sha\d)(?=[\w.-]+:\d{1,5}\b)")
-_WEBHOOK = re.compile(r"(?i)(https://(?:hooks\.slack\.com/(?:services|workflows|triggers)|discord(?:app)?\.com/api/webhooks|"
-                      r"[\w.-]+\.webhook\.office\.com/webhookb2)/)[^\s\"'<>]+")
-_KEY_SHAPES = re.compile(r"\bSG\.[\w-]{16,}\.[\w-]{16,}|\b[rs]k_(?:live|test)_[A-Za-z0-9]{8,}")
 # a list under a name that says secret: every entry of it
-_LIST = re.compile(rf"(?i)([\w.-]*{_SECRET_WORD}[\w.-]*)(\\*[\"']?\s*[:=]\s*)\[(?!REDACTED\])[^\[\]{{}}]*\]")
+_LIST = re.compile(rf"(?i){_WORD}(?=[\w.-]++\\*[\"']?\s*[:=])({_NAMED})(\\*[\"']?\s*[:=]\s*)\[(?!REDACTED\])[^\[\]{{}}]*\]")
 # the second quoted string of a line holding two: pgbouncer's userlist
 _USERLIST = re.compile(r'(?m)^([ \t]*"[^"\n]*"[ \t]+)"[^"\n]+"(?=[ \t]*(?:$|"))')
 # a Redis ACL entry ("user name on >password ..."), in a file or given to ACL SETUSER
@@ -43,24 +35,28 @@ _ACL = re.compile(r"(?im)^(?:[ \t]*user[ \t]+\S+[ \t]+(?:on|off|nopass|resetpass
                   r"|.*\bacl[ \t]+setuser[ \t]).*$")
 _ACL_PASSWORD = re.compile(r"(?<=[ \t])([>#<])\S+")
 # name=value or name: value anywhere in a text, when the name says secret
-_PAIR = re.compile(rf"(?i)([\w.-]*{_SECRET_WORD}[\w.-]*)([\"']?\s*[:=]\s*)"
+_PAIR = re.compile(rf"(?i){_WORD}(?=[\w.-]++[\"']?\s*[:=])({_NAMED})([\"']?\s*[:=]\s*)"
                    r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',;&}<>]+)")
-_ASSIGNED = re.compile(rf"(?i)([\w.-]*{_SECRET_WORD}[\w.-]*)([\"']?=)"
+_ASSIGNED = re.compile(rf"(?i){_WORD}(?=[\w.-]++[\"']?=)({_NAMED})([\"']?=)"
                        r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',;&}<>]+)")  # name=value only: prose says "auth: failed"
-_FLAG = re.compile(rf"(?i)(--?[\w-]*{_SECRET_WORD}[\w-]*)([ \t]+)(?!-)(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|]+)")
+# also "X-Api-Key abc": what follows a dash inside a word counts as a flag
+_FLAG = re.compile(rf"(?i)(--?+(?=[\w.-]{{0,200}}+[ \t])[\w-]{{0,80}}{_SECRET_WORD}[\w-]*+)([ \t]+)(?!-)(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|]+)")
 _USER_PASS = re.compile(r"(?<![\w-])(-u|--user)([ \t=]+)([^\s:;&|]+:[^\s;&|]+)")
 _REDIS = re.compile(r"(\bredis-cli\b[^\n;&|]*?\s-a[ \t]+)([^\s;&|]+)")
+_LOGIN = re.compile(r"(\b(?:docker|podman|nerdctl|buildah|skopeo|crane|helm|oc|az|cr)(?:[ \t]+[\w.:/=-]{1,60}){0,3}?[ \t]+login"
+                    r"(?:[ \t]+(?!-p)[^\s;&|]{1,200}){0,12}?[ \t]+-p[ \t=]*)(?!-)"
+                    r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|]+)")
 _SSHPASS = re.compile(r"(\bsshpass\b[^\n;&|]*?\s-p[ \t]*)([^\s;&|]+)")
 _MYSQL = re.compile(r"(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n;&|]*?\s-p)([^\s;&|]+)")
 _MONGO = re.compile(r"(\bmongo(?:sh|dump|restore|export|import)?\b[^\n;&|]*?\s(?:-p|--password)[ \t=]*)(?!-)([^\s;&|]+)")
 _HTPASSWD = re.compile(r"(\bhtpasswd\b[^\n;&|>]*?\s-[A-Za-z0-9]*b[A-Za-z0-9]*\b[^\n;&|>]*?[ \t])"
                        r"([^\s;&|>\"']+|'[^'\n]*'|\"[^\"\n]*\")(?=[ \t]*(?:$|[;&|>\n\"']))", re.M)
-_EXPORT = re.compile(rf"(?i)(\b(?:export|setenv|set|declare[ \t]+-x)[ \t]+\$?[\w.-]*{_SECRET_WORD}[\w.-]*[ \t]+)"
+_EXPORT = re.compile(rf"(?i)(\b(?:export|setenv|set|declare[ \t]+-x)[ \t]+\$?{_NAMED}[ \t]+)"
                      r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|=]+)")
 # echo x | docker login --password-stdin: what is piped into a login is the password
 _PIPED = re.compile(r"(\b(?:echo|printf)\b[^\n;&|]*?[ \t])(\"[^\"\n]*\"|'[^'\n]*'|[^\s|;&]+)"
-                    r"(?=[ \t]*\|[^\n]*(?:--password-stdin|--token-stdin|--with-token|"
-                    r"\b(?:docker|podman|helm|oc|az|crane|skopeo|buildah|nerdctl)\b[^\n;&|]*\blogin\b))")
+                    r"(?=[ \t]*\|[^\n]{0,400}?(?:--password-stdin|--token-stdin|--with-token|"
+                    r"\b(?:docker|podman|helm|oc|az|crane|skopeo|buildah|nerdctl)\b[^\n;&|]{0,200}\blogin\b))")
 _LONG = re.compile(r"(?<![\w+/.-])[A-Za-z0-9+/_-]{24,}={0,2}(?![\w+/=-])")
 _HEX = re.compile(r"(?<![\w:])[0-9a-fA-F]{32,}(?!\w)")
 
@@ -102,26 +98,28 @@ def mask_text(text: str, *, random: bool = True) -> str:
     nothing names: in logs they are mostly request and trace ids."""
     if not text:
         return text
-    text = _USERPASS_URL.sub(rf"\1{MARK}@", text)
-    text = _USERINFO.sub(rf"\1{MARK}@", text)
-    text = _DSN.sub(f"{MARK}@", text)
-    text = _USERPASS_HOST.sub(f"{MARK}@", text)
-    text = _WEBHOOK.sub(rf"\1{MARK}", text)
-    text = _KEY_SHAPES.sub(MARK, text)
     text = _LIST.sub(rf"\1\2{MARK}", text)
-    text, _ = redact_text(text)
-    for pattern in (_REDIS, _SSHPASS, _MYSQL, _MONGO, _HTPASSWD):
-        text = pattern.sub(rf"\g<1>{MARK}", text)
-    text = _EXPORT.sub(_piece, text)
-    text = _PIPED.sub(_piece, text)
-    text = _ACL.sub(lambda m: _ACL_PASSWORD.sub(rf"\1{MARK}", m.group(0)), text)
-    text = _USER_PASS.sub(rf"\1\2{MARK}", text)
-    text = _FLAG.sub(rf"\1\2{MARK}", text)
+    text = mask_commands(redact_text(text)[0])
     if not random:
         return _ASSIGNED.sub(_pair, text)
     text = _PAIR.sub(_pair, text)
     text = _HEX.sub(MARK, text)
     return _LONG.sub(lambda m: MARK if _looks_random(m.group(0)) else m.group(0), text)
+
+
+def mask_commands(text: str) -> str:
+    """What is given to a program on its command line and is a password there: redis-cli -a, docker login -p, curl -u, --token."""
+    for pattern in (_REDIS, _LOGIN, _SSHPASS, _MYSQL, _MONGO, _HTPASSWD):
+        text = pattern.sub(_given, text)
+    text = _EXPORT.sub(_piece, text)
+    text = _PIPED.sub(_piece, text)
+    text = _ACL.sub(lambda m: _ACL_PASSWORD.sub(rf"\1{MARK}", m.group(0)), text)
+    text = _USER_PASS.sub(rf"\1\2{MARK}", text)
+    return _FLAG.sub(rf"\1\2{MARK}", text)
+
+
+def _given(m: re.Match) -> str:
+    return m.group(0) if m.group(2) == MARK else f"{m.group(1)}{MARK}"
 
 
 def _piece(m: re.Match) -> str:
@@ -204,7 +202,7 @@ def mask_value(name: str, value: str | None) -> str | None:
         if _harmless(name, value):
             return value
         # a URL still says where it points once the password is out of it
-        stripped = _USERINFO.sub(rf"\1{MARK}@", _USERPASS_URL.sub(rf"\1{MARK}@", value))
+        stripped = without_logins(value)[0]
         if stripped != value and _ADDRESS_NAMES.search(name):
             return mask_text(value)
         return MARK

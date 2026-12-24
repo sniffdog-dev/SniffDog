@@ -81,14 +81,14 @@ def seen(pod):
 
 
 @pytest.mark.parametrize("pod,shown", [
-    (pod_that(9, lived=5), True),
-    (pod_that(3, lived=45), True),
-    (pod_that(1, lived=5), False),  # once is not a pattern
-    (pod_that(9, lived=3000), False),  # a fresh copy would not get that far
-    (pod_that(9, lived=5, ago=7200), False),  # long ago
+    (lambda: pod_that(9, lived=5), True),  # made when the test runs: "just now" is long ago at the end of a long suite
+    (lambda: pod_that(3, lived=45), True),
+    (lambda: pod_that(1, lived=5), False),  # once is not a pattern
+    (lambda: pod_that(9, lived=3000), False),  # a fresh copy would not get that far
+    (lambda: pod_that(9, lived=5, ago=7200), False),  # long ago
 ], ids=["crash loop", "dies after 45s", "one restart", "dies after 50 minutes", "old restarts"])
 def test_only_early_repeated_deaths_can_be_shown_on_a_copy(pod, shown):
-    assert (copy_cannot_show(seen(pod), restart=False) is None) is shown
+    assert (copy_cannot_show(seen(pod()), restart=False) is None) is shown
 
 
 def test_a_restart_without_times_says_nothing_about_how_long_it_ran():

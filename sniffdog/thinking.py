@@ -4,13 +4,14 @@ The person chooses a thinking mode (off, between steps, adaptive) and an effort 
 gets the nearest settings it is documented to accept, and `plan(...).says` tells the person what that model will
 actually do. A value a model is documented to refuse is never sent; an unknown model gets no parameters at all.
 
-Sources (read 2026-12-13): Anthropic, "Thinking" (per-model table of thinking values), "Effort" (levels per
+Sources (read 2026-12-13, the 5.6 models 2026-12-24): Anthropic, "Thinking" (per-model table of thinking values), "Effort" (levels per
 model) and "Fix a thinking block bound to a different conversation" (block_binding, beta
 thinking-binding-controls-2026-08-01); the other providers' pages are named above their table below.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Mapping
 
@@ -82,6 +83,8 @@ def plan(spec: str, thinking: str, effort: str) -> Plan:
         return _openrouter(name, thinking, effort)
     if provider in ("openai", "google", "groq"):
         return _reasoning_effort(provider, name, thinking, effort)
+    if provider == "local" and thinking == "off":
+        return Plan({"reasoning_effort": "none"}, f"{name}: thinking off, if its server can do that (Ollama can)")
     return Plan(says=f"{name or spec}: no thinking settings known for this model; it runs with its defaults")
 
 
@@ -96,8 +99,9 @@ class _ClaudeModel:
     efforts: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")  # () = no effort setting
 
 
-# Longest prefix first: "claude-sonnet-5-5" must win over "claude-sonnet-5".
 _CLAUDE: list[tuple[str, _ClaudeModel]] = [
+    ("claude-opus-5-6", _ClaudeModel(off=None, binding=True)),
+    ("claude-sonnet-5-6", _ClaudeModel(off=None, binding=True)),
     ("claude-opus-5-5", _ClaudeModel(off=None, binding=True)),
     ("claude-sonnet-5-5", _ClaudeModel(off="between_tools", binding=True, off_max_effort="high")),
     ("claude-haiku-5-5", _ClaudeModel(off="disabled", binding=True, off_max_effort="high")),
@@ -123,8 +127,20 @@ _ROOM = 16384  # max_tokens when the model thinks: thinking counts towards it
 _ROOM_HARD = 32768  # ... at extra high or max effort
 
 
+def _version(name: str) -> tuple[int, int] | None:
+    v = re.fullmatch(r"claude-[a-z]+-(\d{1,2})(?:-(\d{1,2}))?", name)
+    return (int(v[1]), int(v[2] or 0)) if v else None
+
+
+_NEWEST = max(v for v in (_version(name) for name, _ in _CLAUDE) if v)
+
+
 def _claude_model(name: str) -> _ClaudeModel | None:
-    return next((m for prefix, m in _CLAUDE if name.startswith(prefix)), None)
+    """What this version accepts. Never by the beginning of the name: Opus 5.6 refuses what Opus 5 takes. A version that is newer than
+    all of these is taken to be like the newest one, because each since 5.5 has refused what older ones allowed."""
+    bare = re.sub(r"[-@]\d{8}$", "", name)  # claude-opus-4-5-20251101
+    known, new = dict(_CLAUDE), _version(bare)
+    return known.get(bare) or (known["claude-opus-5-6"] if new and new > _NEWEST else None)
 
 
 def _claude(name: str, thinking: str, effort: str) -> Plan:
@@ -153,6 +169,8 @@ def _claude(name: str, thinking: str, effort: str) -> Plan:
             says = "no between-steps mode: thinking off"
         else:
             says = "thinking off"
+    if (v := _version(name)) and v > _NEWEST:
+        says += f" (newer than this Sniffdog: treated like Claude {'.'.join(map(str, _NEWEST))})"
     if effort != "default":
         lowest_thinking = kwargs["thinking"]["type"] in ("disabled", "between_tools")
         if not m.efforts:

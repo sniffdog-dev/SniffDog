@@ -112,7 +112,7 @@ def test_a_timer_that_is_just_due_is_left_to_do_its_work(monkeypatch):
 
     rec, said = timer(monkeypatch, deadline=995.0, revert=False)
     assert said == {} and rec["status"] == U.ARMED
-    assert try_cli._outcome_words(rec) == "time is up, being undone"
+    assert try_cli._outcome_words(rec) == "time is up, being undone right now"
 
 
 def test_before_the_deadline_nothing_is_concluded(monkeypatch):

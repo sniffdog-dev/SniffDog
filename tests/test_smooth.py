@@ -24,7 +24,7 @@ def session(monkeypatch, capsys):
     monkeypatch.setattr(doctor, "preflight", lambda: [])
     monkeypatch.setattr(cli, "_register_first_run", lambda: None)
     monkeypatch.setattr(cli, "get_backend", lambda: NS(whoami=lambda: {"handle": "ana", "mode": "local"}))
-    monkeypatch.setattr(agent, "model_chain", lambda m: NS(primary=None, fallbacks=[], primary_spec="x"))
+    monkeypatch.setattr(agent, "model_chain", lambda m, **kw: NS(primary=None, fallbacks=[], primary_spec="x"))
     monkeypatch.setattr(agent, "build_agent", lambda *a, **k: None)
     monkeypatch.setattr(agent, "Session", lambda **k: NS())
 
@@ -81,7 +81,7 @@ def test_stopping_while_a_test_runs_says_that_the_test_goes_on(session):
     assert "goes on" in out and "/fixes" in out
 
 
-def test_ctrl_c_at_an_approval_is_a_no():
+def test_ctrl_c_at_an_approval_starts_nothing():
     out = io.StringIO()
     chat = ui.ChatUI(Console(file=out, width=100, theme=ui.THEME), thread="s", handle="a", mode="local")
 
@@ -89,7 +89,7 @@ def test_ctrl_c_at_an_approval_is_a_no():
         raise KeyboardInterrupt
 
     assert asyncio.run(chat.approve({"name": "ship_change", "description": "Ship it"}, pressed))["type"] == "reject"
-    assert "rejected" in out.getvalue()
+    assert "nothing was started" in out.getvalue() and "approved" not in out.getvalue()
 
 
 def test_the_spinner_counts_the_seconds_and_says_how_to_stop(monkeypatch):
@@ -261,7 +261,7 @@ def test_while_a_test_runs_both_copies_are_drawn(monkeypatch, width):
 
 def test_before_there_are_readings_it_says_what_the_copies_do(monkeypatch):
     chat = chat_with_a_test(monkeypatch, {**RACE, "phase": "copies are starting", "points": []})
-    assert "the two copies are starting" in chat._spinner_text().plain
+    assert "the copies are starting" in chat._spinner_text().plain
 
 
 def test_a_test_that_cannot_be_followed_is_still_called_a_test(monkeypatch):
@@ -278,7 +278,7 @@ def test_the_agent_is_told_what_the_readings_are_measured_in():
     async def call(fn, *a, **k):
         return fn(*a, **k)
 
-    session = NS(call=call, notes=None, cluster=NS(), backend=NS(referee_approve=lambda sid: {"sentence": "Proven", "metric": "memory_usage"}))
+    session = NS(call=call, notes=None, cluster=NS(), in_vain={}, backend=NS(referee_approve=lambda sid: {"sentence": "Proven", "metric": "memory_usage"}))
     tools, _ = agent.build_tools(session)
     said = asyncio.run(next(t for t in tools if t.__name__ == "test_change")("sub_1"))
     assert "% of limit" in said
@@ -325,7 +325,7 @@ llm.effective_chain = lambda *a: ["anthropic:x"]
 doctor.preflight = lambda: []
 cli._register_first_run = lambda: None
 cli.get_backend = lambda: NS(whoami=lambda: {"handle": "ana", "mode": "local"})
-agent.model_chain = lambda m: NS(primary=None, fallbacks=[], primary_spec="x")
+agent.model_chain = lambda m, **kw: NS(primary=None, fallbacks=[], primary_spec="x")
 agent.build_agent = lambda *a, **k: None
 agent.Session = lambda **k: NS()
 @asynccontextmanager

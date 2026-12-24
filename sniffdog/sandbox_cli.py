@@ -6,7 +6,8 @@
     sniffdog sandbox down sbx-k3m9
 
 The walls are checked, not assumed: a probe in the sandbox must fail to reach the internet, the real cluster's API
-and the original workload. If they do not hold, nothing is copied in.
+and the original workload, and pods that name a folder of their machine or storage from outside must be turned down.
+If one of these does not hold, nothing is copied in. ``backend/harness/sandboxes.py`` says who enforces what.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -25,10 +25,12 @@ from typing import Callable, Optional
 import typer
 from rich.markup import escape
 
+from backend.harness import programs
 from backend.harness import sandboxes as S
 
 NOW: Callable[[], float] = time.time
 SLEEP: Callable[[float], None] = time.sleep
+FORGET = 7 * 86400  # so long after its end a sandbox that can't be removed is tried again
 VCLUSTER_INSTALL = "https://www.vcluster.com/docs/vcluster/#deploy-vcluster"
 
 
@@ -48,11 +50,23 @@ class SandboxError(RuntimeError):
 
 # ── clients ──────────────────────────────────────────────────────────────────
 
-def Host():  # noqa: N802 - kept as a name: "the host cluster", as the sandbox code reads it
+def Host(context: Optional[str] = None, quiet: bool = False):  # noqa: N802 - a name: "the host cluster", as the sandbox code reads it
     """The real cluster (the shared connection): only the sandbox's own namespace is ever written to."""
     from . import kit
 
-    return kit.kube()
+    return kit.kube(context, quiet=quiet)
+
+
+def _host_of(rec: dict):
+    """The cluster a sandbox was made in, whichever one is current now."""
+    from backend.harness import kube
+
+    context = rec.get("host_context") or None
+    if rec.get("cluster") and (now := kube.cluster_id(context)) and now != rec["cluster"]:
+        raise SandboxError(f"sandbox {rec['id']} is in another cluster than the one that is called {context or 'in-cluster'} now. Use the "
+                           "kubeconfig it was made with")
+    return Host(context, quiet=True)
+
 
 def _d(obj) -> dict:
     from backend.harness.executors import _api_dict
@@ -60,16 +74,17 @@ def _d(obj) -> dict:
     return _api_dict(obj)
 
 
-def _inner(kubeconfig: str):
+def _inner(kubeconfig: str | dict):
+    """Clients for the virtual cluster, from a file or from what would be in it: the admin's is never written down."""
     from kubernetes import client, config
 
-    api = config.new_client_from_config(config_file=kubeconfig)
+    api = config.new_client_from_config_dict(kubeconfig) if isinstance(kubeconfig, dict) else config.new_client_from_config(kubeconfig)
     api.configuration.retries = 0
     return client.CoreV1Api(api), client.AppsV1Api(api)
 
 
 def _tool(name: str) -> str:
-    found = shutil.which(name)
+    found = programs.find(name)
     if not found:
         if name == "vcluster":
             raise SandboxError(f"the vcluster CLI is not installed. It is open source (Apache 2.0): install it from "
@@ -86,33 +101,79 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _alive(pid: int | None) -> bool:
-    if not pid:
-        return False
-    if sys.platform == "win32":
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
-        return str(pid) in out.stdout
+def _windows_process(pid: int, then: Callable[[], None] | None = None) -> str:
+    """When a process began and which program it is, or "". ``then`` runs while its number can't go to another process."""
+    import ctypes
+    from ctypes import wintypes
+
+    k = ctypes.WinDLL("kernel32")
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    for name in ("GetProcessTimes", "GetExitCodeProcess", "QueryFullProcessImageNameW", "CloseHandle"):
+        getattr(k, name).argtypes = None
+    handle = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    held = wintypes.HANDLE(handle)
     try:
-        os.kill(pid, 0)
-        return True
+        times, code, size = [wintypes.FILETIME() for _ in range(4)], wintypes.DWORD(), wintypes.DWORD(1024)
+        path = ctypes.create_unicode_buffer(1024)
+        if not k.GetProcessTimes(held, *(ctypes.byref(t) for t in times)) or not k.GetExitCodeProcess(held, ctypes.byref(code)):
+            return ""
+        if code.value != 259:  # STILL_ACTIVE
+            return ""
+        k.QueryFullProcessImageNameW(held, 0, path, ctypes.byref(size))
+        if then is not None:
+            then()
+        return f"{times[0].dwHighDateTime << 32 | times[0].dwLowDateTime} {os.path.basename(path.value).lower()}"
+    finally:
+        k.CloseHandle(held)
+
+
+def _born(pid: int | None) -> str:
+    """What tells a process from every other one that had or will get its number: when it began, and what it runs. "" when there
+    is none."""
+    if not pid:
+        return ""
+    if sys.platform == "win32":
+        return _windows_process(pid)
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            stat = f.read().rsplit(")", 1)[1].split()
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as f:
+            boot = f.read().strip()
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            line = f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        return "" if stat[0] == "Z" else f"{boot} {stat[19]} {line}"
+    except (OSError, IndexError):
+        pass
+    try:  # a Mac has no /proc
+        run = subprocess.run(["ps", "-o", "lstart=,command=", "-p", str(pid)], capture_output=True, text=True)
     except OSError:
-        return False
+        return ""
+    return " ".join(run.stdout.split()) if run.returncode == 0 else ""
 
 
-def _kill(pid: int | None) -> None:
-    if not pid or not _alive(pid):
+def _forwards(rec: dict) -> bool:
+    """Whether the port-forward that was started for this sandbox still runs. A number alone says nothing: after a restart it
+    belongs to another program."""
+    return bool(rec.get("pid") and rec.get("pid_born")) and _born(rec["pid"]) == rec["pid_born"]
+
+
+def _stop_forward(rec: dict) -> None:
+    if not _forwards(rec):
         return
     if sys.platform == "win32":
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
-    else:
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
+        _windows_process(rec["pid"], lambda: subprocess.run([programs.find("taskkill") or "taskkill", "/PID", str(rec["pid"]), "/F"], capture_output=True))
+        return
+    try:
+        os.kill(rec["pid"], 15)
+    except OSError:
+        pass
 
 
-def _forward(rec: dict, host_context: str) -> int:
-    """Start `kubectl port-forward` to the vCluster in the background; returns its pid."""
+def _forward(rec: dict, host_context: str) -> None:
+    """Start `kubectl port-forward` to the vCluster in the background, and write down which process that is."""
     kubectl = _tool("kubectl")
     n = S.names(rec["id"])
     log = open(S.store_dir() / f"{rec['id']}.forward.log", "a", encoding="utf-8")  # noqa: SIM115 - the child owns it
@@ -124,7 +185,9 @@ def _forward(rec: dict, host_context: str) -> int:
         kw["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     else:
         kw["start_new_session"] = True
-    return subprocess.Popen(args, **kw).pid
+    rec["pid"] = subprocess.Popen(args, **kw).pid
+    rec["pid_born"] = _born(rec["pid"])
+    S.save(rec)
 
 
 def _wait_port(port: int, seconds: float = 20) -> bool:
@@ -140,10 +203,10 @@ def _wait_port(port: int, seconds: float = 20) -> bool:
 
 def connect(rec: dict) -> None:
     """Make sure the sandbox can be reached (restart the port-forward if it stopped)."""
-    if _alive(rec.get("pid")) and _wait_port(rec["port"], 2):
+    if _forwards(rec) and _wait_port(rec["port"], 2):
         return
-    rec["pid"] = _forward(rec, rec.get("host_context") or "")
-    S.save(rec)
+    _stop_forward(rec)
+    _forward(rec, rec.get("host_context") or "")
     if not _wait_port(rec["port"]):
         raise SandboxError(f"could not reach the sandbox's virtual cluster (see {S.store_dir() / (rec['id'] + '.forward.log')})")
 
@@ -179,8 +242,11 @@ def _wait(pred: Callable[[], object], seconds: float, every: float = 2.0):
 def up(ns: str, name: str, seconds: int, allow: list[tuple[str, int | None]], with_secrets: bool, no_walls: bool,
        progress: Callable[[str], None] = _say) -> dict:
     """Create a sandbox with a copy of ns/name. Returns its record. Raises SandboxError with a sentence."""
+    from backend.harness import kube
+
     vcluster = _tool("vcluster")
     _tool("kubectl")
+    version = _vcluster_version(vcluster)
     host = Host()
     try:
         dep = _d(host.apps.read_namespaced_deployment(name, ns))
@@ -196,49 +262,57 @@ def up(ns: str, name: str, seconds: int, allow: list[tuple[str, int | None]], wi
 
     sid = S.new_id()
     n = S.names(sid)
-    now = NOW()
+    space, now = n["namespace"], NOW()
     rec = {"id": sid, "source": {"namespace": ns, "deployment": name}, "created": now, "expires": now + seconds,
-           "status": "creating", "host_context": host.context, "namespace": n["namespace"], "port": _free_port(),
-           "pid": None, "kubeconfig": str(S.kubeconfig_path(sid)), "context": n["context"],
+           "status": "creating", "host_context": host.context, "cluster": kube.cluster_id(host.context or None), "namespace": space,
+           "port": _free_port(), "pid": None, "kubeconfig": str(S.kubeconfig_path(sid)), "context": n["context"],
            "walls": {"applied": not no_walls, "checked": None, "leaks": []}, "secrets": "values" if with_secrets
            else "placeholders", "allow": [f"{c}:{p}" if p else c for c, p in allow], "notes": [],
            "original": dep}
     S.save(rec)
     try:
         _create(host.core.create_namespace, S.namespace_body(sid, f"{ns}/{name}", rec["expires"]))
-        if not no_walls:
-            # walls first: nothing runs in this namespace before they exist
-            _create(lambda b: host.net.create_namespaced_network_policy(n["namespace"], b), S.walls_body(sid, allow))
+        # walls first: nothing runs in this namespace before they exist
+        for wall in [] if no_walls else S.walls_bodies(sid, allow):
+            _create(lambda b: host.net.create_namespaced_network_policy(space, b), wall)
+        quota, sizes = S.limits_bodies(sid, dep)
+        _create(lambda b: host.core.create_namespaced_resource_quota(space, b), quota)
+        _create(lambda b: host.core.create_namespaced_limit_range(space, b), sizes)
+        may_enter(host, sid, dep)
+        clock = _start_clock(host, sid, rec)
+        pull = _pull_secrets(host, sid, dep, rec["notes"], clock)
         progress(f"[muted]creating the virtual cluster {sid} (vCluster; this takes a minute)…[/]")
-        args = [vcluster, "create", n["vcluster"], "-n", n["namespace"], "--connect=false"]
-        if host.context:
-            args += ["--context", host.context]
-        with tempfile.TemporaryDirectory() as empty:  # vcluster refuses a working folder holding anything named
-            run = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",  # "vcluster"
-                                 errors="replace", timeout=900, cwd=empty)
+        import yaml
+
+        with tempfile.TemporaryDirectory() as empty:  # vcluster refuses a working folder holding anything named "vcluster"
+            config = os.path.join(empty, "settings.yaml")
+            with open(config, "w", encoding="utf-8") as f:
+                yaml.safe_dump(S.settings(version, pull), f)
+            args = [vcluster, "create", n["vcluster"], "-n", space, "--connect=false", "-f", config]
+            if host.context:
+                args += ["--context", host.context]
+            run = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900, cwd=empty)
         if run.returncode != 0:
             tail = " ".join((run.stderr or run.stdout or "").strip().splitlines()[-3:])[:300]
             raise SandboxError(f"vcluster could not create the virtual cluster: {tail}")
+        if clock:
+            _hand_to(clock, host, sid, rec)
         secret = _wait(lambda: _d(host.core.read_namespaced_secret(f"vc-{n['vcluster']}", n["namespace"])), 180)
         if not secret or not (secret.get("data") or {}).get("config"):
             raise SandboxError("the virtual cluster started, but its kubeconfig (secret vc-<name>) never appeared")
-        import yaml
-
         raw = yaml.safe_load(base64.b64decode(secret["data"]["config"]).decode("utf-8"))
-        path = S.kubeconfig_path(sid)
-        path.write_text(yaml.safe_dump(S.kubeconfig(raw, sid, rec["port"])), encoding="utf-8")
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        rec["pid"] = _forward(rec, host.context)
-        S.save(rec)
+        _forward(rec, host.context)
         if not _wait_port(rec["port"], 30):
             raise SandboxError("the port-forward to the virtual cluster did not open")
-        icore, iapps = _inner(str(path))
+        icore, iapps = _inner(S.kubeconfig(raw, sid, rec["port"]))
         if not _wait(lambda: icore.list_namespace(), 120):
             raise SandboxError("the virtual cluster's API did not answer")
         progress("[ok]✓[/] virtual cluster " + f"[bold]{sid}[/] in namespace {escape(n['namespace'])}")
+        through = check_storage(host, icore, sid)
+        rec["walls"]["storage"] = not through
+        S.save(rec)
+        if through:
+            raise SandboxError(f"a pod in the sandbox could use {' and '.join(through)}. Nothing was copied in.")
 
         if no_walls:
             rec["notes"].append("no walls: a person chose --no-walls, so the copy can reach whatever the cluster can")
@@ -252,11 +326,14 @@ def up(ns: str, name: str, seconds: int, allow: list[tuple[str, int | None]], wi
                 raise SandboxError(
                     f"the walls do not hold ({why}). Nothing was copied in. The cluster's network plugin must enforce "
                     "NetworkPolicy (Cilium and Calico do; some defaults do not).")
-            progress("[ok]✓[/] walls: the internet, the real cluster's API and the original workload are out of "
-                     "reach [muted](checked by a probe)[/]")
+            progress("[ok]✓[/] walls: the internet, the real cluster's API, the original workload, storage from outside and "
+                     "folders of its machines are out of reach [muted](each was tried)[/]")
 
         copied = copy_in(icore, iapps, host, dep, services, cm_names, secret_names, with_secrets, rec["notes"])
         rec["copied"] = copied
+        path = S.kubeconfig_path(sid)
+        path.touch(mode=0o600)
+        path.write_text(yaml.safe_dump(S.kubeconfig(raw, sid, rec["port"], _account(icore, ns, rec["expires"] - NOW()))), encoding="utf-8")
         secrets_word = ("with their values" if with_secrets else "as placeholders (values not copied)")
         progress(f"[ok]✓[/] copied deployment/{escape(name)}, {len(copied['services'])} services, "
                  f"{len(copied['configmaps'])} configmaps"
@@ -276,8 +353,142 @@ def up(ns: str, name: str, seconds: int, allow: list[tuple[str, int | None]], wi
         return rec
     except BaseException:
         if rec.get("status") != "ready":
-            teardown(rec, host)
+            teardown(rec, host, wait=15)
         raise
+
+
+def _vcluster_version(vcluster: str) -> tuple[int, ...]:
+    try:
+        said = subprocess.run([vcluster, "--version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    version = S.version_of(said)
+    if version and version < S.OLDEST_VCLUSTER:
+        raise SandboxError(f"this vcluster CLI is version {'.'.join(map(str, version))}, and the sandbox needs 0.20 or newer: update it from "
+                           f"{VCLUSTER_INSTALL}, then run this again.")
+    return version
+
+
+def _refusal(ask: Callable[[], object]) -> str:
+    """What the API server says against something that is only shown to it, or "" when it would let it in. An account that may
+    not ask is no answer either: that raises. A quota is counted a moment after it was made, and lets nothing in until then."""
+    from backend.harness.masking import error_words
+
+    until = NOW() + 20
+    while True:
+        try:
+            ask()
+            return ""
+        except Exception as exc:  # noqa: BLE001
+            said = error_words(exc)
+            if getattr(exc, "status", None) not in (400, 403, 422) or " cannot create resource " in said:
+                raise
+            if "status unknown for quota" not in said:
+                return said
+            if NOW() >= until:
+                raise
+        SLEEP(1)
+
+
+def may_enter(host, sid: str, dep: dict) -> None:
+    """Show the copy's pod to the real API server, in the sandbox's namespace and before anything is made: its security level and
+    the company's own rules decide, not a list of ours."""
+    space = S.names(sid)["namespace"]
+    _wait(lambda: host.core.read_namespaced_service_account("default", space), 20, 0.5)  # no pod is let in before it exists
+    body, _ = S.deployment_copy(dep)
+    try:
+        said = _refusal(lambda: host.core.create_namespaced_pod(space, S.walled_pod(body), dry_run="All"))
+    except Exception:  # noqa: BLE001 - it can't be asked: then its pods say so themselves
+        return
+    if said:
+        raise SandboxError("this workload cannot be walled in: " + said.split(" is forbidden: ", 1)[-1])
+
+
+def _pull_secrets(host, sid: str, dep: dict, notes: list[str], clock: dict | None) -> list[str]:
+    """Put the logins of its registries into the sandbox's namespace, where its pods use them and nobody inside sees them. They
+    go when its time is up."""
+    from backend.harness.executors import owned_by_timer
+
+    out = []
+    for name in S.pull_secrets(dep):
+        try:
+            body = S.pull_secret_copy(_d(host.core.read_namespaced_secret(name, dep["metadata"]["namespace"])), sid)
+            if clock:
+                body["metadata"]["ownerReferences"] = owned_by_timer(clock)
+            _create(lambda b: host.core.create_namespaced_secret(S.names(sid)["namespace"], b), body)
+            out.append(body["metadata"]["name"])
+        except Exception:  # noqa: BLE001
+            notes.append(f"the pull secret {name} could not be read, so a private image can't be pulled in the sandbox")
+    return out
+
+
+def _start_clock(host, sid: str, rec: dict) -> dict | None:
+    """The Job that ends the sandbox when its time is up, whether or not anybody comes back."""
+    try:
+        made = _d(host.batch.create_namespaced_job(S.names(sid)["namespace"], S.clock_body(sid, rec["expires"] - NOW())))
+        return {"name": made["metadata"]["name"], "uid": made["metadata"]["uid"]}
+    except Exception:  # noqa: BLE001 - not allowed here: then whoever runs `sniffdog sandbox` next ends it, as before
+        rec["ends_by_itself"] = False
+        return None
+
+
+def _hand_to(clock: dict, host, sid: str, rec: dict) -> None:
+    """Let the clock own what runs: the control plane (a StatefulSet or a Deployment, as its chart likes), and the Services: to
+    the first of them belongs everything that is made inside."""
+    from backend.harness.executors import owned_by_timer
+
+    space, owned, handed = S.names(sid)["namespace"], {"metadata": {"ownerReferences": owned_by_timer(clock)}}, []
+    try:
+        for api, kind in ((host.apps, "stateful_set"), (host.apps, "deployment"), (host.core, "service")):
+            for found in _d(getattr(api, f"list_namespaced_{kind}")(space, label_selector="app=vcluster")).get("items") or []:
+                getattr(api, f"patch_namespaced_{kind}")(found["metadata"]["name"], space, owned)
+                handed.append(kind if kind == "service" else "control plane")
+    except Exception:  # noqa: BLE001 - whoever runs `sniffdog sandbox` next ends it
+        handed = []
+    rec["ends_by_itself"] = {"control plane", "service"} <= set(handed)
+    S.save(rec)
+
+
+def _account(icore, ns: str, seconds: float) -> str:
+    """The token of the account that may work in the sandbox, for as long as it lives."""
+    from kubernetes import client
+
+    account, reads, works = S.account_bodies(ns)
+    rbac = client.RbacAuthorizationV1Api(icore.api_client)
+    _create(lambda b: icore.create_namespaced_service_account("kube-system", b), account)
+    _create(rbac.create_cluster_role_binding, reads)
+    for space, binding in works:
+        _create(lambda b: rbac.create_namespaced_role_binding(space, b), binding)
+    made = icore.create_namespaced_service_account_token(S.ACCOUNT, "kube-system", {
+        "apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": {"expirationSeconds": max(600, int(seconds))}})
+    return _d(made)["status"]["token"]
+
+
+def check_storage(host, icore, sid: str) -> list[str]:
+    """What of the real cluster's storage a pod in the sandbox could still use; [] when both are turned down."""
+    from kubernetes import client
+
+    out, (folder, server) = [], S.tries(sid)
+    inside = client.AdmissionregistrationV1Api(icore.api_client)
+    try:
+        for policy, binding in S.rules():
+            _create(inside.create_validating_admission_policy, policy)
+            _create(inside.create_validating_admission_policy_binding, binding)
+    except Exception:  # noqa: BLE001 - what counts is whether they hold
+        pass
+
+    def turned_down(ask, because: str) -> bool:
+        """For this reason and not for another one, which would say nothing about the storage."""
+        try:
+            return because in _refusal(ask).lower()
+        except Exception:  # noqa: BLE001 - it can't be asked, so it is not known
+            return False
+
+    if not _wait(lambda: turned_down(lambda: icore.create_namespaced_pod("default", server, dry_run="All"), "storage from outside"), 45, 1.5):
+        out.append("network storage from outside (NFS, CSI and the like)")
+    if not turned_down(lambda: host.core.create_namespaced_pod(S.names(sid)["namespace"], folder, dry_run="All"), "hostpath"):
+        out.append("the folders of its machine (this cluster does not enforce Pod Security levels)")
+    return out
 
 
 def _dns_ready(icore) -> bool:
@@ -290,7 +501,7 @@ def check_walls(host: Host, icore, dep: dict, services: list[dict]) -> tuple[boo
     # the probe's positive control is this DNS: probing before it runs would fail the walls for no reason
     if not _wait(lambda: _dns_ready(icore), 120, 3):
         return None, ["the virtual cluster's DNS did not start within 2 minutes, so the walls could not be checked"]
-    targets = [("internet", "1.1.1.1:443")]
+    targets = [("internet", "1.1.1.1:443"), ("the cloud's own login service", "169.254.169.254:80")]
     try:
         k = _d(host.core.read_namespaced_service("kubernetes", "default"))
         targets.append(("the real cluster's API", f"{k['spec']['clusterIP']}:{k['spec']['ports'][0]['port']}"))
@@ -333,6 +544,8 @@ def copy_in(icore, iapps, host: Host, dep: dict, services: list[dict], cm_names:
             with_secrets: bool, notes: list[str]) -> dict:
     ns = dep["metadata"]["namespace"]
     _create(icore.create_namespace, {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns}})
+    if account := S.service_account(dep):  # no pod is let in without it
+        _create(lambda b: icore.create_namespaced_service_account(ns, b), account)
     copied = {"configmaps": [], "secrets": [], "services": []}
     for cm in sorted(cm_names):
         try:
@@ -355,8 +568,25 @@ def copy_in(icore, iapps, host: Host, dep: dict, services: list[dict], cm_names:
         copied["services"].append(svc["metadata"]["name"])
     body, more = S.deployment_copy(dep)
     notes.extend(more)
+    _runtime_class(icore, host, body, notes)
     _create(lambda b: iapps.create_namespaced_deployment(ns, b), body)
     return copied
+
+
+def _runtime_class(icore, host, body: dict, notes: list[str]) -> None:
+    """The virtual cluster lets a pod with a runtime class in only if it knows the class; which one it is stays as it was."""
+    from kubernetes import client
+
+    pod = body["spec"]["template"]["spec"]
+    if not (name := pod.get("runtimeClassName")):
+        return
+    try:
+        real = _d(client.NodeV1Api(host.api).read_runtime_class(name))
+        _create(client.NodeV1Api(icore.api_client).create_runtime_class,
+                {"apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass", "metadata": {"name": name}, "handler": real["handler"]})
+    except Exception:  # noqa: BLE001
+        pod.pop("runtimeClassName")
+        notes.append(f"its runtime class {name} could not be read, so it runs with the usual one in the sandbox")
 
 
 def _ready(iapps, ns: str, name: str) -> bool:
@@ -386,13 +616,29 @@ def _journal(rec: dict, kind: str, words: str, **detail) -> None:
                   detail=detail, context=rec.get("host_context") or "")
 
 
-def teardown(rec: dict, host=None) -> list[str]:
-    """Remove everything a sandbox made; idempotent. Returns what happened."""
-    out = []
-    _kill(rec.get("pid"))
-    n = S.names(rec["id"])
-    vcluster = shutil.which("vcluster")
-    if vcluster:
+def _gone_or_why(host, namespace: str) -> str | None:
+    """None when the namespace is gone; else what keeps it, as far as Kubernetes says."""
+    try:
+        return S.held_up(_d(host.core.read_namespace(namespace)))
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "status", None) == 404:
+            return None
+        return f"it could not be read ({str(exc).splitlines()[0][:120]})"
+
+
+def teardown(rec: dict, host=None, wait: float = 60) -> list[str]:
+    """Remove everything a sandbox made, and say it is gone only when it is. What is still going keeps its record, so that the
+    next `sniffdog sandbox` finishes it. Returns what happened."""
+    out, n = [], S.names(rec["id"])
+    _stop_forward(rec)
+    try:
+        host = host or _host_of(rec)
+    except SandboxError as e:
+        return [f"could not remove sandbox {rec['id']}: {e}"]
+    except Exception as e:  # noqa: BLE001 - the context is gone, or the login
+        return [f"could not reach {rec.get('host_context') or 'the cluster'} to remove sandbox {rec['id']} ({str(e).splitlines()[0][:120]})"]
+    vcluster = programs.find("vcluster")
+    if vcluster and rec.get("status") != "removing":
         args = [vcluster, "delete", n["vcluster"], "-n", n["namespace"]]
         if rec.get("host_context"):
             args += ["--context", rec["host_context"]]
@@ -401,18 +647,31 @@ def teardown(rec: dict, host=None) -> list[str]:
                 subprocess.run(args, capture_output=True, text=True, timeout=300, cwd=empty)
         except Exception:  # noqa: BLE001 - deleting the namespace below removes it anyway
             pass
+    for delete in (getattr(host.rbac, "delete_cluster_role_binding", None), getattr(host.rbac, "delete_cluster_role", None)):
+        try:  # older sandboxes had rights for the whole cluster, which a namespace does not take with it
+            delete(f"vc-{n['vcluster']}-v-{n['namespace']}"[:63].rstrip("-"))
+        except Exception:  # noqa: BLE001 - there is none, or it is not ours to remove
+            pass
     try:
-        host = host or Host()
         host.core.delete_namespace(n["namespace"], propagation_policy="Background")
-        out.append(f"removed namespace {n['namespace']}")
     except Exception as exc:  # noqa: BLE001
-        if getattr(exc, "status", None) == 404:
-            out.append(f"namespace {n['namespace']} was already gone")
-        else:
-            out.append(f"could not remove namespace {n['namespace']}: {str(exc).splitlines()[0][:120]}")
+        if getattr(exc, "status", None) not in (404, 409):  # 409: it is on its way out already
             rec["status"] = "teardown_failed"
             S.save(rec)
-            return out
+            return [f"could not remove namespace {n['namespace']}: {str(exc).splitlines()[0][:120]}"]
+        if exc.status == 404:
+            out.append(f"namespace {n['namespace']} was already gone")
+    if not out:
+        until, why = NOW() + wait, _gone_or_why(host, n["namespace"])
+        while why is not None and NOW() < until:
+            SLEEP(2)
+            why = _gone_or_why(host, n["namespace"])
+        if why is not None:
+            rec["status"] = "removing"
+            S.save(rec)
+            return [f"could not see namespace {n['namespace']} go yet: Kubernetes is still removing it"
+                    + (f" ({why})" if why else "") + ". `sniffdog sandbox` looks again and says when it is gone"]
+        out.append(f"removed namespace {n['namespace']}")
     if rec.get("source"):
         _journal(rec, "sandbox.down", f"closed sandbox {rec['id']}")
     try:
@@ -540,7 +799,8 @@ def up_cmd(target: str = typer.Argument(..., metavar="NAMESPACE/DEPLOYMENT"),
     con.print(f"  [muted]done:[/]     [accent]sniffdog sandbox submit {rec['id']}[/]  [muted]sends what changed to the "
               "referee[/]")
     con.print(f"  [muted]expires:[/]  {when}. [accent]sniffdog sandbox down {rec['id']}[/] removes it now "
-              "[muted](it goes by itself the next time you run sniffdog sandbox)[/]")
+              + ("[muted](what runs in it ends then by itself, even if this machine is off)[/]" if rec.get("ends_by_itself") else
+                 "[muted](it goes the next time you run sniffdog sandbox)[/]"))
 
 
 def status_cmd(sandbox_id: Optional[str] = typer.Argument(None), as_json: bool = typer.Option(False, "--json")):
@@ -616,15 +876,25 @@ def submit_cmd(sandbox_id: Optional[str] = typer.Argument(None),
 def down_cmd(sandbox_id: Optional[str] = typer.Argument(None)):
     """Remove a sandbox now: the virtual cluster, its namespace and the copy."""
     con = _console()
-    rec = _pick(sandbox_id)
-    for line in teardown(rec):
+    lines = teardown(_pick(sandbox_id))
+    for line in lines:
         con.print(f"  [ok]✓[/] {escape(line)}" if not line.startswith("could not") else f"  [bad]✗[/] {escape(line)}")
+    if any(line.startswith("could not") for line in lines):
+        raise typer.Exit(1)
 
 
 def list_cmd(as_json: bool = typer.Option(False, "--json")):
     """Sandboxes on this machine."""
     con = _console()
     recs = S.all_records()
+    if not as_json and programs.find("vcluster"):  # only where sandboxes are used is the cluster asked about them
+        from . import kit
+
+        try:
+            for sid in _expired_of_others(kit.kube(quiet=True)):
+                con.print(f"  [muted]removing sandbox {escape(sid)}, which somebody else left here after its time[/]")
+        except Exception:  # noqa: BLE001 - no cluster: the records are shown all the same
+            pass
     if as_json:
         typer.echo(json.dumps([{k: v for k, v in r.items() if k != "original"} for r in recs], indent=2, default=str))
         return
@@ -653,15 +923,38 @@ def list_cmd(as_json: bool = typer.Option(False, "--json")):
 
 def _expire_quietly() -> None:
     """Expired sandboxes go away the next time any sandbox command runs: nobody has to remember a cleanup."""
-    expired = [r for r in S.all_records() if NOW() >= (r.get("expires") or 0) or r.get("status") in
-               ("creating", "teardown_failed") and NOW() - (r.get("created") or 0) > 1800]
-    if not expired:
-        return
+    records = S.all_records()
+    ended = [r for r in records if NOW() >= (r.get("expires") or 0) or r.get("status") == "removing" or r.get("status") in
+             ("creating", "teardown_failed") and NOW() - (r.get("created") or 0) > 1800]
     con = _console()
-    for r in expired:
-        lines = teardown(r)
-        ok = not any(x.startswith("could not") for x in lines)
-        con.print(f"  [muted]{'removed' if ok else 'could not remove'} expired sandbox {escape(r['id'])}[/]")
+    for r in ended:
+        going = r.get("status") == "removing"
+        lines = teardown(r, wait=0 if going else 20)
+        bad = [x for x in lines if x.startswith("could not")]
+        for x in bad:
+            con.print(f"  [change]![/] [muted]{escape(x)}[/]")
+        if bad and NOW() - (r.get("expires") or 0) > FORGET:  # a cluster that is gone for good must not be asked for every time
+            S.remove_record(r["id"])
+            con.print(f"  [muted]not asked for again: if that cluster still exists, delete its namespace {escape(S.names(r['id'])['namespace'])}[/]")
+        if not bad:
+            con.print(f"  [muted]{'sandbox' if going else 'removed the expired sandbox'} {escape(r['id'])}{' is gone now' if going else ''}[/]")
+
+
+def _expired_of_others(host) -> list[str]:
+    """Remove sandboxes in this cluster whose time is up and that no record here knows: a teammate's, or of a laptop that is gone.
+    Each is a namespace that Sniffdog made and marked, with its own end written on it."""
+    try:
+        found = _d(host.core.list_namespace(label_selector=S.SANDBOX_LABEL)).get("items") or []
+    except Exception:  # noqa: BLE001 - this account may not list them
+        return []
+    gone = []
+    for sid in S.expired_elsewhere(found, {r["id"] for r in S.all_records()}, NOW()):
+        try:
+            host.core.delete_namespace(S.names(sid)["namespace"], propagation_policy="Background")
+            gone.append(sid)
+        except Exception:  # noqa: BLE001
+            continue
+    return gone
 
 
 def sandbox_cmd(
@@ -682,12 +975,12 @@ def sandbox_cmd(
                               help="with submit: the agent the fix is recorded under"),
     as_json: bool = typer.Option(False, "--json"),
 ):
-    """A walled copy of a workload to experiment on, where nothing can reach production.
+    """A walled copy of a workload to experiment on. Its pods can't reach production, its storage or the machines they run on.
 
     sniffdog sandbox shop/checkout     (open one: a virtual cluster with walls and a copy of checkout)
     sniffdog sandbox                   (yours, and how the newest is doing)
     sniffdog sandbox submit [ID]       (send what changed to the referee; a person approves its live test)
-    sniffdog sandbox down [ID]         (remove it now; expired ones go by themselves)
+    sniffdog sandbox down [ID]         (remove it now; what runs in it also ends by itself when its time is up)
     """
     _expire_quietly()
     if what == "submit":

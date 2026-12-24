@@ -12,6 +12,18 @@ export type CheckoutOptions = {
 const TEAM = /^t_[a-z2-7]{10}\.[0-9a-f]{32}$/;
 /** Whether the person followed the link of a team they already have (its trial, or a plan that ended). */
 export const hasTeam = (search: string) => TEAM.test(new URLSearchParams(search).get('team') ?? '');
+/** What paying with that link would do: keep a team that waits for a plan, or nothing good (it has one), or start anew (it is gone). */
+export type TeamState = { state: 'waiting' | 'paid' | 'card' | 'paused' | 'gone' | 'unknown'; name?: string };
+export async function askAbout(search: string, ask: typeof fetch = fetch): Promise<TeamState> {
+  try {
+    const team = new URLSearchParams(search).get('team') ?? '';
+    const r = await ask(`https://api.sniffdog.dev/v1/team?team=${encodeURIComponent(team)}`, { signal: AbortSignal.timeout(5000) });
+    const said = (await r.json()) as TeamState;
+    return ['waiting', 'paid', 'card', 'paused', 'gone'].includes(said.state) ? said : { state: 'unknown' };
+  } catch {
+    return { state: 'unknown' }; // then the page stays as it is, and whoever pays twice is told by email
+  }
+}
 const CODE = /^[A-Za-z0-9]{1,32}$/; // what Paddle accepts as a code
 
 // The discount codes we hand out are for the monthly plan (Paddle refuses them on another price).

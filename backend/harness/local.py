@@ -48,11 +48,8 @@ def _kubernetes_executor():
         logger.info("no reachable cluster for the CLI executor: %s", status.problem)
         return None, None, status
     try:
-        from kubernetes import client
-
         api = kube.api_client()
-        return K8sDeploymentExecutor(client.AppsV1Api(api), client.CoreV1Api(api), client.NetworkingV1Api(api),
-                                     client.DiscoveryV1Api(api), client.BatchV1Api(api)), api, status
+        return K8sDeploymentExecutor.on(api), api, status
     except Exception as exc:  # noqa: BLE001 - e.g. the kubernetes package is missing
         problem, fix = kube.explain(exc, context=status.context, server=status.server)
         return None, None, kube.ClusterStatus(False, context=status.context, server=status.server,

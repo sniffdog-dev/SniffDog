@@ -36,6 +36,14 @@ def _chain(cfg: llm.LLMConfig) -> list[str]:
     return llm.effective_chain(os.environ, cfg)
 
 
+def _say_gap(con, cfg: llm.LLMConfig) -> None:
+    """A budget that can't stop one of the models is said when it is set, not after the bill."""
+    meter = llm.make_meter(cfg)
+    meter.chain = _chain(cfg)
+    if gap := meter.gap():
+        con.print(f"[change]▲[/] {escape(gap)}", soft_wrap=True)
+
+
 def _show(store: llm.KeyStore, cfg: llm.LLMConfig) -> None:
     con = _console()
     budget = (f"[muted]session budget: {f'${cfg.budget_usd:.2f}' if cfg.budget_usd else 'no limit'}"
@@ -54,6 +62,7 @@ def _show(store: llm.KeyStore, cfg: llm.LLMConfig) -> None:
         t.add_row("primary" if i == 0 else f"fallback {i}", escape(spec), _where_label(store, spec.split(":")[0]))
     con.print(t)
     con.print(budget)
+    _say_gap(con, cfg)
     show_thinking(cfg)
 
 
@@ -208,14 +217,17 @@ def setup(
                                                               "MODEL=INPUT,OUTPUT (e.g. openai/gpt-oss-120b=0,0)"),
     slack: bool = typer.Option(False, "--slack", help="connect Slack: the brief and every change in a channel, with "
                                                       "Keep / Undo / Approve buttons"),
+    approver: Optional[list[str]] = typer.Option(None, "--approver", help="with --slack: who else may approve tests and keep changes "
+                                                                          "from there: a Slack username or member ID (repeatable), me, "
+                                                                          "everyone, or nobody to start over"),
     thinking_mode: Optional[str] = typer.Option(None, "--thinking", help="default (each model's own), off, between "
                                                                          "(thinks between tool calls) or adaptive"),
     effort: Optional[str] = typer.Option(None, "--effort", help="default, low, medium, high, xhigh or max"),
 ):
     """Connect a model: paste an API key and see it answer. Run it again to add a fallback for when one is down."""
     con = _console()
-    if slack:
-        return setup_slack()
+    if slack or approver:
+        return setup_slack(approver)
     store, cfg = llm.KeyStore(), llm.LLMConfig.load()
     if thinking_mode is not None or effort is not None:
         from . import thinking
@@ -233,6 +245,7 @@ def setup(
         cfg.budget_usd = budget if budget > 0 else None
         cfg.save()
         con.print(f"Session budget: {f'${budget:.2f}' if budget > 0 else 'no limit'}.")
+        _say_gap(con, cfg)
         return
     if price is not None:
         model_name, _, nums = price.partition("=")
@@ -251,10 +264,16 @@ def setup(
     if check:
         raise typer.Exit(0 if _check(store, cfg) else 1)
     if remove:
+        known, used = llm.PROVIDERS.get(remove), any(s.split(":")[0] == remove for s in cfg.chain)
+        borrowed = known.variable() if known else ""
+        kept = store.kept(remove)
         store.delete(remove)
         cfg.chain = [s for s in cfg.chain if s.split(":")[0] != remove]
         cfg.save()
-        con.print(f"Removed {escape(remove)}.")
+        con.print(f"Removed {escape(remove)}." if kept or used else f"Nothing to remove: Sniffdog has kept nothing for {escape(remove)}.")
+        if borrowed:
+            con.print(f"[change]▲[/] {borrowed} is still set in your environment, and Sniffdog uses a key it finds there. Unset it, or put "
+                      "another provider first.")
         _show(store, cfg)
         return
     if provider and provider not in llm.PROVIDERS:
@@ -290,46 +309,8 @@ def setup(
     con.print(f"\n[ok]Ready.[/] {' → '.join(escape(s) for s in cfg.chain)}")
     con.print("[muted]Next: `sniffdog` opens the agent · `sniffdog doctor` checks the cluster and metrics[/]")
 
-def setup_slack() -> None:
-    """Connect a Slack app (Socket Mode, so nothing needs a public URL) and check it can post."""
-    import json as _json
+def setup_slack(approver: Optional[list[str]] = None) -> None:
+    """Connect a Slack app (Socket Mode, so nothing needs a public address) and prove that it posts and that its buttons answer."""
+    from .slack_setup import run
 
-    from . import slack
-    from .cli import _require_person
-
-    _require_person("connecting Slack")
-    con = _console()
-    con.print("[bold]1.[/] At https://api.slack.com/apps choose [bold]Create New App > From a manifest[/], pick your "
-              "workspace and paste:\n")
-    con.print(_json.dumps(slack.MANIFEST, indent=2), soft_wrap=True, markup=False)
-    con.print("\n[bold]2.[/] Install it to the workspace, then copy two tokens:")
-    con.print("   [muted]OAuth & Permissions > Bot User OAuth Token (xoxb-...)[/]")
-    con.print("   [muted]Basic Information > App-Level Tokens > Generate, scope connections:write (xapp-...)[/]\n")
-    bot = typer.prompt("Bot token (xoxb-...)", hide_input=True).strip()
-    app = typer.prompt("App-level token (xapp-...)", hide_input=True).strip()
-    if not bot.startswith("xoxb-") or not app.startswith("xapp-"):
-        con.print("[bad]those do not look like a bot token (xoxb-) and an app-level token (xapp-)[/]")
-        raise typer.Exit(2)
-    channel = typer.prompt("Channel for the brief and changes (e.g. #oncall)").strip()
-    who = typer.prompt("Slack user IDs who may Keep and Approve (comma-separated; Enter for anyone in the channel)",
-                       default="", show_default=False).strip()
-    from slack_sdk import WebClient
-
-    try:
-        auth = WebClient(token=bot, timeout=15).auth_test()
-    except Exception as exc:  # noqa: BLE001
-        con.print(f"[bad]Slack refused the bot token[/]: {str(exc).splitlines()[0][:160]}")
-        raise typer.Exit(1) from None
-    store = llm.KeyStore()
-    store.set(slack.BOT, bot)
-    store.set(slack.APP, app)
-    slack.save_settings(channel, [u.strip() for u in who.split(",") if u.strip()])
-    ok, why = slack.post(":dog: Sniffdog is connected. The brief and every change made with `sniffdog try` will "
-                         "land here; the buttons work while `sniffdog brief --live` runs.", [])
-    if not ok:
-        con.print(f"[bad]connected as {auth.get('user')}, but could not post in {channel}[/] ({why}). Invite the app "
-                  "to the channel (`/invite @Sniffdog`) and run this again.")
-        raise typer.Exit(1)
-    con.print(f"[ok]✓[/] connected to {auth.get('team')} as {auth.get('user')}, posting in {channel}.")
-    con.print("  [muted]Post a brief:[/] [accent]sniffdog brief --slack app[/]   [muted]Buttons and live deaths:[/] "
-              "[accent]sniffdog brief --live[/]")
+    run(approver)

@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import datetime as _dt
 import hashlib
-import json
 import time
 from typing import Any
 
 from rich.markup import escape
 from rich.text import Text
+
+from . import files
 
 SETTLE = 1800.0  # a change this recent has not been through much yet
 AWAY = 3 * 3600.0  # someone who looks again sooner has not been away
@@ -71,9 +72,10 @@ def _minutes(seconds: float) -> str:
 # ── the answer ───────────────────────────────────────────────────────────────
 
 def judge(b: dict, now: float, until: float, *, timers: list[dict] = (), test: dict | None = None,
-          changed: list[dict] = ()) -> dict:
+          changed: list[dict] = (), parts: list[dict] = ()) -> dict:
     """The answer and its reasons, from a brief (with its cluster checks), the undo timers, a running test and the rollouts
     of the last minutes. Pure: everything it goes by is passed in."""
+    from .checkup import what_was_missed
     from .hello import things
 
     back, metrics = _when(until, now), bool((b.get("sources") or {}).get("prometheus"))
@@ -105,17 +107,23 @@ def judge(b: dict, now: float, until: float, *, timers: list[dict] = (), test: d
             where = "" if t["cluster_timer"] else ", if the terminal it was made in stays open"
             meanwhile.append({"text": f"{what} is undone at {_when(now + t['left'], now)} unless you keep it{where}",
                               "command": f"sniffdog try keep {t['id']}"})
+    for p in parts:  # a change that helped on some pods, and waits there to be shipped
+        if now < p["until"] < until:
+            meanwhile.append({"text": f"{p['pods']} of {p['where']} {'goes' if p['size'] == 1 else 'go'} back at {_when(p['until'], now)} "
+                                      f"unless you ship the fix that {'was proven' if p['proven'] else 'looked better'} there",
+                              "command": f"sniffdog referee promote {p['id']}"})
     if test and not test.get("ended"):
         meanwhile.append({"text": f"the test on {test['workload']} goes on; its verdict will be here", "command": ""})
     for f in b.get("fixes") or []:
         if f.get("state") == "waiting":
             meanwhile.append({"text": f"{f['ref']}: your fix is {f['sentence']}", "command": ""})
-    unseen = _unseen(b, now, until, metrics)
     cluster = b.get("cluster") or {}
-    blind = bool(cluster.get("error")) or not sum((cluster.get("checked") or {}).values()) or \
-        any("no permission" in n for n in b.get("notes") or [])
+    ran = sum((cluster.get("checked") or {}).values())
+    missed, too_much = what_was_missed(cluster)
+    unseen = _unseen(b, now, until, metrics, missed, ran)
+    blind = bool(cluster.get("error")) or not ran or too_much or any("no permission" in n for n in b.get("notes") or [])
     answer = STAY if stay else UNSURE if blind else WAIT if fresh else GO
-    return {"answer": answer, "sentence": _sentence(answer, stay, fresh, again, now, back),
+    return {"answer": answer, "sentence": _sentence(answer, stay, fresh, again, now, back, len(missed)),
             "again": [{"ref": c["ref"], "headline": c["headline"], "command": c.get("next_step") or "",
                        "unchanged": bool(c.get("last")) and c.get("kind", "Deployment") == "Deployment"} for c in again], "until": until, "back": back,
             "stay": stay, "fresh": [{"ref": f"{c['namespace']}/{c['deployment']}", "at": c["at"], "words": c.get("words") or []} for c in fresh],
@@ -123,7 +131,7 @@ def judge(b: dict, now: float, until: float, *, timers: list[dict] = (), test: d
             "unseen": unseen, "checkable": metrics}
 
 
-def _sentence(answer: str, stay: list, fresh: list, again: list, now: float, back: str) -> str:
+def _sentence(answer: str, stay: list, fresh: list, again: list, now: float, back: str, missed: int = 0) -> str:
     if answer == STAY:
         n = len(stay)
         return f"Not yet. {'One thing' if n == 1 else f'{n} things'} will not wait until {back}."
@@ -136,16 +144,25 @@ def _sentence(answer: str, stay: list, fresh: list, again: list, now: float, bac
     if again:
         more = f" and {len(again) - 1} more" if len(again) > 1 else ""
         return f"You can go, but {again[0]['ref']}{more} may call you back."
+    if missed:
+        return f"Go, as far as I can see. Nothing in the part I could read needs you before {back}."
     return f"Go. Nothing I can see needs you before {back}."
 
 
-def _unseen(b: dict, now: float, until: float, metrics: bool) -> list[str]:
+def _unseen(b: dict, now: float, until: float, metrics: bool, missed: list[dict] = (), ran: int = 0) -> list[str]:
     """What this answer does not know, in the words of the person who is about to rely on it."""
     from backend.harness.forecast import HORIZON
 
+    from .checkup import AREAS, without_rights
+
     out = []
+    if missed:
+        barred, rights = without_rights(list(missed))
+        where = list(dict.fromkeys(AREAS[n["area"]] for n in missed if n not in barred))
+        why = [*([rights.partition(": ")[2]] if rights else []), *([f"no answer about {', '.join(where)}"] if where else [])]
+        out.append(f"{len(missed)} of {ran + len(missed)} checks could not be made: {'; '.join(why)}.")
     if not metrics:
-        out.append("There is no Prometheus here, so nothing could be forecast.")
+        out.append("There is no Prometheus to read here, so nothing could be forecast.")
     elif now + HORIZON * 300 < until:
         out.append(f"The memory forecast reaches {_when(now + HORIZON * 300, now)}, not {_when(until, now)}.")
     if error := (b.get("cluster") or {}).get("error"):
@@ -167,17 +184,12 @@ def _key(context: str) -> str:
 
 
 def _read() -> dict:
-    try:
-        kept = json.loads(_file().read_text(encoding="utf-8"))
-        return kept if isinstance(kept, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return files.read(_file())
 
 
 def _write(context: str, row: dict) -> None:
     try:
-        _file().parent.mkdir(parents=True, exist_ok=True)
-        _file().write_text(json.dumps({**_read(), _key(context): row}), encoding="utf-8")
+        files.change(_file(), lambda kept: {**kept, _key(context): row})
     except OSError:
         pass  # a read-only home: it is said tonight and not checked tomorrow
 
@@ -282,6 +294,24 @@ def show(con, a: dict) -> None:
     con.print()
 
 
+def parts_waiting(now: float) -> list[dict]:
+    """Changes that helped on some of a workload's own pods and wait there to be shipped, from this machine's records."""
+    from . import guard_context as C
+    from . import names
+
+    out = []
+    for row in C._rows(C._memory_path(), "SELECT s.id, s.namespace, s.deployment, a.detail, a.evidence FROM referee_submissions s "
+                                         "JOIN attempts a ON a.id = s.contract_id WHERE s.promotion IS NULL AND a.detail LIKE ?",
+                       ('%"state": "held"%',)):
+        part = C._json(row["detail"], {}).get("part") or {}
+        if part.get("state") == "held" and float(part.get("until") or 0) > now:
+            named = part.get("changed") or []
+            pods = ", ".join(named) if 0 < len(named) <= 3 else f"{part['size']} of the {part['of']} pods"
+            out.append({"id": row["id"], "where": names.where(row["namespace"], row["deployment"]), "pods": pods, "size": part["size"],
+                        "until": float(part["until"]), "proven": row["evidence"] == "causal"})
+    return out
+
+
 def tell_verdict(con, v: dict | None) -> None:
     from .looks import GREEN
 
@@ -323,4 +353,4 @@ def answer(b: dict, evidence: Any, now: float, until: float) -> dict:
         test = race.current(now, linger=0)
     except Exception:  # noqa: BLE001
         test = None
-    return judge(b, now, until, timers=on_timer(now), test=test, changed=changed)
+    return judge(b, now, until, timers=on_timer(now), test=test, changed=changed, parts=parts_waiting(now))

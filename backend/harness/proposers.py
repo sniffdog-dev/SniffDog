@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from . import kinds
 from .contract import (
     HEALTH,
     AbortCondition,
@@ -23,16 +24,17 @@ from .signature import IncidentSignature, normalize_entity_name, normalize_metri
 
 
 _DNS1123 = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+_OTHER = re.compile(r"^(statefulset|daemonset)/[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 
 
 def deployment_name(prediction: dict) -> str:
-    """Kubernetes workload name for the incident (DNS-1123).
+    """Kubernetes workload for the incident: a Deployment's name, or "statefulset/db" (see ``kinds``).
 
     An explicit ``deployment`` (e.g. from Alertmanager labels) wins; otherwise it is derived
     from the entity name on a best-effort basis.
     """
     explicit = str(prediction.get("deployment") or "").strip().lower()
-    if _DNS1123.match(explicit):
+    if _DNS1123.match(explicit) or _OTHER.match(explicit):
         return explicit
     name = normalize_entity_name(prediction.get("entity_name", ""))
     return re.sub(r"[^a-z0-9-]+", "-", name).strip("-") or "unknown"
@@ -189,6 +191,9 @@ class RunbookProposer:
             if rb.get("entity_types") and entity_type not in rb["entity_types"]:
                 continue
             actions = [self._map_action(a, ctx) for a in sorted(rb["actions"], key=lambda a: a.get("order", 0))]
+            if ctx.deployment.startswith(f"{kinds.DAEMONSET}/") and any(
+                    a.kind is ActionKind.SCALE_DEPLOYMENT for a in actions):
+                continue  # one pod on each node, always
             if direction == "up":
                 expect = Expectation(metric=metric, comparator=Comparator.DROP_PCT, value=15,
                                      within_seconds=180, sustain_seconds=30)

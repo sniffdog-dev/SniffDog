@@ -18,13 +18,16 @@ import functools
 import threading
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .backends import HOME, CLIError, get_backend
-from backend.harness.wording import change_lines
+from .backends import HOME, CLIError, Waiting, get_backend, in_the_cluster
+from backend.harness import kinds
+from backend.harness.cases import ASKED
+from backend.harness.wording import another_version, change_lines, copies_line, part_lines, ship_lines
 
 from .cost import cost_middleware
 from .llm import fallback_middleware
@@ -53,6 +56,8 @@ How you work:
    - For a fix the plan can't express (env, image, limit, command, probe, scheduling, a rollback, a Service,
      ConfigMap, NetworkPolicy or quota): propose_change with the exact change and what it should do to which metric, then test_change to test it
      on a copy next to an unchanged copy on live traffic, then ship_change only after it is proven.
+     A StatefulSet, a DaemonSet and a worker have no safe copy: the change goes to some of their own pods first, next to
+     unchanged ones. "Improved" there means better, but with too few pods to rule out chance: say so.
    Never claim a fix worked until run_canary or test_change reports a proven/confirmed verdict, and never say the
    problem is fixed unless a result says resolved. "Weak proof" means the trouble may return at the next peak: say so
    before you offer to ship it. For a kill in a rush, lowering what the program keeps beats a higher limit when you can. Without Prometheus, claim the metric "health": crash loops, image
@@ -113,6 +118,7 @@ class Session:
     scope: str = ""  # the cluster the notes belong to (the kubeconfig context)
     harness: Any = None  # a harness tree to use instead of the learned one (replays try candidates this way)
     record: bool = True  # keep each investigation as a case Sniffdog can learn from (off for replays)
+    in_vain: dict = field(default_factory=dict)  # {a call that would come to nothing: why}; no person is asked then, and it does nothing
 
     def __post_init__(self):
         if self.backend is None:
@@ -128,6 +134,8 @@ class Session:
             # graph would inherit the agent's checkpointer (bound to this event loop) instead of its own
             return await asyncio.get_running_loop().run_in_executor(
                 None, contextvars.Context().run, functools.partial(self._serial, fn, *args, **kwargs))
+        except Waiting as e:
+            return {"error": e.sentence, "waiting": e.sid}
         except CLIError as e:
             return {"error": str(e)}
 
@@ -175,16 +183,23 @@ def watched_by_sniffdog(done, metric: str, can_watch: bool):
                             "short sentence, and do not ask them to keep watching."}
 
 
+def in_production_now(done):
+    """A planned fix that proved itself is in production already. A model that isn't told goes on to ask whether to apply it."""
+    if isinstance(done, dict) and done.get("outcome") == "confirmed" and any(e.get("type") == "apply" for e in done.get("timeline") or []):
+        return {"now": "The workload itself runs with this change now, on all of its pods. Say so: nothing is left to approve, to test or to ship.", **done}
+    return done
+
+
 def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
     """(all tools, read-only tools). Tool docstrings are what the model sees."""
 
     async def k8s_get(kind: str, namespace: str = "default") -> str:
-        """List one kind in a namespace (read-only): pods, deployments, events, services (with their endpoints),
-        configmaps (key names), replicasets (one per revision), networkpolicies or resourcequotas."""
+        """List one kind in a namespace (read-only): pods, deployments, statefulsets, daemonsets, events, services (with their
+        endpoints), configmaps (key names), replicasets (one per revision), networkpolicies or resourcequotas."""
         return await asyncio.to_thread(s.cluster.get, kind, namespace)
 
     async def k8s_describe(kind: str, name: str, namespace: str = "default") -> str:
-        """Describe one object (read-only). deployment: replicas, images, command, args, env, probes, scheduling,
+        """Describe one object (read-only). deployment, statefulset, daemonset: replicas, images, command, args, env, probes, scheduling,
         strategy, volumes, its Services and endpoints, ConfigMaps it reads and revision history. pod: restarts and last
         termination. Also service, configmap, networkpolicy, resourcequota. Credentials show as [REDACTED]: never
         write that back in a change."""
@@ -248,7 +263,9 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
 
     async def run_canary(contract_id: str) -> str:
         """Apply a planned fix as a verified canary. ALWAYS requires human approval; rolled back if it fails."""
-        return _dump(await s.call(s.backend.review, contract_id, approve=True, on_event=s.on_event))
+        if why := s.in_vain.pop(("run_canary", contract_id), ""):
+            return _dump({"error": why})
+        return _dump(in_production_now(await s.call(s.backend.review, contract_id, approve=True, on_event=s.on_event)))
 
     warned: set = set()  # what was already objected to once: asked for again, it goes through
 
@@ -270,8 +287,9 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
                              command_args: list[str] | None = None, probes: dict | None = None,
                              scheduling: dict | None = None, strategy: dict | None = None,
                              service: dict | None = None, configmap: dict | None = None,
-                             network_policy: dict | None = None, quota: dict | None = None) -> str:
-        """Propose one fix for a Deployment. A change to one container (name it): env (KEY to value, or null to
+                             network_policy: dict | None = None, quota: dict | None = None, reason: str = "") -> str:
+        """Propose one fix for a workload. deployment: the name of a Deployment, or statefulset/<name> or daemonset/<name>. A
+        change to one container (name it): env (KEY to value, or null to
         unset), image, memory_limit (e.g. "768Mi"), cpu_limit (e.g. "500m"), command, command_args (the container's args,
         the whole list; [] for the image's own) or probes ({"readiness": {"http_get": {"path", "port"}} or {"tcp_port"} or {"exec": [...]},
         null removes); or rollback=True, on its own, to go back to the previous revision (or to `revision`, see the
@@ -280,10 +298,12 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
         ({"name", "selector", "ports": [{"port", "target_port"}]}), configmap ({"name", "data": {key: value or
         null}}), network_policy ({"name", "ingress", "egress"}) or quota ({"name", "hard"}, raised only). Those four
         and strategy cannot be tested on a copy: approving applies them, and they are undone if they do not help.
-        metric is the one it should move (memory_usage, error_rate, p99_latency, restart_count, cpu_usage), and it has to
-        move within minutes on a copy: for a container that runs out of memory, memory_usage; restart_count only for one
+        metric is the one it should move (health, memory_usage, error_rate, p99_latency, restart_count, cpu_usage), and it has to
+        move within minutes on a copy: health for a workload that does not start or is not ready (Kubernetes itself shows it, no
+        Prometheus needed); for a container that runs out of memory, memory_usage; restart_count only for one
         that keeps crashing right after it starts. direction "down" or "up", min_effect_pct how much (e.g. 15), why one
-        sentence. Changes nothing: returns the submission id for test_change, and how it will be tested."""
+        sentence, reason the root cause in one word: REASONS.
+        Changes nothing: returns the submission id for test_change, and how it will be tested."""
         change: dict = {"container": container}
         if image:
             change["image"] = image
@@ -307,14 +327,16 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
         payload = {"workload": {"namespace": namespace, "deployment": deployment},
                    "change": [change] if len(change) > 1 else [], **more,
                    "claim": {"metric": metric, "direction": direction, "min_effect_pct": float(min_effect_pct)},
-                   **({"incident": {"summary": " ".join(why.split())[:500]}} if why.strip() else {})}
+                   **({"incident": told} if (told := {k: v for k, v in (("summary", " ".join(why.split())[:500]), ("reason", reason.strip()))
+                                                     if v}) else {})}
         said, change_asked = {}, json.dumps([namespace, deployment, payload["change"]], sort_keys=True, default=str)
         before = None if change_asked in warned else await asyncio.to_thread(
             _failed_before, namespace, deployment, payload["change"], s.scope)
         if before:
             warned.add(change_asked)
-            return _dump({"status": "not_proposed", "memory": [before], "next": "This very change was tried here and failed. Propose "
-                          "another one, or say what is different now and propose it again if the person wants it."})
+            how = "A person declined this very change here" if "declined by a person" in before else "This very change was tried here and failed"
+            return _dump({"status": "not_proposed", "memory": [before], "next": f"{how}. Propose another one, or say what is different "
+                          "now and propose it again if the person wants it."})
         if memory_limit:
             said, pointless = await second_thoughts(namespace, deployment, memory_limit, container)
             asked = (namespace, deployment, container, memory_limit)
@@ -324,19 +346,46 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
                               "lowers what the program keeps in memory. Propose this size again only if the person wants it."})
         await s.call(s.backend.ensure_agent, SELF)
         result = await s.call(s.backend.referee_submit, payload, SELF)
-        if isinstance(result, dict) and result.get("status") == "awaiting_approval":
+        if isinstance(result, dict) and result.get("contract_id") and said.get("history") and hasattr(s.backend, "memory"):  # whoever approves reads it
+            await s.call(s.backend.memory.annotate, result["contract_id"], "objections", [*(result.get("objections") or []), said["history"]])
+        if isinstance(result, dict) and (waiting := result.get("waiting")):
+            return _dump({"status": "not_proposed", "waiting": waiting, "next": "A fix for this workload already waits for the person. "
+                          "If it is the one they want, call test_change with that id: it shows it to them and asks. To replace it, they "
+                          f"withdraw it first with `sniffdog referee reject {waiting} --reason \"replaced\"`."})
+        if isinstance(result, dict) and result.get("missing_rights"):
+            said["next"] = ("Tell the person which rights are missing. Don't call test_change: it would not start. The fix waits; someone "
+                            "who has the rights can approve it.")
+        elif isinstance(result, dict) and result.get("status") == "awaiting_approval":
             said["next"] = ("If the person already agreed to a test, call test_change with this submission_id now: it shows them the "
                             "change and asks the person itself. Otherwise ask them once whether to test it.")
+        elif isinstance(result, dict) and result.get("status") == "blocked":
+            line = as_command(namespace, deployment, container, rollback=rollback, revision=revision, image=image, env=env, limits=limits)
+            said["next"] = ("Give the person the reason, and don't propose this again or offer to do it another way: you can't. If they want "
+                            "it untested all the same, " + (f"they run this themselves: sniffdog try -- {line}" if line else
+                                                            "they run it themselves: sniffdog try -- <the kubectl or helm command>")
+                            + "\nIt goes back by itself unless they keep it.")
         return _dump({**result, **said} if isinstance(result, dict) else result)
 
-    async def test_change(submission_id: str) -> str:
+    propose_change.__doc__ = propose_change.__doc__.replace("REASONS", ", ".join(ASKED))
+
+    async def test_change(submission_id: str, copies: int = 0) -> str:
         """Test a proposed change on a copy of the workload next to an unchanged copy, both taking live traffic.
-        ALWAYS requires human approval. The deployment itself is not changed, except for a change that cannot be copied
-        (the approval says so): that one is applied, checked and undone if it does not help. Returns the verdict."""
+        ALWAYS requires human approval. The workload itself is not changed, except where a copy would do harm (the approval
+        says so): there some of its own pods get the change first, or all of them if there is only one, and it is undone if
+        it does not help. Returns the verdict.
+        copies: only to repeat a test that couldn't tell, with the number its verdict names under `again`."""
         from backend.harness.tune import UNITS
 
-        # the approval the person saw says when this changes the deployment itself; the referee is told it did
+        if why := s.in_vain.pop(("test_change", submission_id), ""):
+            return _dump({"error": why})
         view = await s.call(s.backend.referee_view, submission_id) if hasattr(s.backend, "referee_view") else {}
+        if copies and _could_not_tell(view):  # a first test takes as many as it needs, whatever a model writes here
+            again = await s.call(s.backend.referee_again, submission_id, min(max(copies, 2), 5))
+            if not isinstance(again, dict) or again.get("status") != "awaiting_approval":
+                return _dump(again)
+            submission_id = again["submission_id"]
+            view = await s.call(s.backend.referee_view, submission_id)
+        # the approval the person saw says when this changes the deployment itself; the referee is told it did
         direct = {"changes_production": True} if view.get("tested_on_copy") is False else {}
         result = await s.call(s.backend.referee_approve, submission_id, **direct)
         if isinstance(result, dict) and (unit := UNITS.get(result.get("metric") or "")):
@@ -344,8 +393,14 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
         return _dump(result)
 
     async def ship_change(submission_id: str) -> str:
-        """Apply a change that test_change proved to the deployment itself. ALWAYS requires human approval."""
-        done = await s.call(s.backend.referee_promote, submission_id)
+        """Apply a change that test_change proved to the workload itself, all of its pods. ALWAYS requires human approval."""
+        if why := s.in_vain.pop(("ship_change", submission_id), ""):
+            return _dump({"error": why})
+        s.backend.on_event = s.on_event  # it is live after seconds and watched for minutes: the person sees which
+        try:
+            done = await s.call(s.backend.referee_promote, submission_id)
+        finally:
+            s.backend.on_event = None
         metric = ((done.get("verdict") or {}) if isinstance(done, dict) else {}).get("metric") or ""
         return _dump(watched_by_sniffdog(done, metric, await asyncio.to_thread(held.can_watch)))
 
@@ -418,8 +473,8 @@ def build_tools(s: Session) -> tuple[list[Callable], list[Callable]]:
         return _dump(await asyncio.to_thread(look.check_cluster, area, namespace, MAX_CHARS))
 
     async def what_changed(hours: float = 12, namespace: str = "") -> str:
-        """What happened in order (read-only): deaths the black box recorded, and every change made with
-        `sniffdog try` (armed, kept, undone), tune and sandbox. Answers "what did we change before it broke?"."""
+        """What happened in order (read-only): every rollout and what it changed, whoever began it, deaths the black box recorded, and
+        what was done with `sniffdog try` (armed, kept, undone), tune and sandbox. Answers "what changed before it broke?"."""
         if hasattr(s.cluster, "what_changed"):
             return await asyncio.to_thread(s.cluster.what_changed, hours, namespace)
 
@@ -494,7 +549,6 @@ def _failed_before(namespace: str, deployment: str, change: list[dict], cluster:
 
 def _log_tool_error(name: str) -> None:
     """Full traceback of a failed tool to ~/.sniffdog/tool-errors.log (the model only sees one line)."""
-    import time
     import traceback
 
     try:
@@ -543,7 +597,7 @@ def practice_description(tool_call, state, runtime) -> str:
         return "Remove the practice incident: deletes namespace sniffdog-practice (only if Sniffdog made it)."
     return ("Set up a practice incident: creates namespace sniffdog-practice with a checkout service (1 pod, about "
             "300 MB) whose cache is sized too large, and a caller sending it traffic. Nothing else in the cluster "
-            "is touched. Remove it any time by asking to stop the practice.")
+            "is touched. Its pods end by themselves after 4 hours; asking to stop the practice removes it at once.")
 
 
 def _one_line(value) -> str:
@@ -555,7 +609,7 @@ def _one_line(value) -> str:
 
 def _where(action: dict) -> str:
     container = (action.get("container_patch") or {}).get("container", "")
-    return _one_line(f"{action.get('namespace', '')}/{action['target']} · {container}")
+    return _one_line(" · ".join(filter(None, (kinds.where(action.get("namespace", ""), action["target"]), container))))
 
 
 def _settings(patch: dict) -> list[tuple[str, str, str, Any]]:
@@ -599,6 +653,57 @@ def in_words(e: dict) -> str:
     return f"{said} within {count} {unit}{'' if count == 1 else 's'}"
 
 
+def _lacking(session: Session, contract: dict, on_a_copy: bool) -> str:
+    try:
+        return session.backend.missing_rights(contract, on_a_copy)
+    except Exception:  # noqa: BLE001 - not known: what is asked for is shown all the same
+        return ""
+
+
+def why_in_vain(session: Session, name: str, args: dict) -> str:
+    """Why nothing would come of a person's yes to this call; "" when something would, or when nobody can tell."""
+    try:
+        if name == "run_canary":
+            cid = str(args["contract_id"])
+            status = session.backend.fix(cid).get("status") or "proposed"
+            return "" if status in ("proposed", "awaiting_approval") else f"{cid} was run already, and its outcome is: {status}"
+        sid = str(args["submission_id"])
+        if name == "ship_change":
+            return session.backend.referee_not_to_ship(sid)
+        view = session.backend.referee_view(sid)
+        if view.get("outcome") in (None, "awaiting_approval"):
+            lacks = _lacking(session, session.backend.referee_contract(sid), view.get("on_copy", True))
+            return f"it can't start with this account: {lacks}. It waits for someone who has them, and nothing was changed" if lacks else ""
+        if _could_not_tell(view) and int(args.get("copies") or 0):
+            return ""
+        return f"{sid} was tested already. {view.get('sentence') or ''}".strip()
+    except Exception:  # noqa: BLE001 - then the person is asked, as always
+        return ""
+
+
+def worth_asking(session: Session):
+    """For an approval: a person says yes only to something that can happen. For anything else nobody is asked, and the tool says why
+    instead of acting. (Seen with a small model: "approve?" for a fix that was never proven, and the refusal after the yes.)"""
+    def when(request) -> bool:
+        call = request.tool_call
+        args = call.get("args") or {}
+        key = (call["name"], str(args.get("submission_id") or args.get("contract_id") or ""))
+        if (once := ("asked", call.get("id"))) not in session.in_vain:  # it is asked again when the answer is there, and may not change its mind
+            session.in_vain[once] = why_in_vain(session, call["name"], args)
+        why = session.in_vain[once]
+        session.in_vain.pop(key, None)
+        if why:
+            session.in_vain[key] = why
+        return not why
+
+    return when
+
+
+def _could_not_tell(view: dict) -> bool:
+    """Whether this submission was tested, and the test could not tell: only then is it tested again, on more copies."""
+    return view.get("outcome") == "inconclusive"
+
+
 def change_description(session: Session, verb: str):
     """What the human sees before a proposed change is tested ("Test") or made permanent ("Ship")."""
 
@@ -617,16 +722,25 @@ def change_description(session: Session, verb: str):
                 rows += [f"  change:     {_one_line(line)}\n" for line in change_lines({"actions": [a]})]
             exps = "; ".join(in_words(e) for e in c["expectations"])
             view = session.backend.referee_view(sid)
-            if verb == "Test":
-                what = ("tested on a copy next to an unchanged copy, both taking live traffic; the deployment itself is "
-                        "not changed" if view.get("on_copy", True) else
-                        "this can't be tested on a copy: approving changes the deployment itself, and it is undone if "
-                        "the prediction fails")
+            if verb == "Test" and _could_not_tell(view) and (n := int(tool_call["args"].get("copies") or 0)):
+                n, before = min(max(n, 2), 5), view.get("copies") or {}
+                view["copies"] = {**before, "copies": n, "share": round(n / (int(before.get("running") or 1) + 2 * n), 3)}
+            if part := view.get("part"):
+                what = "\n  ".join(part_lines(part) if verb == "Test" else [view.get("sentence", ""), *ship_lines(part)])
+            elif verb == "Test":
+                other = another_version(c)
+                what = (f"{copies_line(view.get('copies'))}. The deployment itself is not changed" + (f".\n  {other}" if other else "")
+                        if view.get("on_copy", True) else
+                        f"this can't be tested on a copy: approving changes the {view.get('noun') or 'deployment'} itself, and it is "
+                        "undone if the prediction fails")
             else:
                 what = "applied to the deployment itself: " + (view.get("sentence") or "it was tested first")
+            if lacks := _lacking(session, c, verb == "Test" and view.get("on_copy", True)):
+                what = f"it can't start with this account: {lacks}. It waits for someone who has them"
             hypothesis = " ".join(str(c.get("hypothesis", "")).split())
+            known = "".join(f"  known:      {_one_line(said)}\n" for said in view.get("objections") or [])
             return (f"{verb} change {sid}\n  hypothesis: {hypothesis}\n{''.join(rows)}"
-                    f"  predicts:   {exps}\n  {what}")
+                    f"  predicts:   {exps}\n{known}  {what}")
         except Exception:
             return (f"{verb} change {sid}: Sniffdog could not read what it does. It may change the deployment itself; "
                     "reject it unless you know what it is")
@@ -634,11 +748,12 @@ def change_description(session: Session, verb: str):
     return describe
 
 
-def _how_it_runs(contract: dict) -> str:
+def _how_it_runs(contract: dict, now: list[str] | None = None) -> str:
+    """What approving a fix does to production. ``now``: read from the cluster for this very fix, where that was possible."""
     if any(a.get("kind") in NOT_ON_A_COPY for a in contract.get("actions") or []):
         return ("This can't be tested on a copy: it changes the deployment itself, is checked before and after, and is "
                 "undone if it does not help.")
-    return HOW_IT_RUNS
+    return " ".join(now) if now else HOW_IT_RUNS
 
 
 def _describe_contract(session: Session, cid: str) -> str:
@@ -650,8 +765,8 @@ def _describe_contract(session: Session, cid: str) -> str:
         exps = "; ".join(in_words(e) for e in c["expectations"])
         aborts = "; ".join(in_words(a) for a in c.get("abort_if", [])) or "none"
         return (f"Run canary {cid} ({d['fix_class']}) on {d['workload']}\n"
-                f"  hypothesis: {_one_line(c['hypothesis'])}\n  change:     {acts}\n{exact}  predicts:   {exps}\n"
-                f"  aborts if:  {aborts}\n  {_how_it_runs(c)}")
+                f"  hypothesis: {_one_line(c['hypothesis'])}\n{exact or f'  change:     {acts}{chr(10)}'}  predicts:   {exps}\n"
+                f"  aborts if:  {aborts}\n  {_how_it_runs(c, in_the_cluster(session.backend, cid))}")
     except Exception:
         return (f"Run canary {cid}: Sniffdog could not read what it does. It may change the deployment itself; reject "
                 "it unless you know what it is")
@@ -666,13 +781,13 @@ def project_memory() -> str:
     return ("\n\n# Team notes\n" + "\n\n".join(parts)) if parts else ""
 
 
-def model_chain(spec: str | None = None):
+def model_chain(spec: str | None = None, *, warm: bool = False):
     """The models the agent uses, in order: --model, else SNIFFDOG_AGENT_MODEL, else `sniffdog setup`'s chain.
 
     A provider key already in the environment (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...) works with no setup."""
     from .llm import LLMConfig, effective_chain, make_chain
 
-    return make_chain([spec] if spec else effective_chain(os.environ, LLMConfig.load()))
+    return make_chain([spec] if spec else effective_chain(os.environ, LLMConfig.load()), warm=warm)
 
 
 def make_model(spec: str | None = None):
@@ -712,6 +827,21 @@ def focused_tools(allowed: set[str]):
             return await handler(request) if request.tool_call["name"] in allowed else self._refuse(request)
 
     return FocusedTools()
+
+
+def as_command(namespace: str, deployment: str, container: str = "", *, rollback: bool = False, revision: int | None = None,
+               image: str | None = None, env: dict | None = None, limits: dict | None = None) -> str:
+    """One simple change as the kubectl line a person would type; "" when it is not one, or holds what a shell could read as more."""
+    kind, _, name = deployment.rpartition("/")
+    where = f"{'deploy' if kind in ('', 'deployment') else kind}/{name}"
+    line = [
+        f"rollout undo {where}" + (f" --to-revision={revision}" if revision else "") if rollback else "",
+        f"set image {where} {container}={image}" if image and container else "",
+        f"set env {where} -c {container} " + " ".join(f"{k}-" if v is None else f"{k}={v}" for k, v in env.items()) if env and container else "",
+        f"set resources {where} -c {container} --limits=" + ",".join(f"{k}={v}" for k, v in limits.items()) if limits and container else ""]
+    line = [x for x in line if x]
+    whole = f"kubectl -n {namespace} {line[0]}" if len(line) == 1 else ""
+    return whole if re.fullmatch(r"[A-Za-z0-9 _.:/@%+=,-]+", whole) else ""
 
 
 def build_agent(model, session: Session, checkpointer, *, fallbacks=None, primary_spec: str = "", on_switch=None,
@@ -755,11 +885,11 @@ def build_agent(model, session: Session, checkpointer, *, fallbacks=None, primar
                     "middleware": ([cost_middleware(meter)] if meter is not None else []) + (
                         [focused_tools({t.__name__ for t in read_only})] if focus else []) + notes + [
                             model_prompts(session.harness), tool_call_guard()]}],
-        interrupt_on={"run_canary": {"allowed_decisions": ["approve", "reject"],
+        interrupt_on={"run_canary": {"allowed_decisions": ["approve", "reject"], "when": worth_asking(session),
                                      "description": canary_description(session)},
-                      "test_change": {"allowed_decisions": ["approve", "reject"],
+                      "test_change": {"allowed_decisions": ["approve", "reject"], "when": worth_asking(session),
                                       "description": change_description(session, "Test")},
-                      "ship_change": {"allowed_decisions": ["approve", "reject"],
+                      "ship_change": {"allowed_decisions": ["approve", "reject"], "when": worth_asking(session),
                                       "description": change_description(session, "Ship")},
                       "practice": {"allowed_decisions": ["approve", "reject"], "description": practice_description}},
         checkpointer=checkpointer,
@@ -822,6 +952,7 @@ async def _turn_once(agent, thread_id: str, text: str, *, approve: Approver,
     cfg = {"configurable": {"thread_id": thread_id}, "recursion_limit": 200}
     payload: Any = {"messages": [{"role": "user", "content": text}]}
     seen: set[str] = set()  # the HITL middleware re-emits the AI message after a decision
+    last, spoke = None, False  # the agent's latest message, and whether it has said anything in this turn
     while True:
         interrupts = []
         modes = ["updates", "messages"] if on_token else ["updates"]
@@ -850,6 +981,8 @@ async def _turn_once(agent, thread_id: str, text: str, *, approve: Approver,
                         seen.add(key)
                     kind = getattr(msg, "type", "")
                     if kind == "ai":
+                        spoke = spoke or last is not None and bool(_chunk_text(last).strip())
+                        last = msg
                         # words first, then the calls they announce: the order a person reads them in
                         if isinstance(msg.content, str) and msg.content.strip():
                             on_message(msg.content)
@@ -863,6 +996,10 @@ async def _turn_once(agent, thread_id: str, text: str, *, approve: Approver,
                     elif kind == "tool" and on_result:
                         on_result(msg.name or "", str(msg.content), getattr(msg, "tool_call_id", None))
         if not interrupts:
+            from .llm import NoAnswer, unfinished
+
+            if why := last is not None and not getattr(last, "tool_calls", None) and unfinished(last, spoke, getattr(agent, "sniffdog_model", "") or ""):
+                raise NoAnswer(why)
             return
         resume = {}
         for intr in interrupts:

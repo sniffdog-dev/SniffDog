@@ -1,9 +1,9 @@
 """Real-cluster validation of the Kubernetes executor and the canary loop.
 
-Skipped unless a cluster is reachable. Run against a throwaway kind cluster:
+Skipped unless a cluster is named. Run against a throwaway kind cluster:
 
     kind create cluster --name sniffdog-test
-    .venv\\Scripts\\python -m pytest tests/integration -q
+    SNIFFDOG_TEST_KUBE_CONTEXT=kind-sniffdog-test python -m pytest tests/integration -q
 
 Everything is created in a dedicated namespace that is deleted afterwards. The
 workload is the `pause` image, so no registry pull is needed on a kind node.

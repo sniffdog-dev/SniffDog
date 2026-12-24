@@ -20,6 +20,8 @@ import time
 import uuid
 from pathlib import Path
 
+from .db import set_up
+
 RETENTION_DAYS = 90
 _lock = threading.Lock()
 
@@ -37,11 +39,15 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
 CREATE INDEX IF NOT EXISTS events_workload ON events(namespace, workload, at);
+CREATE UNIQUE INDEX IF NOT EXISTS events_uid ON events(uid);
+CREATE INDEX IF NOT EXISTS events_sync ON events(sync);
 """
 # added for teams; journals from before get them on first open
 COLUMNS = (("uid", "TEXT"), ("author", "TEXT NOT NULL DEFAULT ''"),
-           ("sync", "INTEGER NOT NULL DEFAULT -1"))  # -1 local only, 0 waiting for the server, 1 sent, 2 refused
+           ("sync", "INTEGER NOT NULL DEFAULT -1"),  # -1 local only, 0 waiting for the server, 1 sent, 2 refused
+           ("server", "TEXT NOT NULL DEFAULT ''"))  # the team it was written for: what waits goes there and nowhere else
 LOCAL, WAITING, SENT, REFUSED = -1, 0, 1, 2
+_FOR_HERE = "sync = ? AND server IN (?, '')"  # without a team: written before entries said which
 # what the last read() could include: {"team": logged in, "reached": the server answered}
 last_read = {"team": False, "reached": False}
 
@@ -57,13 +63,7 @@ def _connect() -> sqlite3.Connection:
     p.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(p), timeout=3)
     con.row_factory = sqlite3.Row
-    con.executescript(SCHEMA)
-    have = {r["name"] for r in con.execute("PRAGMA table_info(events)")}
-    for name, ddl in COLUMNS:
-        if name not in have:
-            con.execute(f"ALTER TABLE events ADD COLUMN {name} {ddl}")
-    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS events_uid ON events(uid)")
-    con.execute("CREATE INDEX IF NOT EXISTS events_sync ON events(sync)")
+    set_up(con, SCHEMA, [("events", name, kind) for name, kind in COLUMNS])
     return con
 
 
@@ -85,29 +85,29 @@ def _team():
         return None
 
 
-def _logged_in() -> bool:
-    """A saved team login, even while Sniffdog Team is missing (a CLI update): entries then wait to be sent."""
+def _server() -> str:
+    """The team this process works with, "" when solo. Also while Sniffdog Team is missing (a CLI update): entries then wait."""
     try:
         from sniffdog.backends import load_credentials
 
-        return load_credentials() is not None
+        return str((load_credentials() or {}).get("server") or "").rstrip("/")
     except Exception:  # noqa: BLE001 - the server package runs without the CLI
-        return False
+        return ""
 
 
 def write(kind: str, words: str, *, ref: str = "", namespace: str = "", workload: str = "", detail: dict | None = None,
           context: str = "", at: float | None = None) -> None:
-    team = _team()
+    team, server = _team(), _server()
     try:
         with _lock:
             con = _connect()
             try:
                 with con:
                     con.execute("INSERT INTO events (at, kind, ref, namespace, workload, words, detail, context, uid,"
-                                " author, sync) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                " author, sync, server) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                                 [at or time.time(), kind, ref, namespace, workload, words[:500],
                                  json.dumps(detail or {}, default=str)[:4000], context, uuid.uuid4().hex, _me(),
-                                 WAITING if team is not None or _logged_in() else LOCAL])
+                                 WAITING if team is not None or server else LOCAL, server])
                     con.execute("DELETE FROM events WHERE at < ?", [time.time() - RETENTION_DAYS * 86400])
             finally:
                 con.close()
@@ -128,7 +128,7 @@ def flush(limit: int = 500) -> int:
             try:
                 rows = [dict(r) for r in con.execute(
                     "SELECT uid, at, kind, ref, namespace, workload, words, detail, context FROM events "
-                    "WHERE sync = ? ORDER BY at LIMIT ?", [WAITING, limit])]
+                    f"WHERE {_FOR_HERE} ORDER BY at LIMIT ?", [WAITING, _server(), limit])]
             finally:
                 con.close()
         if not rows:
@@ -162,7 +162,7 @@ def waiting() -> int:
     try:
         con = _connect()
         try:
-            return con.execute("SELECT COUNT(*) FROM events WHERE sync = ?", [WAITING]).fetchone()[0]
+            return con.execute(f"SELECT COUNT(*) FROM events WHERE {_FOR_HERE}", [WAITING, _server()]).fetchone()[0]
         finally:
             con.close()
     except Exception:  # noqa: BLE001

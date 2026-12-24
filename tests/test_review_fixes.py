@@ -627,7 +627,7 @@ def test_startup_looks_for_a_watch_to_close(tmp_path, monkeypatch):
     backend.memory.record_outcome(c.id, Outcome.CONFIRMED, Evidence.CANARY, {"watching": True})
     closed = []
 
-    async def recover():
+    async def recover(leave=()):
         closed.append(1)
         return []
 

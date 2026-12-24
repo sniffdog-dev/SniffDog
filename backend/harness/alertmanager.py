@@ -21,6 +21,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from . import kinds
 from .prometheus import k8s_entity_id
 
 # kube-prometheus-stack / common community rule names -> Sniffdog failure types
@@ -57,6 +58,8 @@ FAILURE_METRIC: dict[str, tuple[str, str, str]] = {
 _DNS1123 = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 # <deployment>-<replicaset hash>-<pod suffix>, as the Deployment controller names pods
 _DEPLOYMENT_POD = re.compile(r"^(?P<dep>[a-z0-9]([-a-z0-9]*[a-z0-9])?)-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[a-z0-9]{5}$")
+# <statefulset>-<ordinal>: only a StatefulSet numbers its pods. A DaemonSet's pods can't be told from others by name.
+_NUMBERED_POD = re.compile(r"^(?P<sts>[a-z0-9]([-a-z0-9]*[a-z0-9])?)-(0|[1-9]\d{0,3})$")
 
 
 @dataclass
@@ -73,12 +76,16 @@ class Translation:
 
 
 def workload_of(labels: dict) -> str | None:
-    """The Deployment an alert is about, or None when it is not a Deployment-managed workload."""
-    dep = (labels.get("deployment") or "").strip().lower()
-    if _DNS1123.match(dep):
-        return dep
-    m = _DEPLOYMENT_POD.match((labels.get("pod") or "").strip().lower())
-    return m.group("dep") if m else None
+    """The workload an alert is about ("api", "statefulset/db"), or None when it names none."""
+    for kind in kinds.KINDS:
+        name = (labels.get(kind) or "").strip().lower()
+        if _DNS1123.match(name):
+            return kinds.target(kind, name)
+    pod = (labels.get("pod") or "").strip().lower()
+    if m := _DEPLOYMENT_POD.match(pod):
+        return m.group("dep")
+    m = _NUMBERED_POD.match(pod)
+    return kinds.target(kinds.STATEFULSET, m.group("sts")) if m else None
 
 
 def _epoch(ts: str | None) -> int:
@@ -115,7 +122,8 @@ def translate(payload: dict, *, current_value=None) -> Translation:
         ns = (labels.get("namespace") or "").strip().lower()
         dep = workload_of(labels)
         if not _DNS1123.match(ns) or not dep:
-            out.skipped.append(Skipped(name, "alert does not identify a Deployment (namespace + deployment/pod)"))
+            out.skipped.append(Skipped(name, "alert does not identify a workload (namespace + deployment, statefulset, daemonset or "
+                                             "pod)"))
             continue
         metric, direction, pretty = FAILURE_METRIC.get(failure, (labels.get("sniffdog_metric", ""), "up", ""))
         entity = k8s_entity_id(ns, dep)
@@ -126,7 +134,7 @@ def translate(payload: dict, *, current_value=None) -> Translation:
             "id": incident_id(alert),
             "source": "alertmanager",
             "entity_id": entity,
-            "entity_name": dep,
+            "entity_name": kinds.plain(dep),
             "entity_type": "service",
             "deployment": dep,
             "namespace": ns,

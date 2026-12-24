@@ -17,6 +17,7 @@ import os
 import time
 
 from . import guard_context as C
+from . import names as names_of
 
 AWAY = 3600.0  # away for this long: worth telling what they missed
 NIGHT = range(0, 6)  # local hours
@@ -118,10 +119,14 @@ def workload_name(pod: str) -> str:
 
 
 def recorder_covers(since: float, now: float) -> bool:
-    """Was the recorder (`sniffdog brief --live`) running through this window? Only then is "nothing died" something to say."""
-    meta = {r["key"]: C._json(r["value"], 0.0) for r in C._rows(_blackbox(), "SELECT key, value FROM meta WHERE key IN "
-                                                                           "('heartbeat', 'started')")}
-    return bool(meta.get("heartbeat") and meta.get("started") and meta["started"] <= since and now - meta["heartbeat"] < 900)
+    """Did the recorder (`sniffdog brief --live`) see the cluster through this whole window, without a pause of a quarter of an
+    hour? Only then is "nothing died" something to say."""
+    seen = since
+    for r in C._rows(_blackbox(), "SELECT start, until FROM watched WHERE until >= ? ORDER BY start", (since,)):
+        if r["start"] - seen > 900:
+            return False
+        seen = max(seen, r["until"])
+    return seen > since and now - seen < 900
 
 
 def recorded_changes(since: float, until: float) -> list[dict]:
@@ -231,8 +236,9 @@ def pulse(now: float | None = None) -> dict:
         next(iter(theirs), None)
     live = C.live(now)
     pending = live.get("pending") if isinstance(live.get("pending"), dict) else {}
-    waiting = [{"id": s["id"], "where": f"{s['namespace']}/{s['deployment']}", "what": s["what"]}
-               for s in C.known(C.submissions, ("awaiting_approval",), now - 7 * 86400, 5)]
+    sent = C.known(C.submissions, ("awaiting_approval",), now - 7 * 86400, 5)
+    waiting = [{"id": s["id"], "where": names_of.where(s["namespace"], s["deployment"]), "what": s["what"]} for s in sent]
+    fresh = any(now - s["created_at"] < 900 for s in sent)  # its test may start any moment; one that waits since yesterday can wait
     timers = [{"id": t["id"], "left": round(t["left"]), "where": f"{t['namespace']}/{', '.join(t['names'][:2])}",
                "what": C._short(t["command"], 70)} for t in C.known(C.timers, None, None, now)][:4]
     going = bool(r and not r.get("ended") and not r.get("verdict"))
@@ -243,4 +249,4 @@ def pulse(now: float | None = None) -> dict:
                                  for p in C._rows_of(live.get("looking"))][:4],
                      "signoffs": len(C._rows_of(pending.get("signoffs"))), "questions": len(C._rows_of(pending.get("questions"))),
                      "rooms": len(C._rows_of(pending.get("rooms")))} if live else None,
-            "again": 4 if going else 12 if waiting or timers else 30}
+            "again": 4 if going else 12 if fresh or timers else 60}

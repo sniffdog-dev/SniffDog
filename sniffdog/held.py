@@ -159,7 +159,8 @@ def _shipped(now: float, cluster: str) -> list[dict]:
         detail = G._json(kept[0]["detail"], {})
         if cluster and detail.get("cluster") and detail["cluster"] != cluster:
             continue
-        out.append({**r, "metric": metric, "contract": kept[0]["id"], "held": detail.get("held")})
+        told = detail.get("held")
+        out.append({**r, "metric": metric, "contract": kept[0]["id"], "held": told if isinstance(told, dict) else None})
     return out
 
 
@@ -185,17 +186,14 @@ def _deaths(prom, sel: str, metric: str, start: float, end: float, step: float) 
 
 
 def _measure(prom, fix: dict, now: float) -> dict:
-    from backend.harness.prometheus import _POD, _label_value, load_queries
+    from backend.harness.prometheus import _POD, k8s_entity_id, query_for
 
     from .backtest import climb
 
-    at, step = fix["at"], 60.0
-    names = {"$namespace": _label_value(fix["namespace"]), "$deployment": _label_value(fix["workload"])}
+    at, step, workload = fix["at"], 60.0, (fix.get("detail") or {}).get("target") or fix["workload"]
 
     def fill(query: str) -> str:
-        for k, v in names.items():
-            query = query.replace(k, v)
-        return query
+        return query_for(query, fix["namespace"], workload)
 
     sel = fill(_POD)
     after_step = max(60.0, (now - at) / MAX_POINTS)
@@ -212,9 +210,9 @@ def _measure(prom, fix: dict, now: float) -> dict:
         got = prom.range_all(query, start, end, by)
         return got[0][1] if got else []
 
-    for query in (fill(load_queries()["requests_per_second"]),
+    for query in (prom.query_for(k8s_entity_id(fix["namespace"], workload), "requests_per_second"),
                   f"sum(rate(container_network_receive_bytes_total{{{sel}}}[2m]))"):
-        before = one(query, at - BEFORE, at, step)
+        before = one(query, at - BEFORE, at, step) if query else []
         if any(before):
             r = judge(before, deaths, one(query, at, now, after_step), later, step, after_step)
             break
@@ -289,7 +287,8 @@ def check(prom, now: float | None = None, cluster: str = "") -> list[dict]:
                 from backend.harness import journal
 
                 journal.write(f"referee.{r['state']}", r["sentence"], ref=fix["ref"], namespace=fix["namespace"], workload=fix["workload"],
-                              detail={"metric": fix["metric"]}, at=now)
+                              detail={"metric": fix["metric"], **({"target": t} if (t := (fix.get("detail") or {}).get("target")) else {})},
+                              at=now)
         except Exception:  # noqa: BLE001
             continue
         out.append({**row, **r, "new": r["state"] in ("held", "back")})

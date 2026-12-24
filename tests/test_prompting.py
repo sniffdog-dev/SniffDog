@@ -109,6 +109,7 @@ def test_the_playbook_asks_for_the_same_answer_as_the_main_prompt():
     from sniffdog.playbook import PLAYBOOK
 
     assert "The first line is the finding" in ANSWER_PROMPT and "as a question" in ANSWER_PROMPT
-    shape = PLAYBOOK[PLAYBOOK.index("Answer in this shape"):]
-    assert shape.splitlines()[1].startswith("<the finding") and shape.strip().splitlines()[-1].endswith("as a question>")
+    shape = PLAYBOOK[PLAYBOOK.index("Answer in under 100 words"):].strip().splitlines()
+    assert shape[1].startswith("First, one sentence: what is wrong") and shape[-1].startswith("Last, one question")
+    assert "<" not in "".join(shape)  # a small model copies a blank instead of filling it in
     assert not any(label in PLAYBOOK for label in ("Root cause:", "Evidence:", "Uncertain:"))

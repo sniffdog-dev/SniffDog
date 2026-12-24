@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sniffdog"
-version = "0.4.1"
+version = "0.5.0"
 description = "Know whether a fix worked: an on-call agent for Kubernetes."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -20,13 +20,14 @@ dependencies = [
     "httpx>=0.25.0",
     "pydantic>=2.0.0",
     "langgraph>=1.2,<2",
-    "langgraph-checkpoint-sqlite>=3.1,<4",
+    "langgraph-checkpoint-sqlite>=3.1.2,<4",
     "langchain-core>=1.6,<2",
     "langchain-openai>=1.7,<2",
     "langchain-anthropic>=1.7,<2",
     "deepagents>=0.7,<1",
     "mcp>=2.3,<3",
     "typer>=0.25",
+    "click>=8.2",  # typer brings its own by now; the add-on and the names of commands use this one
     "rich>=15",
     "prompt_toolkit>=3.0.52",
     "textual>=8.2,<9",  # the home screen (`sniffdog` with no arguments)
@@ -34,12 +35,23 @@ dependencies = [
     "textual-autocomplete>=4.0.6,<5",  # the list of names in the home screen's boxes
     "keyring>=25",  # model API keys live in the OS keychain (sniffdog setup)
     "ruamel.yaml>=0.18,<0.20",  # GitOps edits that keep comments and formatting
-    "kubernetes>=29.0.0",
+    "kubernetes>=37",  # older ones ignore NO_PROXY and the proxy a kubeconfig names
     "psycopg[binary]>=3.1.0",
     "numpy>=1.23",
     "onnxruntime>=1.20",  # the bundled forecaster (Toto 2.0, sniffdog_models/toto2-4m.onnx)
     "slack_sdk>=3.27",  # two-way Slack (Socket Mode: buttons without a public URL)
     "cryptography>=42",  # the team key: change values reach the team server sealed (AES-256-GCM)
+    # Not used by us directly. Older versions have known security holes, and an update of Sniffdog must not keep them
+    # (checked by scripts/known_holes.py).
+    "anyio>=4.14.2",
+    "certifi>=2026.10.18",
+    "oauthlib>=4.0.1",
+    "opentelemetry-api>=1.45.2",
+    "pyasn1>=0.6.5",
+    "python-multipart>=0.0.31",
+    "starlette>=1.3.1",
+    "urllib3>=2.8.0",
+    "wcmatch>=13",
 ]
 
 [project.optional-dependencies]

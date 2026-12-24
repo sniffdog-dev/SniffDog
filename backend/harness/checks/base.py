@@ -11,6 +11,7 @@ from typing import Literal
 
 from ..casualties import ts
 from ..redaction import redact_text
+from ..workload import is_copy
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ AREAS = {"control_plane": "Control plane", "nodes": "Nodes", "dns": "Cluster DNS
          "jobs": "Jobs and autoscaling"}
 NO_METRICS = "needs Prometheus"
 NOT_MEASURED = "your Prometheus has no data for it"
+NO_RIGHT = "no permission"
 SEVERITIES = ("broken", "at_risk", "notice")  # failing now; will fail, or fails under load; worth knowing
 
 # What a snapshot can hold: key -> (API path, group is optional: absent on many clusters)
@@ -55,6 +57,10 @@ RESOURCES: dict[str, tuple[str, bool]] = {
     "ippools": ("/apis/crd.projectcalico.org/v1/ippools", True),
     "nodepools": ("/apis/karpenter.sh/v1/nodepools", True), "nodeclaims": ("/apis/karpenter.sh/v1/nodeclaims", True),
 }
+# Those that belong to no namespace, or are read in one of the system's. The others can also be read namespace by namespace.
+WHOLE = {"nodes", "namespaces", "configmaps", "leases", "persistentvolumes", "ingressclasses", "storageclasses", "volumeattachments",
+         "csidrivers", "priorityclasses", "validatingwebhookconfigurations", "mutatingwebhookconfigurations", "apiservices",
+         "certificatesigningrequests", "bgppeers", "bgpconfigurations", "ippools", "nodepools", "nodeclaims"}
 
 
 @dataclass
@@ -63,7 +69,10 @@ class Snapshot:
 
     objects: dict[str, list[dict]] = field(default_factory=dict)  # key of RESOURCES -> items; absent: not read
     missing: dict[str, str] = field(default_factory=dict)  # key -> why it could not be read
+    only: tuple[str, ...] = ()  # an account that may not read every namespace: the ones that were read
+    partial: set[str] = field(default_factory=set)  # and the keys of ``objects`` that hold only those
     metrics: dict[str, list[dict]] = field(default_factory=dict)  # METRICS name -> Prometheus vector; absent: not read
+    prometheus: bool = False  # whether there is one that was asked: it may have had nothing at all
     now: float = field(default_factory=time.time)
     server_now: float | None = None  # the API server's clock; this machine's may be off. None: it did not say
     version: str = ""  # the API server's, e.g. "v1.33.2"
@@ -155,7 +164,7 @@ class Finding:
 class Report:
     findings: list[Finding]
     checked: dict[str, int]  # area -> checks that ran
-    not_checked: list[dict]  # {"check", "area", "why"}
+    not_checked: list[dict]  # {"check", "area", "why"} and, when something could not be read, "unread": {what: why}
 
     def to_dict(self) -> dict:
         return {"findings": [f.to_dict() for f in self.findings], "checked": self.checked,
@@ -231,22 +240,35 @@ def _fold(found: list[Finding]) -> list[Finding]:
     return kept
 
 
+def _unread(c: _Check, snap: Snapshot) -> dict[str, str]:
+    """What a check can't do without and does not have -> why. A part does not pass for the whole: with the pods of one
+    namespace nothing can be said about cluster DNS, nor about how full a node is."""
+    out = {n: snap.missing.get(n, "not read") for n in c.needs
+           if (not getattr(snap, n) if n in ("health", "version") else n not in snap.objects)}
+    part = [n for n in c.needs if n in snap.partial]
+    if part and (any(n in WHOLE for n in c.needs) or (c.area in ("control_plane", "dns") and "kube-system" not in snap.only)):
+        out |= {f"{n} in other namespaces": NO_RIGHT for n in part}
+    return out
+
+
 def run(snap: Snapshot, only: Iterable[str] | None = None) -> Report:
     """Every check over one snapshot. A check that fails is reported as not checked and costs no other check."""
     wanted = set(only) if only is not None else None
+    for kind in ("pods", "deployments", "replicasets", "events", "jobs"):  # a test copy that fails is a result, not an incident
+        if kind in snap.objects:
+            snap.objects[kind] = [o for o in snap.objects[kind] if not is_copy(o)]
     found: list[Finding] = []
     checked: dict[str, int] = {}
     skipped: list[dict] = []
     for c in all_checks().values():
         if wanted is not None and c.area not in wanted:
             continue
-        unread = [n for n in c.needs if (not getattr(snap, n) if n in ("health", "version") else n not in snap.objects)]
-        if unread:
-            skipped.append({"check": c.name, "area": c.area,
-                            "why": "; ".join(f"{n}: {snap.missing.get(n, 'not read')}" for n in unread)})
+        if unread := _unread(c, snap):
+            skipped.append({"check": c.name, "area": c.area, "why": "; ".join(f"{n}: {why}" for n, why in unread.items()),
+                            "unread": unread})
             continue
         if c.metrics and not any(m in snap.metrics for m in c.metrics):
-            skipped.append({"check": c.name, "area": c.area, "why": NOT_MEASURED if snap.metrics else NO_METRICS})
+            skipped.append({"check": c.name, "area": c.area, "why": NOT_MEASURED if snap.metrics or snap.prometheus else NO_METRICS})
             continue
         try:
             found += list(c.fn(snap))

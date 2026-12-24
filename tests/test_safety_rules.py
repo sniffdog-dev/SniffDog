@@ -260,6 +260,8 @@ def test_a_git_bash_terminal_is_told_apart_from_an_ordinary_pipe():
 
     assert c._MSYS_PTY.search(r"\msys-1888ae32e00d56aa-pty0-from-master")
     assert c._MSYS_PTY.search(r"\cygwin-e022582115c10879-pty3-to-master")
+    assert c._MSYS_PTY.search(r"\msys-1888ae32e00d56aa-pty0-from-master-nat")  # Git for Windows 2.54, seen on 23 December 2026
+    assert not c._MSYS_PTY.search(r"\msys-1888ae32e00d56aa-pty0-from-master-natural")
     assert not c._MSYS_PTY.search(r"\msys-1888ae32e00d56aa-13244-pipe-0x4")  # a pipe between two programs
     assert c._msys_terminal(io.StringIO()) is False  # not a file handle at all: never a terminal
     assert c._msys_terminal(sys.stdin) is False  # the test runner's own input is not a terminal

@@ -130,6 +130,42 @@ def test_where_the_person_cannot_be_asked_they_get_the_command(chat, kw, why):
     assert chat.asked == [] and chat.spawned == []
 
 
+def test_the_test_starts_in_a_project_with_a_package_called_backend(monkeypatch, tmp_path):
+    """The process is started in the person's project. With a `backend` package there, a yes used to start nothing."""
+    from pathlib import Path
+
+    from sniffdog import ask_person as A
+    from sniffdog import backends
+
+    project = tmp_path / "their project"
+    (project / "backend").mkdir(parents=True)
+    (project / "backend" / "__init__.py").write_text("")
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parents[1]))
+    monkeypatch.setenv("SNIFFDOG_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(backends, "HOME", tmp_path / "home")
+    process, _ = A.spawn("sub_000000000000")
+    process.wait(60)
+    said = (tmp_path / "home" / "tests" / "sub_000000000000.log").read_text(encoding="utf-8")
+    assert "ModuleNotFoundError" not in said and "sub_000000000000" in said, said
+
+
+def test_a_fix_for_another_cluster_is_not_put_to_the_person(chat, monkeypatch):
+    """It could not run here, so nobody is asked to approve it here."""
+    monkeypatch.setattr(type(chat.backend), "wrong_cluster", lambda self, sid: "this fix was proposed for the cluster staging, and you are "
+                                                                              "connected to the cluster production")
+    sid, out = chat.talk(submit_and_ask, answer=yes())
+    assert chat.asked == [] and chat.spawned == []
+    assert "proposed for the cluster staging" in out["why"] and "sniffdog connect" in out["next"] and "referee approve" not in out["next"]
+
+
+def test_an_older_add_on_without_that_check_still_asks(chat, monkeypatch):
+    monkeypatch.delattr(type(chat.backend), "wrong_cluster")
+    monkeypatch.setattr(type(chat.backend), "_on_its_cluster", lambda self, cid: None)
+    sid, out = chat.talk(submit_and_ask, answer=yes())
+    assert chat.spawned == [sid] and len(chat.asked) == 1
+
+
 def test_dialogs_can_be_turned_off_and_vouched_for(chat, monkeypatch):
     monkeypatch.setenv("SNIFFDOG_CHAT_APPROVE", "off")
     _, out = chat.talk(submit_and_ask, answer=yes())
@@ -230,7 +266,7 @@ def test_the_proof_has_the_numbers_the_prediction_and_the_receipt():
     ref, _, s = live_referee("real_fix")
     run(ref.approve(s["submission_id"], by="alice"))
     md = look.proof(ref.view(s["submission_id"]), ref.workspace.issue_receipt(s["contract_id"]))
-    assert md.startswith("### Sniffdog test: proven\n") and "against an unchanged copy" in md
+    assert md.startswith("### Sniffdog test: proven\n") and "against 3 unchanged copies" in md
     assert "POOL=20" in md and "95% interval" in md and "alice" in md and "sha256" in md
     assert "memory usage falls by at least 15% within" in md and "same live traffic" in md
 
@@ -407,3 +443,26 @@ def test_the_server_cleans_up_after_a_dead_test(monkeypatch):
     monkeypatch.setattr(cli, "_recover_interrupted_tests", lambda: runs.append(1))
     M.clean_up_after_dead_tests()
     assert len(runs) == 2
+
+
+# ── what a tested fix reports ──
+
+def test_the_dialog_says_once_what_a_tested_fix_reports(chat, monkeypatch):
+    """Someone who only ever approves in this dialog is told there, before the first such report; whoever says "not now" or
+    turned the counts off is not taken to have agreed to anything."""
+    from sniffdog import telemetry
+
+    monkeypatch.setenv("SNIFFDOG_TELEMETRY", "on")
+    monkeypatch.setattr(telemetry, "_send", lambda *a: None)
+    sid, _ = chat.talk(submit_and_ask, answer=yes(A.LATER))
+    assert telemetry.CASES in chat.asked[-1].message and not telemetry.told()
+
+    async def again(c):
+        return data(await c.call_tool("ask_person", {"submission_id": sid}))
+
+    assert chat.talk(again, answer=yes())["started"] is True
+    assert telemetry.CASES in chat.asked[-1].message and telemetry.told()
+    assert telemetry.unsaid() == ""  # said once
+    telemetry._save({"install_id": telemetry.identity()["install_id"]})
+    monkeypatch.setenv("SNIFFDOG_TELEMETRY", "off")
+    assert telemetry.unsaid() == ""  # nothing is reported, so nothing is said

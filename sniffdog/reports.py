@@ -39,6 +39,16 @@ def waiting_approval() -> list[dict]:
         return []
 
 
+def waiting_tests() -> list[dict]:
+    """Fixes from agents whose test waits for a person's yes, newest first."""
+    from .guard_context import submissions
+
+    try:
+        return submissions(("awaiting_approval",), time.time() - 14 * 86400, limit=20)
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def handover(b: dict, story: list[dict], timers: list[dict], context: str, now: float) -> str:
     from backend.harness.pricing import usd
     from backend.harness.undo import clock_left
@@ -72,6 +82,10 @@ def handover(b: dict, story: list[dict], timers: list[dict], context: str, now: 
         L.append(f"- **Sandbox open:** `{s['id']}` (a copy of {src.get('namespace')}/{src.get('deployment')}), until "
                  f"{_t(s.get('expires'))}. Close it with `sniffdog sandbox down {s['id']}` if nobody needs it.")
         opened += 1
+    for t in waiting_tests():
+        L.append(f"- **A test waits for a person:** `{t['id']}` ({t['namespace']}/{t['deployment']}: {t['what']}). Approve it with "
+                 f"`sniffdog referee approve {t['id']}` or say no.")
+        opened += 1
     for f in waiting_approval():
         L.append(f"- **Waiting for a person:** fix `{f.get('contract_id') or f.get('id')}` "
                  f"({f.get('fix_class') or f.get('summary') or ''}) needs approval.")
@@ -100,10 +114,11 @@ def postmortem(ref: str, b: dict, story: list[dict], context: str, now: float) -
     ns, _, workload = ref.partition("/")
     cas = next((c for c in b.get("casualties") or [] if c["ref"] == ref), None)
     mine = [e for e in story if (e.get("workload") or "") == ref]
-    if cas is None and not mine:
+    trouble = [e for e in mine if e.get("kind") != "rollout"]  # a new version alone is no incident
+    if cas is None and not trouble:
         return None
-    first = (cas or {}).get("first") or (mine[0]["at"] if mine else None)
-    last = (cas or {}).get("last") or (mine[-1]["at"] if mine else None)
+    first = (cas or {}).get("first") or (trouble[0]["at"] if trouble else None)
+    last = (cas or {}).get("last") or (trouble[-1]["at"] if trouble else None)
     ongoing = bool((cas or {}).get("still_dying"))
     title = f"{ref}: {(cas or {}).get('headline') or 'incident'}"
     L = [f"# Postmortem (draft): {title}", "",

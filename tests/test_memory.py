@@ -124,3 +124,12 @@ def test_notes_from_the_command_line_and_from_inside_the_chat(tmp_path, monkeypa
     assert _slash(None, "/memory", "", notes, "prod") is None
     out = capsys.readouterr().out
     assert "remembered" in out and "the search team owns discovery" in out
+
+
+@pytest.mark.parametrize("note, kept", [
+    ("the db password is hunter2, ask ops", "the db password is [REDACTED], ask ops"), ("Password for checkout-db is swordfish.", "Password for checkout-db is [REDACTED]."),
+    ("api key is now `9f8e7d6c`", "api key is now `[REDACTED]`"), ("the token was abc-123", "the token was [REDACTED]"),
+    *[(same, same) for same in ("the password is rotated every 90 days", "the password is in the vault", "the token is per-tenant and expires at 9",
+                                "the pull secret is regcred", "the password is not the problem", "the api key is mounted from checkout-env")]])
+def test_a_password_in_a_sentence_is_not_kept(tmp_path, note, kept):
+    assert Notes(tmp_path / "n.sqlite3").add(note)["text"] == kept

@@ -1,5 +1,7 @@
-import license from '../legal/LICENSE.txt?raw';
+import file from '../legal/LICENSE.txt?raw';
 import { SOURCE_REPO, TEAM_PRICE } from '../content';
+
+const license = file.replace(/\r\n/g, '\n'); // Windows line ends would differ from what the browser makes of the page
 
 /** What applies to the software (the license file, exactly as the repository has it) and to our services. */
 export function Terms() {
@@ -36,14 +38,16 @@ export function Terms() {
             The Team plan is a hosted service, sold by Paddle as merchant of record. It costs ${TEAM_PRICE.monthly} a month
             or ${TEAM_PRICE.yearly.toLocaleString('en-US')} a year for {TEAM_PRICE.people} people, plus $
             {TEAM_PRICE.extraPerson} a month for each extra person; price changes are published on the{' '}
-            <a href="/pricing">pricing page</a> at least 30 days before they apply. A trial lasts {TEAM_PRICE.trialDays}{' '}
+            <a href="/pricing">pricing page</a> at least 30 days before they apply. A subscription renews every month or year
+            until you cancel it. A trial lasts {TEAM_PRICE.trialDays}{' '}
             days, needs no card, and is never turned into a paid plan without you choosing one. Refunds follow the{' '}
             <a href="/refunds">refund policy</a>.
           </p>
           <p>
-            When a subscription ends or a payment fails, the team becomes read-only for 30 days: everyone can still
-            read, and an admin can export its data with <code>sniffdog team export</code>. Then the team’s data is
-            deleted. The service is provided without an uptime guarantee; when it cannot be reached, Sniffdog keeps
+            When a payment fails, the team is read-only until the card is changed or the subscription ends. When a
+            subscription or a trial ends, the team is read-only for 30 days: everyone can still read, and an admin can
+            export its data with <code>sniffdog team export</code>. Then the team’s data is deleted. We write to the
+            team’s address at least 7 days before. The service is provided without an uptime guarantee; when it cannot be reached, Sniffdog keeps
             working on each machine and sends its records later.
           </p>
           <p>

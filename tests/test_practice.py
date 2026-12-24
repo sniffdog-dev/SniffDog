@@ -12,18 +12,24 @@ class FakeCluster:
     def __init__(self, existing=(), namespace_annotations=None, refuse=None):
         self.calls, self.existing, self.refuse = [], set(existing), refuse
         self.annotations = namespace_annotations
+        self.openshift, self.deployments = False, []
+        self.pods = [{"status": {"phase": "Running"}}] * 2
 
     def __call__(self, api, method, path, *, params=None, body=None, timeout=None):
         self.calls.append((method, path, body))
-        if self.refuse and self.refuse in path:
+        if self.refuse and method != "GET" and self.refuse in path:
             return 403, b'{"message": "namespaces is forbidden: User cannot create resource"}'
+        if method == "GET" and path == "/apis/security.openshift.io/v1":
+            return (200 if self.openshift else 404), b"{}"
+        if method == "GET" and path.endswith(("/deployments", "/pods")):
+            return 200, json.dumps({"items": self.deployments if path.endswith("/deployments") else self.pods}).encode()
         if method == "GET":
             if self.annotations is None:
                 return 404, b"{}"
             return 200, json.dumps({"metadata": {"annotations": self.annotations}}).encode()
         if method == "POST" and path in self.existing:
             return 409, b"{}"
-        return (200 if method == "DELETE" else 201), b"{}"
+        return (200, b"{}") if method == "DELETE" else (201, json.dumps({"metadata": {"uid": "u-1"}}).encode())
 
 
 def test_start_creates_the_incident_in_its_own_namespace(monkeypatch):
@@ -33,15 +39,116 @@ def test_start_creates_the_incident_in_its_own_namespace(monkeypatch):
     posts = [(p, b["kind"]) for m, p, b in fake.calls if m == "POST"]
     assert posts[0] == ("/api/v1/namespaces", "Namespace")
     kinds = [k for _, k in posts]
-    assert kinds == ["Namespace", "ConfigMap", "Deployment", "Service", "Deployment"]
-    assert all(p.startswith(f"/api/v1/namespaces/{practice.NAMESPACE}/") or p.startswith(
-        f"/apis/apps/v1/namespaces/{practice.NAMESPACE}/") for p, _ in posts[1:])
+    # the walls, the limits and the clock are there before anything runs, and the Service before its caller, who knows it by address
+    assert kinds == ["Namespace", "NetworkPolicy", "ResourceQuota", "LimitRange", "Job", "ConfigMap", "Service", "Deployment", "Deployment"]
+    assert all(f"/namespaces/{practice.NAMESPACE}/" in p for p, _ in posts[1:])
     checkout = next(b for m, p, b in fake.calls if m == "POST" and b["metadata"]["name"] == "checkout"
                     and b["kind"] == "Deployment")
     app = checkout["spec"]["template"]["spec"]["containers"][0]
     assert {"name": "CACHE_MB", "value": str(practice.CACHE_MB)} in app["env"]
     assert app["resources"]["limits"]["memory"] == practice.LIMIT
     assert r["namespace"] == practice.NAMESPACE and "sniffdog-practice" in r["ask"]
+
+
+def made(fake, kind):
+    return [b for m, _, b in fake.calls if m == "POST" and b["kind"] == kind]
+
+
+def test_it_is_small_walled_and_ends_by_itself(monkeypatch):
+    fake = FakeCluster()
+    monkeypatch.setattr(practice.kube, "request", fake)
+    assert "4 hours" in practice.start(api=object())["ends"]
+    assert made(fake, "Namespace")[0]["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] == "restricted"
+    wall = made(fake, "NetworkPolicy")[0]["spec"]
+    assert wall["podSelector"] == {} and wall["egress"] == [{"to": [{"podSelector": {}}]}] and set(wall["policyTypes"]) == {"Ingress", "Egress"}
+    clock = made(fake, "Job")[0]["spec"]
+    assert (clock["parallelism"], clock["activeDeadlineSeconds"], clock["ttlSecondsAfterFinished"]) == (0, 4 * 3600, 0)
+    from backend.harness import kinds
+    for body in made(fake, "Deployment") + made(fake, "Service") + made(fake, "ConfigMap"):
+        assert body["metadata"]["ownerReferences"][0]["uid"] == "u-1" and kinds.owner(body) is None  # it goes with the clock, and a fix may change it
+    for d in made(fake, "Deployment"):
+        pod = d["spec"]["template"]["spec"]
+        box = pod["containers"][0]
+        assert pod["securityContext"] == {"runAsNonRoot": True, "runAsUser": 65534, "seccompProfile": {"type": "RuntimeDefault"}}
+        assert box["securityContext"]["capabilities"] == {"drop": ["ALL"]} and box["resources"]["limits"]["memory"] and pod["automountServiceAccountToken"] is False
+        assert box["image"].startswith("public.ecr.aws/docker/library/")  # Docker Hub counts pulls, and refuses after some
+
+
+def test_where_every_namespace_has_users_of_its_own_no_user_is_named(monkeypatch):
+    fake = FakeCluster()
+    fake.openshift = True
+    monkeypatch.setattr(practice.kube, "request", fake)
+    practice.start(api=object())
+    assert all("runAsUser" not in d["spec"]["template"]["spec"]["securityContext"] for d in made(fake, "Deployment"))
+
+
+def test_where_its_pods_may_not_run_the_reason_is_said_and_nothing_stays(monkeypatch):
+    fake = FakeCluster()
+    fake.pods, fake.deployments = [], [{"status": {"conditions": [{"type": "ReplicaFailure", "status": "True", "message":
+                                       'admission webhook "validate.kyverno.svc-fail" denied the request: images only from registry.corp'}]}}]
+    monkeypatch.setattr(practice.kube, "request", fake)
+    monkeypatch.setattr(practice, "SLEEP", lambda s: None)
+    r = practice.start(api=object())
+    assert "images only from registry.corp" in r["error"] and "Nothing of it is left" in r["error"] and "sniffdog demo" in r["error"]
+    assert ("DELETE", f"/api/v1/namespaces/{practice.NAMESPACE}", None) in fake.calls
+    # the same in a namespace that was there already: what is in it stays
+    fake = FakeCluster(existing={"/api/v1/namespaces"}, namespace_annotations={practice.MARK: "true"}, refuse="/deployments")
+    monkeypatch.setattr(practice.kube, "request", fake)
+    assert "Deployment checkout was refused" in practice.start(api=object())["error"] and not any(m == "DELETE" for m, _, _ in fake.calls)
+
+
+def test_an_image_that_cannot_be_pulled_is_said_with_the_way_around_it(monkeypatch):
+    fake = FakeCluster()
+    fake.pods = [{"status": {"phase": "Pending", "containerStatuses": [{"state": {"waiting": {"reason": "ErrImagePull"}}}]}}]
+    monkeypatch.setattr(practice.kube, "request", fake)
+    monkeypatch.setattr(practice, "SLEEP", lambda s: None)
+    assert "SNIFFDOG_PRACTICE_IMAGE" in practice.start(api=object())["error"]
+
+
+def test_the_caller_reaches_the_service_without_dns():
+    """Its real program, against a real server: it gets the address from its environment, as Kubernetes sets it."""
+    import os
+    import subprocess
+    import sys
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    asked = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), H)
+    caller = subprocess.Popen([sys.executable, "-c", practice.CALLER], env={
+        **os.environ, "CHECKOUT_SERVICE_HOST": "127.0.0.1", "CHECKOUT_SERVICE_PORT": str(server.server_port)})
+    try:
+        server.timeout = 20
+        for _ in range(3):
+            server.handle_request()
+    finally:
+        caller.kill()
+        server.server_close()
+    assert asked == ["/", "/", "/"]
+
+
+def test_starting_again_while_the_last_one_is_going_says_so(monkeypatch):
+    fake = FakeCluster(existing={"/api/v1/namespaces"}, namespace_annotations={practice.MARK: "true"})
+    real = fake.__call__
+
+    def going(api, method, path, **kw):
+        status, data = real(api, method, path, **kw)
+        if method == "GET" and path == f"/api/v1/namespaces/{practice.NAMESPACE}":
+            data = json.dumps({"metadata": {"annotations": {practice.MARK: "true"}, "deletionTimestamp": "x"}}).encode()
+        return status, data
+
+    monkeypatch.setattr(practice.kube, "request", going)
+    assert "still being removed" in practice.start(api=object())["error"]
 
 
 def test_starting_again_is_fine_and_a_refusal_is_said_plainly(monkeypatch):

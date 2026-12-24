@@ -20,6 +20,9 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 
+from . import kinds
+from .workload import copy_name
+
 # how a death is named, most telling first (a crash-looping pod whose last exit was an OOM kill is an OOM story)
 CAUSE_ORDER = ["OOMKilled", "ImagePull", "ConfigError", "Crash", "Interrupted", "Evicted", "Unschedulable", "RolloutStuck"]
 CAUSE_WORDS = {"OOMKilled": "OOMKilled", "ImagePull": "can't pull its image", "ConfigError": "can't start: config",
@@ -86,11 +89,8 @@ def rs_owners(replicasets: list[dict]) -> dict[tuple[str, str], tuple[str, str]]
 
 
 def workload_of_pod_name(pod: str) -> str:
-    """A Deployment's name from one of its pod names (`checkout-7d9f8c6b5-x2x9q` → `checkout`), for pods that are gone."""
-    parts = pod.split("-")
-    if len(parts) >= 3 and re.fullmatch(r"[a-z0-9]{5,10}", parts[-2]) and re.fullmatch(r"[a-z0-9]{5}", parts[-1]):
-        return "-".join(parts[:-2])
-    return pod
+    """A workload's name from one of its pod names (`checkout-7d9f8c6b5-x2x9q` → `checkout`), for pods that are gone."""
+    return kinds.by_pod_name(pod)[0]
 
 
 # ── the casualty ─────────────────────────────────────────────────────────────
@@ -401,6 +401,8 @@ def build(ev: Evidence, since: float, now: float, namespaces: set[str] | None = 
         per_container[key]["prometheus"] = max(per_container[key].get("prometheus", 0), n)
         times[(ns, _workload_for(by, ns, pod))] += ev.prom_times.get((ns, pod, container)) or []
 
+    by = {key: c for key, c in by.items() if not copy_name(c.workload)}  # what a test copy goes through is a result, not an incident
+
     # a pod only remembers its last death: Prometheus knows which of the earlier ones were memory kills
     for (ns, pod, container), n in ev.prom_memory.items():
         mine = {k: s for k, s in per_container.items() if k[:3] == (ns, pod, container)}
@@ -469,25 +471,26 @@ def mebibytes(q) -> float | None:
 
 # ── what changed before it ───────────────────────────────────────────────────
 
-FIRST_ROLLOUT = "first rollout of this Deployment"
+FIRST_ROLLOUT = "first rollout of this "
+ROLLED_OUT = {"Deployment": "deploy", "StatefulSet": "statefulset", "DaemonSet": "daemonset"}  # kind -> how kubectl is told of it
 
 
-def change_before(c: Casualty, replicasets: list[dict], window_hours: float = 6.0) -> dict:
-    """The rollout that came closest before the first death, as words ({} when it is not a Deployment)."""
-    if c.kind != "Deployment":
+def change_before(c: Casualty, replicasets: list[dict], window_hours: float = 6.0, revisions: list[dict] = ()) -> dict:
+    """The rollout that came closest before the first death, as words ({} for what is not rolled out). A Deployment keeps its
+    earlier versions in ``replicasets``, a StatefulSet and a DaemonSet in ``revisions`` (their ControllerRevisions)."""
+    if c.kind not in ROLLED_OUT:
         return {}
     mine = []
-    for rs in replicasets:
-        meta = rs.get("metadata") or {}
+    for kept in replicasets if c.kind == "Deployment" else revisions:
+        meta = kept.get("metadata") or {}
         if meta.get("namespace") != c.namespace:
             continue
-        if not any(r.get("kind") == "Deployment" and r.get("name") == c.workload
-                   for r in meta.get("ownerReferences") or []):
+        if not any(r.get("kind") == c.kind and r.get("name") == c.workload for r in meta.get("ownerReferences") or []):
             continue
-        rev = (meta.get("annotations") or {}).get("deployment.kubernetes.io/revision")
+        rev = (meta.get("annotations") or {}).get("deployment.kubernetes.io/revision") if c.kind == "Deployment" else kept.get("revision")
         created = ts(meta.get("creationTimestamp"))
         if rev and created:
-            mine.append((int(rev), created, rs))
+            mine.append((int(rev), created, kept if c.kind == "Deployment" else kept.get("data") or {}))
     if not mine:
         return {}
     mine.sort()
@@ -504,7 +507,7 @@ def change_before(c: Casualty, replicasets: list[dict], window_hours: float = 6.
                 "words": [f"nothing in the {window_hours:g} hours before the first"]}
     older = [m for m in mine if m[0] < rev]
     if not older:
-        return {"revision": rev, "minutes_before": gap / 60, "words": [FIRST_ROLLOUT]}
+        return {"revision": rev, "minutes_before": gap / 60, "words": [FIRST_ROLLOUT + c.kind]}
     from .undo import describe_template
 
     prev = older[-1][2]
@@ -627,7 +630,7 @@ def next_step(c: Casualty, *, metrics: bool = False) -> tuple[str, str]:
     pod = c.pods[0] if c.pods else ""
     change = c.change or {}
     words = list(change.get("words") or []) if not change.get("nothing") else []
-    first = words == [FIRST_ROLLOUT]
+    first = len(words) == 1 and words[0].startswith(FIRST_ROLLOUT)
     if first or words == ["restarted"]:  # no earlier version, or the same settings again: nothing to put back
         words = []
     by_us = change.get("sniffdog") or {}
@@ -636,15 +639,17 @@ def next_step(c: Casualty, *, metrics: bool = False) -> tuple[str, str]:
     changed = bool(words or by_us)
     image_change = next((x for x in words if x.startswith("image ")), "")
     since = (" since " + image_change.split("→")[-1].strip().split(" ")[0]) if image_change else ""
-    deployment = c.kind == "Deployment"
+    deployment, rolled = c.kind == "Deployment", ROLLED_OUT.get(c.kind)
     cause = c.cause
-    if deployment and c.still_dying and changed and cause in ("Crash", "OOMKilled", "ConfigError", "RolloutStuck"):
+    waits = (f". If {pod} stays broken after that, delete it: a StatefulSet waits for a broken pod before it replaces any"
+             if c.kind == "StatefulSet" and pod else "")
+    if rolled and c.still_dying and changed and cause in ("Crash", "OOMKilled", "ConfigError", "RolloutStuck"):
         if by_us.get("tool") == "try" and by_us.get("fate") in ("", "armed"):
             return (f"sniffdog try undo {by_us['ref']}", "it is still on its undo timer: this puts it back now")
         what = (f"puts back what {by_us['ref']} changed ({', '.join(by_us.get('words') or [])[:80]}), "
                 if by_us.get("tool") == "try" else "rolls back to the previous revision ")
-        return (f"sniffdog try -- kubectl -n {ns} rollout undo deploy/{w}",
-                what + "under an undo timer, so the rollback can be undone too")
+        return (f"sniffdog try -- kubectl -n {ns} rollout undo {rolled}/{w}",
+                what + "under an undo timer, so the rollback can be undone too" + waits)
     if cause == "OOMKilled":
         if deployment and metrics and c.memory_limit_mi:
             lim = c.memory_limit_mi
@@ -667,10 +672,10 @@ def next_step(c: Casualty, *, metrics: bool = False) -> tuple[str, str]:
     if cause == "Interrupted":
         return "sniffdog brief --all", "the container did not fail by itself: look at the node it ran on"
     if cause == "RolloutStuck" and first:
-        return f"kubectl -n {ns} describe deploy {w}", "its first version never became ready, so there is none to go back to"
+        return f"kubectl -n {ns} describe {rolled or 'deploy'} {w}", "its first version never became ready, so there is none to go back to"
     if cause == "RolloutStuck":
-        return (f"sniffdog try -- kubectl -n {ns} rollout undo deploy/{w}",
-                "rolls back to the previous revision with an undo timer, so it can be undone too")
+        return (f"sniffdog try -- kubectl -n {ns} rollout undo {rolled or 'deploy'}/{w}",
+                "rolls back to the previous revision with an undo timer, so it can be undone too" + waits)
     if deployment and changed:
         return (f"sniffdog sandbox {ns}/{w}",
                 "a walled copy to re-apply the change in and watch it fail, without touching production")

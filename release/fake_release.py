@@ -20,9 +20,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+PUBLISHED = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())  # the packages as they are now
 
 
 def _openssl(*args: str) -> str:
@@ -71,13 +74,31 @@ def prepare(dist: Path, port: int, keys: Path) -> None:
               for p in [*wheels, dist / "SHA256SUMS", dist / "SHA256SUMS.sig"]]
     releases = dist / "releases"
     releases.mkdir(exist_ok=True)
-    (releases / "latest").write_text(json.dumps({"tag_name": "v0.0.0-test", "assets": assets}, indent=1),
-                                     encoding="utf-8")
+    (releases / "latest").write_text(json.dumps({"tag_name": "v0.0.0-test", "published_at": PUBLISHED, "assets": assets},
+                                                indent=1), encoding="utf-8")
 
 
 class Handler(SimpleHTTPRequestHandler):
     def guess_type(self, path):  # the release JSON is served as JSON, like GitHub's API
         return "application/json" if "/releases/" in str(path).replace("\\", "/") else super().guess_type(path)
+
+    def send_head(self):
+        """Beside the API: /refused, where it has been asked too often, and /pages, the release's own pages as on github.com."""
+        path = self.path.split("?")[0]
+        if path.startswith("/refused/"):
+            return self.send_error(403, "rate limit exceeded")
+        if path == "/pages/latest":
+            self.send_response(302)
+            self.send_header("Location", "/pages/tag/v0.0.0")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        if path.startswith("/pages/tag/"):
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        if path.startswith("/pages/download/v0.0.0/"):
+            self.path = "/" + path.rsplit("/", 1)[1]
+        return super().send_head()
 
 
 def main() -> None:

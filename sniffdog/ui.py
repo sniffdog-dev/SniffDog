@@ -27,7 +27,7 @@ from .looks import AMBER, GREEN, RED, WIDE, SafeConsole, clean, keys
 # What approving a canary does to the cluster, said before the person approves it.
 HOW_IT_RUNS = ("A workload that can be copied is tested on copies that take live traffic next to it, and the "
                "deployment itself is not changed until the fix is proven. One that cannot be copied is changed "
-               "directly and rolled back if the prediction fails.")
+               "on some of its own pods first, or as a whole if it has only one, and put back if the prediction fails.")
 
 ACCENT = "#10b981"  # the emerald of the product site
 
@@ -63,7 +63,7 @@ CHANGES = {"run_canary", "test_change", "ship_change", "practice"}
 STARTED = {"run_canary": "running the canary; it rolls back by itself if the prediction fails",
            "test_change": "testing it now", "ship_change": "applying it to the deployment now",
            "practice": "the practice incident is next"}
-DOING = {"run_canary": "testing it", "test_change": "testing it on a copy", "ship_change": "applying it",
+DOING = {"run_canary": "testing it", "test_change": "testing it", "ship_change": "applying it",
          "practice": "working on the practice incident"}
 # shown the moment they start, because they run long or stop for a person
 SHOWN_AT_ONCE = CHANGES | {"task"}
@@ -105,7 +105,7 @@ def call_line(name: str, args: dict) -> str:
                           *(["roll back"] if a.get("rollback") else [])])
         line = f"propose {ns}/{a.get('deployment', '?')}: {what}"
     elif name == "test_change":
-        line = f"test {a.get('submission_id', '?')} on a copy"
+        line = f"test {a.get('submission_id', '?')}"
     elif name == "ship_change":
         line = f"ship {a.get('submission_id', '?')}"
     elif name == "practice":
@@ -169,6 +169,8 @@ def _in_words(name: str, text: str) -> str:
     for key in ("sentence", "summary", "detail", "status"):
         if m := re.search(rf'"{key}":\s*"((?:[^"\\]|\\.)+)"', text):
             if key == "status":
+                if m.group(1) == "blocked" and d.get("reason"):
+                    return f"can't be tested: {d['reason']}"
                 return {"awaiting_approval": "ready to test, once you approve it"}.get(m.group(1), m.group(1).replace("_", " "))
             return re.sub(r"\s+", " ", m.group(1).replace('\\"', '"').replace("\\n", " "))
     return "done"
@@ -264,6 +266,8 @@ class ChatUI:
         self._printing = threading.RLock()
         self._asking, self._held = False, []  # a question is open; what was printed meanwhile waits here
         self._changing = ""  # the approved change that is running now, if any
+        self._live = False  # and whether it is in place already, and only watched
+        self._canary_t0: float | None = None  # when its first step was told
         self._tested, self._race_at, self._race_rows = "", 0.0, []  # the submission being tested, and its picture
         self._writing = ""  # the answer so far, shown under the spinner until the whole message arrives
         self.asked, self._whole = "", ""  # what the person asked, and the last answer in full
@@ -281,17 +285,21 @@ class ChatUI:
         if self.meter is None or self.meter.tokens == self._turn_start[1]:
             return
         usd, toks = self.meter.usd - self._turn_start[0], self.meter.tokens - self._turn_start[1]
-        size = f"{toks / 1000:.1f}k tokens" if toks >= 1000 else f"{toks} tokens"
-        this = f"{size} · ${usd:.4f}" if usd or not self.meter.unpriced else f"{size} · cost unknown"
+        this = self.meter.said(toks, usd)
         session = f"   session {self.meter.summary()}" if self.meter.calls and self._turn_start[1] else ""
         self.console.print(f"  [muted]↳ {this}{session}[/]")
 
     # ── framing ──────────────────────────────────────────────────────────
 
     def banner(self, opened_with_a_question: bool = False) -> None:
+        from .llm import borrowed
+
+        whose = borrowed(self.model) if self.model else ""
         if opened_with_a_question:  # it was just told what is connected and what is wrong
             self.console.print(Text.assemble(("  ◆ ", "accent"), (self.model or "default model", "bold"),
                                              ("  ·  reads freely, changes always ask  ·  /help", "muted")))
+            if whose:
+                self.console.print(f"    [muted]{whose}[/]")
             return
         title = Text.assemble(("sniffdog", "accent"), ("  know whether a fix worked", "muted"))
         meta = Text.assemble(
@@ -310,7 +318,7 @@ class ChatUI:
             from .doctor import checks_table
 
             connected = [Text(""), checks_table(self.checks)]
-        body = [title, meta, *connected, Text(""), hint]
+        body = [title, meta, *([Text(whose, style="muted")] if whose else []), *connected, Text(""), hint]
         self.console.print(Panel(Group(*body), border_style=ACCENT, padding=(0, 1)))
 
     def cluster_name(self) -> str:
@@ -337,7 +345,7 @@ class ChatUI:
     def activity(self) -> str:
         """What the spinner says: the read in flight (and how many more), writing, or just thinking."""
         if self._changing:
-            return DOING.get(self._changing, "working")
+            return "it is live; watching whether it holds" if self._live else DOING.get(self._changing, "working")
         if self._pending:
             first, *rest = self._pending.values()
             return first + (f" (+{len(rest)} more)" if rest else "")
@@ -493,10 +501,11 @@ class ChatUI:
     def canary_event(self, event: dict) -> None:
         """One line per canary phase as it happens (called from the harness thread while the turn waits)."""
         kind = event.get("type", "")
+        self._live = kind == "watching" or self._live and kind not in ("rollback", "verdict")
         if kind not in _PHASES:
             return
         now = time.monotonic()
-        if getattr(self, "_canary_t0", None) is None or now - self._canary_last > 600:
+        if self._canary_t0 is None or not self._changing and now - self._canary_last > 600:  # one that was approved says itself when it begins
             self._canary_t0 = now
         self._canary_last = now
         label, style = _PHASES[kind]
@@ -564,17 +573,24 @@ class ChatUI:
             if code and answer.lower() in ("y", "yes"):
                 answer = (await ask(f"type {code} to approve › ")).strip()
                 answer = "" if answer.lower() in ("y", "yes") else answer
-        except (KeyboardInterrupt, EOFError):  # nothing is approved by leaving
-            answer = ""
+        except (KeyboardInterrupt, EOFError):  # nothing is approved by leaving, and nothing is declined by it either
+            answer = None
         finally:
             with self._printing:
                 self._asking = False
                 held, self._held = self._held, []
                 for fn in held:
                     fn()
+        if answer is None:
+            from .lessons import LEFT_OPEN
+
+            self.console.print("  [muted]■ nothing was started. Ask for it again whenever you like.[/]\n")
+            if self._status is not None:
+                self._status.start()
+            return {"type": "reject", "message": LEFT_OPEN}
         if answer.lower() in ((code,) if code else ("y", "yes")):
             self.console.print(f"  [ok]✓ approved[/]: {STARTED.get(req['name'], 'starting')}\n")
-            self._changing, self._race_at = req["name"], 0.0
+            self._changing, self._race_at, self._live, self._canary_t0 = req["name"], 0.0, False, None
             self._tested = str((req.get("args") or {}).get("submission_id") or "")
             self._relabel()
             if self._status is not None:
@@ -585,6 +601,13 @@ class ChatUI:
         if self._status is not None:
             self._status.start()
         return {"type": "reject", "message": reason}
+
+    def verdict(self, backend) -> None:
+        """How the test that was approved last ended."""
+        try:
+            self.console.print(verdict_card(backend.referee_view(self._tested)))
+        except Exception:  # noqa: BLE001 - not one of the referee's, or already gone: the tracker has it
+            self.console.print("  [ok]✓[/] the test is over: [accent]sniffdog fixes[/] shows how it went")
 
     def interrupted(self) -> None:
         self.console.print("  [muted]■ stopped. Ask something else, or go on from here.[/]")
@@ -608,9 +631,16 @@ _PHASES = {
     "approved": ("approved", "ok"),
     "canary_started": ("canary arms created", "ok"),
     "canary_ready": ("arms serving traffic", "ok"),
+    "part_started": ("some of its pods first", "ok"),
+    "part_held": ("stays on them for now", "ok"),
+    "pod_replaced": ("freed a stuck pod", "change"),
+    "settling": ("a pod is too young", "muted"),
+    "silent": ("no readings", "change"),
+    "heard_again": ("readings are back", "ok"),
     "canary_verdict": ("judged", "ok"),
     "promote": ("promoted to the workload", "ok"),
     "apply": ("applied", "ok"),
+    "watching": ("live", "ok"),
     "canary_cleanup": ("clean-up", "muted"),
     "rollback": ("rolled back", "change"),
     "held": ("held", "change"),
@@ -622,9 +652,14 @@ _WAITING = {
     "approved": "creating canary arms",
     "canary_started": "waiting for both arms to serve traffic",
     "canary_ready": "judging treatment against control (sequential test)",
+    "part_started": "waiting for them to be ready, one after the other",
+    "settling": "waiting until it has run for a minute",
+    "silent": "waiting for readings",
+    "heard_again": "judging treatment against control (sequential test)",
     "canary_verdict": "applying the verified change",
     "promote": "verifying the live workload",
     "apply": "verifying the live workload",
+    "watching": "watching whether it holds",
 }
 
 
@@ -757,6 +792,14 @@ def _moved(effect_pct: float, direction: str | None) -> str:
     return f"{abs(effect_pct):g}% {better if effect_pct >= 0 else worse}"
 
 
+def _band(ci: list[float], direction: str | None) -> str:
+    """The interval in the same words: "50.2% to 60.5%", and "9.3% higher to 4.1% lower" where it reaches to both sides."""
+    low, high = ci
+    if direction not in ("down", "up") or low >= 0:
+        return f"{low:g}% to {high:g}%"
+    return f"{-high:g}% to {-low:g}%" if high <= 0 else f"{_moved(low, direction)} to {_moved(high, direction)}"
+
+
 def verdict_card(view: dict) -> Panel:
     sid, words = view.get("submission_id", ""), view.get("words", "")
     style = _WORD_STYLE.get(words, "")
@@ -765,15 +808,21 @@ def verdict_card(view: dict) -> Panel:
     rows.add_column(overflow="fold")
     who = str(view.get("agent", "")).removeprefix("agent:")
     rows.add_row("proposed by", escape("Sniffdog" if who == "sniffdog" else who))
+    part = view.get("part")  # tested on some of the workload's own pods
     if view.get("metric"):
-        how = {"causal": "against an unchanged copy"}.get(view.get("evidence") or "", "")
-        rows.add_row("measured", escape(view["metric"].replace("_", " ")) + (f"  [muted]{how}[/]" if how else ""))
+        pods = view.get("pods") or [1, 1]
+        how = "" if view.get("evidence") != "causal" else "against an unchanged copy" if max(pods) == 1 else \
+            f"{pods[0]} changed {'copy' if pods[0] == 1 else 'copies'}, {pods[1]} unchanged"
+        if part:
+            how = f"{part['size']} changed pod{'' if part['size'] == 1 else 's'}, {part['beside']} restarted as before"
+        named = (f", from {view['read_from']}" if view.get("read_from") else "") + (f", in {view['metrics_at']}" if view.get("metrics_at") else "")
+        rows.add_row("measured", escape(view["metric"].replace("_", " ") + named) + (f"  [muted]{how}[/]" if how else ""))
     ci = view.get("ci_pct")
     if ci and view.get("effect_pct") is not None:
         span = max(1.0, max(abs(ci[0]), abs(ci[1])) / 100 * 1.2)
         rows.add_row("effect", Text.assemble(proof_bar(ci[0] / 100, ci[1] / 100, view["effect_pct"] / 100, span=span),
                                              f"  {_moved(view['effect_pct'], view.get('direction'))}",
-                                             (f"  (95% interval {ci[0]:g}% to {ci[1]:g}%)", "muted")))
+                                             (f"  (95% interval {_band(ci, view.get('direction'))})", "muted")))
     guards = view.get("guardrails") or {}
     if guards.get("checked") or guards.get("unchecked"):
         g = ", ".join(m.replace("_", " ") for m in guards.get("checked") or []) or "none"
@@ -782,20 +831,28 @@ def verdict_card(view: dict) -> Panel:
                                                   if missing else ""))
     promotion = view.get("promotion")
     put_back = view.get("put_back")
-    rows.add_row("your deployment", "changed for the test, then put back" if put_back else
+    held = part and part.get("state") == "held" and not promotion
+    rows.add_row(f"your {view.get('noun') or 'deployment'}", "changed for the test, then put back" if put_back else
+                 f"[change]{part['size']} of {part['of']} pods have the change[/]" if held else
                  "[change]changed[/]" if view.get("production_touched") else "not changed")
     if promotion and promotion != "applied_as_test":
         rows.add_row("promotion", escape(promotion.replace("_", " ")))
     if view.get("since_shipped"):
         rows.add_row("since it shipped", escape(view["since_shipped"]))
     if words == "waiting for approval":
-        how = ("changes the deployment itself; undone if it does not help" if view.get("on_copy") is False
+        how = (f"changes {part['size']} of its {part['of']} pods; undone if it does not help" if part else
+               f"changes the {view.get('noun') or 'deployment'} itself; undone if it does not help" if view.get("on_copy") is False
                else "tests it on a copy")
         rows.add_row("approve", f"[accent]sniffdog referee approve {escape(sid)}[/]  [muted]{how}[/]")
         rows.add_row("reject", f"[accent]sniffdog referee reject {escape(sid)} --reason \"...\"[/]")
-    elif words in ("proven", "weak proof") and not view.get("promotion"):
-        rows.add_row("promote", f"[accent]sniffdog referee promote {escape(sid)}[/]  [muted]ships it[/]")
-        rows.add_row("decline", f"[accent]sniffdog referee reject {escape(sid)} --reason \"...\"[/]")
+    elif again := view.get("again"):
+        rows.add_row("test it again", f"[accent]{escape(again['command'])}[/]")
+    elif (words in ("proven", "weak proof") or part and words == "improved") and not view.get("promotion"):
+        rest = part["of"] - part["size"] if held else 0
+        ships, declines = (f"ships it to the other {rest if rest > 1 else 'one'}", "puts it back") if held else ("ships it", "")
+        rows.add_row("promote", f"[accent]sniffdog referee promote {escape(sid)}[/]  [muted]{ships}[/]")
+        rows.add_row("decline", f"[accent]sniffdog referee reject {escape(sid)} --reason \"...\"[/]"
+                     + (f"  [muted]{declines}[/]" if declines else ""))
     body = Group(Text(view.get("sentence", ""), style=f"bold {style}".strip()), Text(""), rows)
     return Panel(body, title=f"[accent]verdict[/] {escape(sid)}", title_align="left", border_style=style or ACCENT,
                  padding=(1, 2))

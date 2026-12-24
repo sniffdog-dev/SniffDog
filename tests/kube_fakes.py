@@ -28,7 +28,7 @@ def json_patch(obj: dict, ops: list[dict]) -> dict:
         holder, key = _walk(out, op["path"])
         present = key < len(holder) if isinstance(holder, list) else key in holder
         if op["op"] == "test":
-            if not present or holder[key] != op["value"]:
+            if (holder[key] if present else None) != op["value"]:  # the server reads what is not there as null
                 raise ApiError(422, f"test failed at {op['path']}")
         elif op["op"] == "replace":
             if not present:
@@ -85,6 +85,7 @@ class Cluster:
         self.tick = None  # (pods) -> None: what time does to them (restarts, a node filling up)
         self.prune = None  # (stored object) -> None: what the API server drops from what it is given
         self.before_write = None  # () -> None: what somebody else does just before the next write lands
+        self.admit = None  # (kind, object) -> None, or it raises: the rules, limits and quotas of the cluster
         self.ready_endpoints: dict[tuple[str, str], int] = {}
         self.forbidden: set[str] = set()  # kinds that cannot be read
         self.reject: set[str] = set()  # kinds whose writes the API server refuses
@@ -181,7 +182,9 @@ class Cluster:
         change(obj)
         self.bump(obj)
 
-    def create(self, kind: str, namespace: str, body: dict, dry_run=None) -> None:
+    def create(self, kind: str, namespace: str, body: dict, dry_run=None) -> dict:
+        if self.admit:
+            self.admit(kind, body)
         if not dry_run:
             obj = self.add(kind, copy.deepcopy(body))
             if kind == "deployment" and self.arms_come_up:  # a created copy is running at once
@@ -189,6 +192,8 @@ class Cluster:
                 obj["status"] = {"observedGeneration": 1, "replicas": n, "updatedReplicas": n, "readyReplicas": n,
                                  "availableReplicas": n}
             self.writes.append((kind, body["metadata"]["name"], "create"))
+            return copy.deepcopy(obj)
+        return copy.deepcopy(body)
 
     def delete(self, kind: str, name: str, namespace: str) -> None:
         if self.objects.pop((kind, namespace, name), None) is None:
@@ -249,7 +254,7 @@ class _Apps(_Client):
         return self.c.patch("deployment", name, ns, body, dry_run)
 
     def create_namespaced_deployment(self, ns, body, dry_run=None):
-        self.c.create("deployment", ns, body, dry_run)
+        return self.c.create("deployment", ns, body, dry_run)
 
     def delete_namespaced_deployment(self, name, ns, propagation_policy=None):
         self.c.delete("deployment", name, ns)
@@ -268,8 +273,22 @@ class _Batch(_Client):
     def list_namespaced_cron_job(self, ns):
         return self.c.list("cronjob", ns)
 
+    def create_namespaced_job(self, ns, body, dry_run=None):
+        self.c.create("job", ns, body, dry_run)
+        return copy.deepcopy(self.c.objects[("job", ns, body["metadata"]["name"])])
+
+    def delete_namespaced_job(self, name, ns, propagation_policy=None):
+        self.c.delete("job", name, ns)
+
 
 class _Core(_Client):
+    def create_namespaced_pod(self, ns, body, dry_run=None):
+        assert dry_run == "All", "nothing here ever makes a pod for real"
+        if self.c.admit:
+            self.c.admit("pod", body)
+        self.c.dry_runs.append(("create pod", body["metadata"].get("generateName"), body))
+        return copy.deepcopy(body)
+
     def list_namespaced_service(self, ns):
         return self.c.list("service", ns)
 
