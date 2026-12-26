@@ -12,15 +12,15 @@ jobs:
       fail-fast: false
       matrix: {python: ["3.11", "3.13"]}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: pipx install uv
       - run: uv run --python ${{ matrix.python }} ruff check src tests
       - run: uv run --python ${{ matrix.python }} pytest -q
   cluster:  # a real cluster with things broken on purpose
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: pipx install uv && uv tool install --python 3.11 .
       - run: kind version || (curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64 && sudo install kind /usr/local/bin/kind)
       - run: kind create cluster --wait 120s
@@ -36,7 +36,7 @@ jobs:
           sleep 100
           sniffdog-check || true
           sniffdog-check --json > broken.json
-          python3 .github/cluster/expect.py broken.json shop/hungry shop/typo shop/lost
+          python3 .github/cluster/expect.py broken.json shop/hungry shop/typo
           if sniffdog-check --fail-on broken > /dev/null; then echo "should have failed"; exit 1; fi
       - name: An account that may only view one namespace
         run: |
@@ -47,3 +47,10 @@ jobs:
           sniffdog-check --context viewer
           sniffdog-check --context viewer --json > viewer.json
           python3 .github/cluster/expect.py viewer.json shop/hungry shop/typo
+      - name: A Service that selects nothing is told of after five minutes, not before
+        run: |
+          created=$(date -d "$(kubectl -n shop get service lost -o jsonpath='{.metadata.creationTimestamp}')" +%s)
+          wait=$((created + 310 - $(date +%s))); if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
+          sniffdog-check -n shop
+          sniffdog-check --json > lost.json
+          python3 .github/cluster/expect.py lost.json shop/hungry shop/typo shop/lost
