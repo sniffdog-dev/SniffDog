@@ -57,7 +57,9 @@ list them. Whatever your account may not read is listed as not checked.
 
 ## Does the fix work?
 
-Sniffdog Check finds the problem. [Sniffdog](https://sniffdog.dev) tests the fix on real traffic before you roll it out.
+Sniffdog Check finds the problem. [Sniffdog](https://sniffdog.dev), a separate program, tests the fix on real traffic before you roll it out.
+It is not open source and not free: Personal is $19 a month for one person, Team is $199 a month for 10 people. Both open with the next version,
+and you can [ask for early access](https://sniffdog.dev/early-access). Versions up to 0.5.0 stay under Apache-2.0.
 
 ## Sniffdog on Glama
 
