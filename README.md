@@ -59,6 +59,10 @@ list them. Whatever your account may not read is listed as not checked.
 
 Sniffdog Check finds the problem. [Sniffdog](https://sniffdog.dev) tests the fix on real traffic before you roll it out.
 
+## Sniffdog on Glama
+
+The MCP server is also listed on [Glama](https://glama.ai/mcp/servers/sniffdog-dev/SniffDog).
+
 ## License
 
 Apache-2.0. The Sniffdog name and logo are not part of it.
