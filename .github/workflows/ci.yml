@@ -1,0 +1,49 @@
+name: CI
+on:
+  push: {branches: [main]}
+  pull_request:
+  workflow_dispatch:
+permissions: {contents: read}
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix: {python: ["3.11", "3.13"]}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx install uv
+      - run: uv run --python ${{ matrix.python }} ruff check src tests
+      - run: uv run --python ${{ matrix.python }} pytest -q
+  cluster:  # a real cluster with things broken on purpose
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx install uv && uv tool install --python 3.11 .
+      - run: kind version || (curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64 && sudo install kind /usr/local/bin/kind)
+      - run: kind create cluster --wait 120s
+      - name: A healthy cluster
+        run: |
+          kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+          sniffdog-check --all | tee healthy.txt
+          sniffdog-check --json > healthy.json
+          python3 .github/cluster/expect.py healthy.json
+      - name: A cluster with trouble
+        run: |
+          kubectl apply -f .github/cluster/broken.yaml
+          sleep 100
+          sniffdog-check || true
+          sniffdog-check --json > broken.json
+          python3 .github/cluster/expect.py broken.json shop/hungry shop/typo shop/lost
+          if sniffdog-check --fail-on broken > /dev/null; then echo "should have failed"; exit 1; fi
+      - name: An account that may only view one namespace
+        run: |
+          kubectl -n shop create serviceaccount viewer
+          kubectl -n shop create rolebinding viewer --clusterrole=view --serviceaccount=shop:viewer
+          kubectl config set-credentials viewer --token="$(kubectl -n shop create token viewer)"
+          kubectl config set-context viewer --cluster=kind-kind --user=viewer --namespace=shop
+          sniffdog-check --context viewer
+          sniffdog-check --context viewer --json > viewer.json
+          python3 .github/cluster/expect.py viewer.json shop/hungry shop/typo

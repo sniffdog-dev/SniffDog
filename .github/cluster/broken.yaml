@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: shop}
+---
+# killed for memory again and again
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: hungry, namespace: shop}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: hungry}}
+  template:
+    metadata: {labels: {app: hungry}}
+    spec:
+      containers:
+        - name: app
+          image: python:3.12-alpine
+          command: ["python", "-c", "import time; time.sleep(2); x = bytearray(200 << 20); time.sleep(600)"]
+          resources: {limits: {memory: 32Mi}}
+---
+# an image that does not exist
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: typo, namespace: shop}
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 30
+  selector: {matchLabels: {app: typo}}
+  template:
+    metadata: {labels: {app: typo}}
+    spec:
+      containers: [{name: app, image: "registry.k8s.io/no-such-image:v0"}]
+---
+# a Service that selects nothing
+apiVersion: v1
+kind: Service
+metadata: {name: lost, namespace: shop}
+spec:
+  selector: {app: nobody}
+  ports: [{port: 80}]
